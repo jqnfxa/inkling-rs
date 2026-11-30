@@ -474,16 +474,22 @@ fn feed_turn(eng: &mut Engine, tok: &Tokenizer, c: &mut Compactor, prompt: &[u32
 }
 
 /// The prompt of a chat request: the sequence a stored reply ended with (an agentic client sending the history
-/// again, with the tool results after it) and the new messages rendered after it, or the request as rendered. Also
+/// again, with the tool results or a new user message after it) and the new messages rendered after it, or the
+/// request as rendered. Also
 /// where its turn starts (the end of the last user message), and the prefix hashes of its messages.
 fn prepare(tok: &Tokenizer, ch: &ChatIn, rendered: &[u32], seqs: &compact::Sequences) -> Result<(Vec<u32>, Option<usize>, Vec<u64>, bool), String> {
     let (tools, effort) = (ch.tools.as_ref(), ch.effort.as_ref());
     let h = compact::prefix_hashes(compact::render_seed(tools, effort), &ch.messages);
     let roles: Vec<&str> = ch.messages.iter().map(|m| m.get("role").and_then(Value::as_str).unwrap_or("")).collect();
-    if let Some((k, s)) = seqs.find(&h, &roles) {
+    if let Some((k, s)) = seqs.find(&h) {
         let mut p = s.tokens.clone();
+        // the turn: the stored one when only tool results follow; after a new user message, its end
+        let turn = match roles[k..].iter().rposition(|r| *r == "user") {
+            Some(j) => p.len() + tok.encode(&chat::render_from(&ch.messages[..=k + j], k, tools, effort)?, true).len(),
+            None => s.turn,
+        };
         p.extend(tok.encode(&chat::render_from(&ch.messages, k, tools, effort)?, true));
-        return Ok((p, Some(s.turn), h, true));
+        return Ok((p, Some(turn), h, true));
     }
     let turn = match roles.iter().rposition(|r| *r == "user") {
         Some(u) => Some(tok.encode(&chat::render(&ch.messages[..=u], tools, effort)?, true).len()),

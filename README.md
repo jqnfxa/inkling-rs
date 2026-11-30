@@ -70,8 +70,8 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 - Replies the server ended (stop or tool calls) are kept as the token sequence the cache holds, by a hash of the
   messages they stand for: the request's and the reply as a client sends it back (tool-call ids, content and
   arguments; the thinking, which may hold summaries, does not count). When the next request is that history plus
-  messages that are not the user's (tool results), its prompt is the kept sequence and the new messages rendered after
-  it: the cache is reused to the token (the model's own tokenization, which a new rendering of its text need not
+  new messages (tool results, or the user's next message), its prompt is the kept sequence and the new messages
+  rendered after it: the cache is reused to the token (the model's own tokenization, which a new rendering of its text need not
   give), and a compacted turn stays compacted. The latest 16 are kept. A history that matches none (other ids, an
   edited message, a restarted server) is rendered as it is.
 - Tool-call ids are unique (`call_<completion>_<n>`); a tool result's name is its nearest call with that id. Tool-call
