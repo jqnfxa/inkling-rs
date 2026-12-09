@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::chat::{self, Delta, Parser};
 use crate::compact;
-use crate::engine::{Engine, T_MAX};
+use crate::engine::{CANCELLED, Engine, T_MAX};
 
 /// Tokens of a progress note's branch, its request and its text, at most; the checkpoint comes back from T_MAX.
 const NOTE_BRANCH: usize = 256;
@@ -62,7 +62,7 @@ pub struct Control {
     /// compact: compact the context now, if the model is thinking
     pub compact: AtomicBool,
     /// the client left (or DELETE /v1/stream): stop the job at its next token
-    pub stop: AtomicBool,
+    pub stop: Arc<AtomicBool>,
 }
 
 /// The running jobs, by completion id.
@@ -514,6 +514,8 @@ pub fn scheduler(mut eng: Engine, tok: Arc<Tokenizer>, rx: Receiver<Job>) {
         if job.control.stop.load(Ordering::Relaxed) {
             continue; // stopped while it waited
         }
+        // a client that leaves during the prompt stops its feeding too (the cache keeps the part fed)
+        eng.cancel = Some(job.control.stop.clone());
         let mut comp = Compactor { cfg: job.compaction.clone(), system: system_role, body: 0, count: 0, at_prompt: 0, failed: false, secs: 0.0, wait: 0 };
         // notes in place of the thinking: the raw thinking is not sent
         let hide = job.notes.mode == compact::NoteMode::Only;
@@ -557,6 +559,7 @@ pub fn scheduler(mut eng: Engine, tok: Arc<Tokenizer>, rx: Receiver<Job>) {
                         (p, n)
                     }
                     Ok(None) => (prompt, 0),
+                    Err(e) if e == CANCELLED => continue,
                     Err(e) => {
                         let _ = job.tx.send(Event::Error(e));
                         let _ = eng.reset();
@@ -571,6 +574,11 @@ pub fn scheduler(mut eng: Engine, tok: Arc<Tokenizer>, rx: Receiver<Job>) {
         };
         let (mut logits, reused) = match fed {
             Ok(r) => r,
+            // the client left during the prompt: the cache holds what was fed, for the next request
+            Err(e) if e == CANCELLED => {
+                eprintln!("prompt: {total} tokens, the client left after {} of them in {:.1} s", eng.tokens.len(), t0.elapsed().as_secs_f64());
+                continue;
+            }
             Err(e) => {
                 let _ = job.tx.send(Event::Error(e));
                 let _ = eng.reset();

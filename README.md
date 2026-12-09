@@ -100,7 +100,8 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   runs on when its connection drops or the page reloads. `GET /v1/stream?conv_id=ID&from=N` sends its bytes from byte N
   and follows, `DELETE /v1/stream?conv_id=ID` stops it (the UI's Stop button), `POST /v1/streams/lookup
   {"conversation_ids": [...]}` lists them; a new request in the same conversation stops the one before. Without the
-  header, a client that leaves stops its request at the next token.
+  header, a client that leaves stops its request at the next token, or during the prompt after the next ubatch (the
+  cache keeps the part fed, for the next request).
 - The KV cache is reused when a prompt extends the previous one. When a chat UI sends the history again, the cache is
   rolled back to the end of the last prompt.
 - `--tools` gives the chat UI's model the server tools it knows: `read_file`, `write_file`, `edit_file`,

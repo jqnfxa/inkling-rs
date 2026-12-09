@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use crate::checkpoint::{Checkpoint, Dtype};
 use crate::cpu_pool::{ATTN_JOB, ATTN_OUT, ATTN_STEP, AttnCtx, DENSE_STEP, DenseCtx, Pool, STEPS, UNEMBED_STEP, UnembedCtx};
@@ -359,6 +359,9 @@ struct Blocks {
     pass_out: Vec<DevBuf>,
 }
 
+/// The error of a feed that stopped because the job was cancelled (the client left).
+pub const CANCELLED: &str = "cancelled";
+
 pub struct Engine {
     /// first, so that it stops before the host buffers it reads are freed
     pub pool: Pool,
@@ -443,6 +446,9 @@ pub struct Engine {
     maxs: usize,
     /// the tokens of the sequence in the caches
     pub tokens: Vec<u32>,
+    /// set while a job runs: feeding stops after the ubatch in which it turns true (the cache then holds the prompt as
+    /// far as it was fed)
+    pub cancel: Option<Arc<AtomicBool>>,
     b: BatchBufs,
     bh: BatchHost,
     pass_bank_t: (Vec<P>, P),
@@ -692,6 +698,7 @@ impl Engine {
             stats: Stats::default(),
             maxs,
             tokens: vec![],
+            cancel: None,
             b,
             bh,
             pass_bank_t: (vec![], 0),
@@ -1162,6 +1169,9 @@ impl Engine {
         for chunk in todo.chunks(self.tm) {
             logits = if chunk.len() == 1 { self.decode(chunk[0])? } else { self.prefill(chunk)? };
             progress(self.pos, reuse);
+            if self.cancelled() {
+                return Err(CANCELLED.into());
+            }
         }
         self.snapshot()?;
         Ok((logits, reuse))
@@ -1177,8 +1187,15 @@ impl Engine {
         for chunk in toks.chunks(self.tm) {
             logits = if chunk.len() == 1 { self.decode(chunk[0])? } else { self.prefill(chunk)? };
             progress(self.pos);
+            if self.cancelled() {
+                return Err(CANCELLED.into());
+            }
         }
         Ok(logits)
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
     }
 
     /// Where the snapshot that rollback goes back to is: the end of the last prompt fed.
