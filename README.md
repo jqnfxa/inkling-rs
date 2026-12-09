@@ -31,10 +31,13 @@ tools/fetch-ui.sh           # llama.cpp's chat UI, into ./ui (optional)
 ```
 
 Open http://127.0.0.1:8080 to chat. `run-inkling-rs.sh` reads `MODEL` (the checkpoint's directory), `CTX` (131072),
-`PORT`, `HOST`, `IK_THREADS` (the CPU expert threads: a count, or a list of CPUs to pin) and `MEM_MAX` (20G). The
+`PORT`, `HOST`, `RESERVE` (40960: compaction starts at `CTX - RESERVE`, 90112 tokens), `IK_THREADS` (the CPU expert
+threads: a count, or a list of CPUs to pin) and `MEM_MAX` (20G). It samples as the checkpoint's
+`generation_config.json` says (temperature 1.0, no other sampler), not with the server's llama-server defaults. The
 server runs in a systemd scope of its own, with that memory limit and no swap. If memory runs out, the server stops,
 not the terminal it was started from (systemd-oomd stops a whole cgroup). `MEM_MAX=` turns the limit off. The
-script passes its arguments on to the server: `./run-inkling-rs.sh --tools` turns on the chat UI's tools (below).
+script passes its arguments on to the server, ahead of its own defaults (the first occurrence of a flag counts):
+`./run-inkling-rs.sh --tools` turns on the chat UI's tools (below), `--top-k 40` overrides its sampling.
 
 ## API
 
