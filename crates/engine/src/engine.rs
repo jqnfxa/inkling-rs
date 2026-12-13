@@ -107,6 +107,8 @@ pub struct Engine {
     memory: Memory,
     /// The most tokens of a step but those of a long prompt.
     batch: usize,
+    /// Whether the GPU has a sketch of the vocabulary head, but while a long prompt's steps take its memory.
+    sketches: bool,
     gpu: QueuePlace<Gpu>,
     cpus: Vec<(CpuPlace, usize)>,
     /// The tokens of the batch whose step the graph's page of batches has, and whether it is a drafter's cycle.
@@ -116,6 +118,11 @@ pub struct Engine {
     ctx: usize,
     /// Where what is saved was saved, as [`Saved`] numbers them: the end of the last prompt, and the checkpoint.
     saved: [Option<usize>; 2],
+    /// The end of the last prompt, where the caches of the sliding windows alone hold their rows of it: the copy to
+    /// the host waits for a step or a rebatch that would write over them, which a decoding of [`SETTLE`] tokens at
+    /// most does not come to, and going back to it takes them where they are. Of a prompt of 8192 tokens, the copies
+    /// of 160 MB at its end took 16 ms.
+    unsaved: Option<usize>,
     /// Set while a client's job runs: a feed stops after the step in which it turns true, as
     /// [`Decoder::cancel_on`] says.
     cancel: Option<Arc<AtomicBool>>,
@@ -180,8 +187,6 @@ fn checked(sure: &[f32]) -> usize {
         .max(1)
 }
 
-/// Gives back slots of the caches of `cached`, of `hp`, of the layers whose experts are the least used by `uses`
-/// first, as [`experts::fewer`] chooses them, until the GPU of `cuda` has `need` bytes free.
 /// The caches of experts of the graph's given, each to change, the uses of the experts and the stream that swaps them:
 /// once the graph has dropped the calls of each page, which borrow them.
 fn caches(graph: &mut G) -> (Vec<&mut Cached>, &Uses, Option<&RefCell<Stream>>) {
@@ -189,15 +194,19 @@ fn caches(graph: &mut G) -> (Vec<&mut Cached>, &Uses, Option<&RefCell<Stream>>) 
     (cached.iter_mut().map(RefCell::get_mut).collect(), uses, stream.as_deref())
 }
 
-fn give(cuda: &Cuda, hp: &Hp, cached: &mut [&mut Cached], uses: &Uses, need: usize) -> Result<()> {
+/// Gives back slots of the caches of `cached`, of `hp`, of the layers whose experts are the least used by `uses`
+/// first, as [`experts::fewer`] chooses them, until the GPU of `cuda` has `need` bytes free; for a long prompt's
+/// steps, `long`, by their uses of each visit, as [`experts::of_each_visit`] counts them.
+fn give(cuda: &Cuda, hp: &Hp, cached: &mut [&mut Cached], uses: &Uses, (need, long): (usize, bool)) -> Result<()> {
     let granule = cuda.granule()?;
+    let uses = if long { experts::of_each_visit(hp, uses.all()) } else { uses.all() };
     loop {
         let free = cuda.memory()?.0;
         if free >= need || cached.iter().all(|c| c.slots == 0) {
             return Ok(());
         }
         let shared: Vec<&Cached> = cached.iter().map(|c| &**c).collect();
-        let slots = experts::fewer(&shared, hp, &uses.all(), need - free, granule);
+        let slots = experts::fewer(&shared, hp, &uses, need - free, granule);
         for (c, slots) in cached.iter_mut().zip(slots) {
             c.shrink(hp, slots)?;
         }
@@ -521,6 +530,7 @@ impl Engine {
         }
         let cached = cached.into_iter().map(RefCell::new).collect();
         let stage = experts::Stage::new(&cuda, &hp)?;
+        let sketches = weights.sketch.is_some();
         let given = Given {
             hp: hp.clone(),
             cuda,
@@ -554,12 +564,14 @@ impl Engine {
             graph,
             memory,
             batch,
+            sketches,
             gpu,
             cpus,
             batched,
             tokens,
             ctx,
             saved,
+            unsaved: None,
             cancel: None,
             since,
             rounds,
@@ -691,7 +703,8 @@ impl Engine {
         let keep = self.keep(self.memory.batch());
         let (hp, (mut cached, uses, stream)) = (&self.hp, caches(&mut self.graph));
         if rows > old {
-            give(&cuda, hp, &mut cached, uses, self.memory.growth(rows) + keep)?;
+            let long = self.memory.batch() > self.batch;
+            give(&cuda, hp, &mut cached, uses, (self.memory.growth(rows) + keep, long))?;
         }
         self.memory.resize(&cuda, rows, self.tokens.len())?;
         if rows < old {
@@ -766,18 +779,45 @@ impl Engine {
         self.land(true)?;
         self.graph.clear_pages();
         self.batched = None;
-        let (cuda, w, keep) = (self.graph.env().cuda.clone(), self.graph.env().weights.clone(), self.keep(b));
-        let (hp, w) = (&self.hp, &*w);
+        // A rebatch keeps the windows' rows of the sequence's last positions alone: of the last prompt's end, where the
+        // sequence went past it, the host has them first.
+        if self.unsaved.is_some_and(|end| end != self.tokens.len()) {
+            self.save_windows()?;
+        }
+        // A long prompt's steps want no token alone, which the sketch of the vocabulary head is for: they take its
+        // memory before the cache's, and the GPU makes it again from the head as they end. Of a prompt of 8192 tokens
+        // in steps of 2048, the cache then held 94.9% of the experts used where it held 94.1%.
+        if b > self.batch {
+            self.sketch(false)?;
+        }
+        let (cuda, weights, keep) = (self.graph.env().cuda.clone(), self.graph.env().weights.clone(), self.keep(b));
         if b > old {
             let granule = cuda.granule()?;
+            let (hp, w) = (&self.hp, &*weights);
             let more = self.memory.bytes(hp, w, b, granule)?.saturating_sub(self.memory.bytes(hp, w, old, granule)?);
             let (mut cached, uses, _) = caches(&mut self.graph);
-            give(&cuda, hp, &mut cached, uses, more + keep)?;
+            give(&cuda, hp, &mut cached, uses, (more + keep, b > self.batch))?;
         }
-        self.memory.rebatch(&mut self.graph, &cuda, hp, w, b, self.tokens.len())?;
+        self.memory.rebatch(&mut self.graph, &cuda, &self.hp, &weights, b, self.tokens.len())?;
+        drop(weights);
         if b < old {
+            self.sketch(b <= self.batch)?;
             let (mut cached, uses, stream) = caches(&mut self.graph);
-            take(&cuda, (hp, &self.ck), &mut cached, (uses, &mut self.stage, stream), (self.reserve, self.most))?;
+            let (hp, ck) = (&self.hp, &self.ck);
+            take(&cuda, (hp, ck), &mut cached, (uses, &mut self.stage, stream), (self.reserve, self.most))?;
+        }
+        Ok(())
+    }
+
+    /// Has the GPU keep the sketch of the vocabulary head, or make it again from the head, where it has one, but with
+    /// steps of more tokens than a batch's, which drop it: none wants a token alone. The graph has no calls.
+    fn sketch(&mut self, keep: bool) -> Result<()> {
+        let (cuda, kernels) = (self.graph.env().cuda.clone(), self.graph.env().kernels.clone());
+        let w = Rc::get_mut(&mut self.graph.env_mut().weights).ok_or("the graph has calls that hold the weights")?;
+        match (self.sketches && keep, w.sketch.is_some()) {
+            (true, false) => w.sketch = Some(Sketch::of(&cuda, &kernels.dense, &w.unembed)?),
+            (false, true) => w.sketch = None,
+            _ => {}
         }
         Ok(())
     }
@@ -812,10 +852,20 @@ impl Engine {
         if self.decoded > SETTLE && self.memory.batch() > REST && self.memory.ring().is_none() {
             self.rebatch(REST)?;
         }
+        // A position writes the row of a window's cache of the position `rows` before it.
+        if let (Some(end), Some(rows)) = (self.unsaved, self.memory.window_rows())
+            && pos + t > end.saturating_sub(self.hp.n_swa) + rows
+        {
+            self.save_windows()?;
+        }
         let batch = (!alone).then_some((t, cycle));
-        // A batch's step may stream experts, in the stages that swaps take.
+        // A batch's step may stream experts, in the stages that swaps take: those it waits for, and the swaps
+        // after take the spare alone, which the step puts in their slots as their copies end.
+        if let Some(stream) = &self.graph.env().stream {
+            stream.borrow_mut().batching = !alone;
+        }
         if !alone {
-            self.land(true)?;
+            self.land(false)?;
         }
         let written = self.graph.turn(batch.map_or(page(t, cycle), |_| BATCHES)) && (alone || self.batched == batch);
         self.wrote = !written;
@@ -838,20 +888,44 @@ impl Engine {
         if !cycle {
             self.since += tokens.len();
         }
-        if self.since >= SWAP_EVERY {
+        // The last step of a long prompt leaves its swaps to after the rebatch that ends the prompt's steps: their
+        // copies held up its frees of the steps' memory, which wait for the GPU, 20 ms of a prompt of 8192 tokens.
+        if self.since >= SWAP_EVERY && !(want == Want::Logits && self.memory.batch() > self.batch) {
             self.swap(SWAPS)?;
         }
         Ok(())
     }
 
-    /// Saves what `saved` is of the sequence, or with `back` brings it back, at `pos`, in a run of its own.
+    /// Saves what `saved` is of the sequence, or with `back` brings it back, at `pos`, in a run of its own: of the end
+    /// of a prompt, the windows' rows too, from the host, where the caches no longer hold them.
     fn save(&mut self, saved: Saved, pos: usize, back: bool) -> Result<()> {
+        let windows = saved == Saved::Prompt && back && self.unsaved != Some(pos);
         self.graph.turn(ONCE);
         self.graph.clear();
         let (memory, gpu, len) = (&mut self.memory, self.gpu, self.tokens.len());
-        self.graph.write(|given, g| memory.save(g, given, gpu, saved, pos, back, len));
+        self.graph.write(|given, g| {
+            memory.save(g, given, gpu, saved, pos, back, len);
+            if windows {
+                memory.windows(g, given, gpu, pos, true);
+            }
+        });
         self.graph.run()?;
         self.graph.clear();
+        Ok(())
+    }
+
+    /// Saves the windows' rows of the end of the last prompt that the caches alone hold, in a run of its own.
+    fn save_windows(&mut self) -> Result<()> {
+        let Some(end) = self.unsaved else {
+            return Ok(());
+        };
+        self.graph.turn(ONCE);
+        self.graph.clear();
+        let (memory, gpu) = (&mut self.memory, self.gpu);
+        self.graph.write(|given, g| memory.windows(g, given, gpu, end, false));
+        self.graph.run()?;
+        self.graph.clear();
+        self.unsaved = None;
         Ok(())
     }
 
@@ -932,6 +1006,7 @@ impl Engine {
         for s in &mut self.saved {
             *s = s.filter(|&s| s <= pos);
         }
+        self.unsaved = self.unsaved.filter(|&s| s <= pos);
         Ok(())
     }
 }
@@ -1013,7 +1088,7 @@ impl Decoder for Engine {
         let logits = self.extend(&prompt[reused..], &mut |fed| progress(fed, reused))?;
         let end = self.tokens.len();
         self.save(Saved::Prompt, end, false)?;
-        self.saved[0] = Some(end);
+        (self.saved[0], self.unsaved) = (Some(end), Some(end));
         Ok((logits, reused))
     }
 
@@ -1043,9 +1118,9 @@ impl Decoder for Engine {
         }
         let back = if batch == now { Ok(()) } else { self.rebatch(self.batch) };
         stepped.and(back)?;
-        // The cache takes as many experts as it would have after the steps of a batch's tokens.
+        // The cache takes as many experts as it would have after the steps of a batch's tokens, the last's too.
         if batch > self.batch {
-            self.swap(SWAPS * fed.div_ceil(self.batch).saturating_sub(fed.div_ceil(batch)))?;
+            self.swap(SWAPS * (fed.div_ceil(self.batch) + 1).saturating_sub(fed.div_ceil(batch)))?;
         }
         if fed < tokens.len() {
             return Err(Cancelled.into());
@@ -1095,7 +1170,7 @@ impl Decoder for Engine {
     /// before they are read.
     fn reset(&mut self) -> Result<()> {
         self.tokens.clear();
-        self.saved = [None, None];
+        (self.saved, self.unsaved) = ([None, None], None);
         (self.unfed, self.picks) = (0, None);
         self.ahead.clear();
         Ok(())
@@ -1127,7 +1202,7 @@ impl Decoder for Engine {
             self.graph.clear_pages();
             self.batched = None;
             let (mut cached, uses, _) = caches(&mut self.graph);
-            give(&cuda, &self.hp, &mut cached, uses, need)?;
+            give(&cuda, &self.hp, &mut cached, uses, (need, false))?;
         }
         let tower = self.tower.as_ref().ok_or("no tower")?;
         let rows = tower.encode(&cuda, &self.graph.env().kernels, cells, &patches);
