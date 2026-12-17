@@ -51,12 +51,20 @@ fn compare(name: &str, want: &[Vec<f32>], got: &[(usize, Vec<f32>)]) {
         most = w.iter().zip(g).fold(most, |m, (a, b)| m.max((a - b).abs()));
         kls.push(kl(w, g));
         flips += usize::from(best(w) != best(g));
-        each.push(if alike { '=' } else if best(w) == best(g) { '~' } else { 'x' });
+        each.push(if alike {
+            '='
+        } else if best(w) == best(g) {
+            '~'
+        } else {
+            'x'
+        });
     }
     let (mean, top) = (kls.iter().sum::<f64>() / kls.len().max(1) as f64, kls.iter().fold(0f64, |m, &k| m.max(k)));
     let n = got.len();
-    println!("{name:24} {same:3} of {n:3} the same, largest difference {most:.3e}, KL mean {mean:.3e} most {top:.3e}, \
-              {flips} most likely differ");
+    println!(
+        "{name:24} {same:3} of {n:3} the same, largest difference {most:.3e}, KL mean {mean:.3e} most {top:.3e}, \
+              {flips} most likely differ"
+    );
     println!("{:24} {each}", "");
 }
 
@@ -112,7 +120,7 @@ fn main() -> Result<()> {
     e.reset()?;
     e.feed(&prompt, &mut |_, _| {})?;
     let mut got = vec![];
-    for (i, part) in tokens.chunks_exact(8).enumerate() {
+    for (i, part) in tokens.as_chunks::<8>().0.iter().enumerate() {
         for (j, logits) in e.alone(part)?.into_iter().enumerate() {
             got.push((i * 8 + j + 1, logits));
         }

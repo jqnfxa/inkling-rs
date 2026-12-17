@@ -155,6 +155,7 @@ dependencies = [
 name = "ik-cpu"
 version = "0.1.0"
 dependencies = [
+ "ik-model",
  "kernite-cpu",
  "kernite-macros",
 ]

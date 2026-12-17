@@ -24,9 +24,9 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use ik_cpu::{Experts, Format, Matrix, Room, order};
+use ik_cpu::{Experts, Format, Matrix, Room};
 use ik_model::config::Hp;
 use ik_model::vision::{PICTURES, Pictures};
 use kernite_cuda::{Buffer, Cuda, Grid, Memory as Reads, MemoryMut as Writes, Part, Plain};
@@ -645,17 +645,18 @@ pub struct Memory {
     saved_kv: [Mem<Common<f32>>; 2],
     saved_n: [Mem<Common<f32>>; 2],
     windows: Mem<Common<u16>>,
-    /// The tokens' embeddings, which a node's thread writes; what the nodes are given of the experts' input, of tokens
-    /// each alone and, in BF16, two a word, of a batch, the experts and their weights, and the parts that they give,
-    /// `[nodes][t][n]`; each node's input of tokens each alone, in its order, `[nodes][ALONE][n]`; and the logits,
-    /// `[vocab]`.
+    /// The tokens' embeddings, which a node's thread writes; what the nodes are given of the experts' input, the
+    /// tokens' inputs normed, the experts and their weights; the activations of the nodes' pairs of their picks, each
+    /// node's `[picks][its pairs]` after the parts of the nodes before; the nodes' outputs of their picks, each node's
+    /// `[picks][its rows]`, `[nodes][t 8][n / nodes]`, and the slot of each pick there, `[t][8]`, none where the GPU
+    /// has it; and the logits, `[vocab]`.
     embedded: Mem<Common<f32>>,
     xn_host: Mem<Common<f32>>,
-    xb_host: Mem<Common<u32>>,
     ids_host: Mem<Common<u32>>,
     wts_host: Mem<Common<f32>>,
-    parts: Mem<Common<f32>>,
-    ordered: Mem<[f32]>,
+    acts: Mem<[f32]>,
+    cpu: Mem<Common<f32>>,
+    picks_host: Mem<Common<u32>>,
     pub logits_host: Mem<Common<f32>>,
     /// The last token's output normed, which the nodes' rows of the vocabulary head take, and their logits.
     head_x: Mem<Common<f32>>,
@@ -670,8 +671,9 @@ pub struct Memory {
     wo_host: Mem<Common<f32>>,
     /// The index of the greatest logit, of a step that wants it alone.
     pub best_host: Mem<Common<u32>>,
-    /// Each node's room for its part of a batch's experts, which its calls of all the visits share, one at a time.
-    rooms: Vec<Arc<Mutex<Room>>>,
+    /// Each node's room for its part of a batch's experts, which its calls of all the visits share, one at a time,
+    /// and the seconds that its last [`Experts::up`] took.
+    rooms: Vec<Arc<Mutex<(Room, f64)>>>,
     /// The positions that the nodes hold, where a sequence may be longer than the rings of full attention.
     far: Option<Far>,
 }
@@ -913,11 +915,11 @@ impl Memory {
             swa,
             embedded: common(g, cuda, b * n)?,
             xn_host: common(g, cuda, b * n)?,
-            xb_host: common(g, cuda, b * n / 2)?,
             ids_host: common(g, cuda, b * USED)?,
             wts_host: common(g, cuda, b * USED)?,
-            parts: common(g, cuda, nodes * b * n)?,
-            ordered: g.memory(vec![0.0f32; nodes * ALONE * n])?,
+            acts: g.memory(vec![0.0f32; b * USED * hp.n_ff_exp])?,
+            cpu: common(g, cuda, b * USED * n)?,
+            picks_host: common(g, cuda, b * USED)?,
             logits_host: common(g, cuda, ALONE * hp.n_vocab_padded)?,
             head_x: common(g, cuda, n)?,
             head_y: common(g, cuda, hp.n_vocab_padded)?,
@@ -2537,14 +2539,14 @@ impl Memory {
             let [ni, nt, nr] = n.map(|n| n as u32);
             Ok(k.vector.copy_words(g, &items, &mut i, ni, &toks, &mut tk, nt, &rows, &mut r, nr)?)
         });
-        // The input of the tokens that the nodes have experts of, whose pairs have no row of the GPU's, to the host in
-        // BF16. Of a prompt of 8192 tokens, 28% of the tokens of a visit had an expert that the cache did not hold, and
+        // The input of the tokens that the nodes have experts of, whose pairs have no row of the GPU's, to the host. Of
+        // a prompt of 8192 tokens, 28% of the tokens of a visit had an expert that the cache did not hold, and
         // 3.9% one that the GPU did not stream either: copied before the grouping, they slowed the bus's copies of the
         // experts.
-        let access = (m.rows.part(..t * USED), m.att_xn.part(..tn), m.xb_host.part_mut(..tn / 2));
-        gpu.call(g, access, move |(rows, xn, mut xb)| -> Done {
+        let access = (m.rows.part(..t * USED), m.att_xn.part(..tn), m.xn_host.part_mut(..tn));
+        gpu.call(g, access, move |(rows, xn, mut xh)| -> Done {
             let octs = (n / 8) as u32;
-            Ok(k.experts.to_host(Grid::of([t, 1, 1], [128, 1, 1]), &rows, &xn, &mut xb, t, octs)?)
+            Ok(k.experts.to_host(Grid::of([t, 1, 1], [128, 1, 1]), &rows, &xn, &mut xh, t, octs)?)
         });
         // The copies of the experts that the GPU streams, beside the work of the cache's.
         if let Some(st) = &given.stream {
@@ -2596,50 +2598,119 @@ impl Memory {
             });
         }
         // Each node's part of the others, which says what a group of an expert's tokens costs it.
-        for (p, &(place, threads)) in cpus.iter().enumerate() {
-            let (node, held) = (given.at_nodes[ip][p].clone(), given.cached[ip].borrow().held.clone());
-            let format = given.cached[ip].borrow().format;
-            let (room, mut picks) = (m.rooms[p].clone(), vec![]);
-            let cost = given.stream.as_ref().map(|s| s.borrow().cost.clone());
-            let (xb, ids, wts) = (m.xb_host.part(..tn / 2), m.ids_host.part(..t * USED), m.wts_host.part(..t * USED));
-            let access = ((xb, ids, wts, &m.stream_of), m.parts.part_mut(p * tn..(p + 1) * tn));
-            place.call(g, access, move |((xb, ids, wts, stream_of), out)| -> Done {
-                let mut tokens = [0u32; crate::shape::EXPERTS];
-                picks.clear();
-                for (i, (&id, &wt)) in ids.iter().zip(wts).enumerate() {
-                    let e = id as usize;
-                    if held.get(e) == NONE && stream_of.get(e) == Some(&NONE) {
-                        picks.push((i / USED, e, wt));
-                        tokens[e] += 1;
-                    }
-                }
-                let mut room = room.lock().map_err(|_| "a node's room was left by a call that panicked")?;
-                let start = std::time::Instant::now();
-                node.batch(place.grid(1, threads), xb, &picks, &mut room, out)?;
-                if let Some(cost) = &cost {
-                    let groups = tokens.iter().map(|&c| c.div_ceil(4) as usize).sum();
-                    cost.took(format, groups, start.elapsed().as_secs_f64());
-                }
-                Ok(())
-            });
-        }
+        m.node_experts(g, given, cpus, ip, (t, true));
         // Their sum, convolved, onto the stream.
         let nodes = cpus.len();
+        let (most, len) = (t * USED, n / 2 / nodes);
         let access = (&m.count, &m.ins_y, m.wts.part(..t * USED), m.rows.part(..t * USED));
-        gpu.call(g, (access, m.parts.part(..nodes * tn), m.a.part_mut(..tn)), move |(sums, parts, mut a)| {
+        let cpu = (m.cpu.part(..t * USED * n), m.picks_host.part(..t * USED));
+        gpu.call(g, (access, cpu, m.a.part_mut(..tn)), move |(sums, (cpu, picks), mut a)| {
             let (count, y, wts, rows) = sums;
             let (g, pairs, ex) = (each(n / 2, t), 32 * count.iter().sum::<u32>(), &k.experts);
             match nodes {
-                1 => ex.moe_sum::<1>(g, &y, &wts, &rows, &parts, &mut a, n / 2, t, pairs)?,
-                2 => ex.moe_sum::<2>(g, &y, &wts, &rows, &parts, &mut a, n / 2, t, pairs)?,
-                4 => ex.moe_sum::<4>(g, &y, &wts, &rows, &parts, &mut a, n / 2, t, pairs)?,
-                8 => ex.moe_sum::<8>(g, &y, &wts, &rows, &parts, &mut a, n / 2, t, pairs)?,
+                1 => ex.moe_sum::<1>(g, &y, &wts, &rows, &cpu, &picks, &mut a, n / 2, t, pairs, most, len)?,
+                2 => ex.moe_sum::<2>(g, &y, &wts, &rows, &cpu, &picks, &mut a, n / 2, t, pairs, most, len)?,
+                4 => ex.moe_sum::<4>(g, &y, &wts, &rows, &cpu, &picks, &mut a, n / 2, t, pairs, most, len)?,
+                8 => ex.moe_sum::<8>(g, &y, &wts, &rows, &cpu, &picks, &mut a, n / 2, t, pairs, most, len)?,
                 _ => return Err(format!("{nodes} nodes; the engine has 1, 2, 4 or 8").into()),
             }
             Done::Ok(())
         });
         m.convolve(g, given, gpu, ip, |l| &l.ffn_conv, (2 * il + 1) * n * 4, (x, 1), (t, false));
         Ok(())
+    }
+
+    /// Each node's part of the experts of `t` tokens: of their 8, those whose expert the cache has no slot for, and of
+    /// a batch, `batch`, that the GPU does not stream either, as `stream_of` says. Each node's [`Experts::up`] of its
+    /// pairs, and when all the nodes' activations are there, its [`Experts::down`] of its rows, each pick's output at
+    /// its slot of `cpu`, which node 0 writes into `picks_host`, `NONE` of the GPU's picks. A token's input is read
+    /// where it has a pick of the nodes'. Of a batch, what the nodes took says what a group of an expert's tokens
+    /// costs them; of tokens, node 0 counts the uses of the experts.
+    fn node_experts<'e>(
+        &mut self,
+        g: &mut W<'e>,
+        given: &'e Given,
+        cpus: &[(CpuPlace, usize)],
+        ip: usize,
+        (t, batch): (usize, bool),
+    ) {
+        let m = self;
+        let (n, nff, nodes) = (given.hp.n_embd, given.hp.n_ff_exp, cpus.len());
+        let (most, len) = (t * USED, n / nodes);
+        let (held, format) = (given.cached[ip].borrow().held.clone(), given.cached[ip].borrow().format);
+        let cost = given.stream.as_ref().filter(|_| batch).map(|s| s.borrow().cost.clone());
+        // The node's picks, each a token's number and an expert's, and the number of each of the tokens' 8s.
+        let all = held.clone();
+        let choose = move |ids: &[u32], stream_of: &[u32], picks: &mut Vec<(usize, usize)>, at: &mut Vec<usize>| {
+            picks.clear();
+            at.clear();
+            for (i, &id) in ids.iter().enumerate() {
+                let e = id as usize;
+                if held.get(e) == NONE && (!batch || stream_of.get(e) == Some(&NONE)) {
+                    picks.push((i / USED, e));
+                    at.push(i);
+                }
+            }
+        };
+        let grid = move |place: CpuPlace, threads: usize| match batch {
+            true => place.grid(1, threads),
+            false => place.grid(1, threads).spin(NODE_SPIN),
+        };
+        for (p, &(place, threads)) in cpus.iter().enumerate() {
+            let (node, room, choose, all) =
+                (given.at_nodes[ip][p].clone(), m.rooms[p].clone(), choose.clone(), all.clone());
+            let uses = (p == 0 && !batch).then_some(&given.uses);
+            let ((mut picks, mut at), own) = ((vec![], vec![]), node.pairs());
+            let reads = (m.xn_host.part(..t * n), m.ids_host.part(..most), &m.stream_of);
+            let table = if p == 0 { ..most } else { ..0 };
+            let writes = (m.acts.part_mut(most * own.start..most * own.end), m.picks_host.part_mut(table));
+            place.call(g, (reads, writes), move |((xn, ids, stream_of), (act, table))| -> Done {
+                if let Some(uses) = uses {
+                    uses.add(ip, &picked(ids), &all.all());
+                }
+                choose(ids, stream_of, &mut picks, &mut at);
+                table.fill(NONE);
+                if picks.is_empty() {
+                    return Ok(());
+                }
+                let mut room = room.lock().map_err(|_| "a node's room was left by a call that panicked")?;
+                let start = Instant::now();
+                node.up(grid(place, threads), xn, &picks, &mut room.0, &mut act[..picks.len() * own.len()])?;
+                room.1 = start.elapsed().as_secs_f64();
+                if !table.is_empty() {
+                    for (&i, &slot) in at.iter().zip(room.0.slots()) {
+                        table[i] = slot as u32;
+                    }
+                }
+                Ok(())
+            });
+        }
+        let owns: Vec<Range<usize>> = (0..nodes).map(|q| experts::pairs(nff, q, nodes)).collect();
+        for (p, &(place, threads)) in cpus.iter().enumerate() {
+            let (node, room, choose, owns) =
+                (given.at_nodes[ip][p].clone(), m.rooms[p].clone(), choose.clone(), owns.clone());
+            let (mut picks, mut at, cost) = (vec![], vec![], cost.clone());
+            let reads = (m.ids_host.part(..most), &m.stream_of, m.acts.part(..most * nff));
+            let out = m.cpu.part_mut(p * most * len..(p + 1) * most * len);
+            place.call(g, (reads, out), move |((ids, stream_of, acts), out)| -> Done {
+                choose(ids, stream_of, &mut picks, &mut at);
+                if picks.is_empty() {
+                    return Ok(());
+                }
+                let parts: Vec<&[f32]> =
+                    owns.iter().map(|o| &acts[most * o.start..][..picks.len() * o.len()]).collect();
+                let mut room = room.lock().map_err(|_| "a node's room was left by a call that panicked")?;
+                let start = Instant::now();
+                node.down(grid(place, threads), &parts, &picks, &mut room.0, &mut out[..picks.len() * len])?;
+                if let Some(cost) = &cost {
+                    let mut each = [0usize; EXPERTS];
+                    picks.iter().for_each(|&(_, e)| each[e] += 1);
+                    let groups = each.iter().map(|c| c.div_ceil(4)).sum();
+                    cost.took(format, groups, room.1 + start.elapsed().as_secs_f64());
+                }
+                Ok(())
+            });
+        }
     }
 
     /// The experts of a token, after the router: the cache's on the GPU, each node's part of the others, and their sum,
@@ -2762,54 +2833,24 @@ impl Memory {
             });
         }
         // Each node's part of the others, of the tokens at once, each token's as of it alone.
-        for (p, &(place, threads)) in cpus.iter().enumerate() {
-            let (node, held) = (given.at_nodes[ip][p].clone(), given.cached[ip].borrow().held.clone());
-            let uses = (p == 0).then_some(&given.uses);
-            let (room, mut picks, mine) = (m.rooms[p].clone(), vec![], p * ALONE * n);
-            let access = (
-                m.xn_host.part(..tn),
-                m.ids_host.part(..t * USED),
-                m.wts_host.part(..t * USED),
-                (m.parts.part_mut(p * tn..(p + 1) * tn), m.ordered.part_mut(mine..mine + tn)),
-            );
-            place.call(g, access, move |(xn, ids, wts, (out, ordered))| -> Done {
-                if let Some(uses) = &uses {
-                    uses.add(ip, &picked(ids), &held.all());
-                }
-                picks.clear();
-                let tokens = xn.chunks_exact(n).zip(ids.as_chunks::<USED>().0).zip(wts.as_chunks::<USED>().0);
-                for (i, ((xn, ids), wts)) in tokens.enumerate() {
-                    let first = picks.len();
-                    let misses = ids.iter().zip(wts).filter(|&(&id, _)| held.get(id as usize) == NONE);
-                    picks.extend(misses.map(|(&id, &wt)| (i, id as usize, wt)));
-                    if picks.len() > first {
-                        order(&[xn], &mut ordered[i * n..(i + 1) * n]);
-                    }
-                }
-                // Tokens whose experts the GPU all has give parts of 0, with no launch to wake the node's threads.
-                if picks.is_empty() {
-                    out.fill(0.0);
-                    return Ok(());
-                }
-                let mut room = room.lock().map_err(|_| "a node's room was left by a call that panicked")?;
-                Ok(node.step(place.grid(1, threads).spin(NODE_SPIN), ordered, &picks, &mut room, out)?)
-            });
-        }
+        m.node_experts(g, given, cpus, ip, (t, false));
         // Their sum, convolved, onto the stream: of a token, in one launch; of tokens each alone, the sums as one
         // token's, and their convolutions as a batch's, which are each as a token's.
         let nodes = cpus.len();
         let pscale = 1.0 / ((hp.n_conv + 1) as f32).sqrt();
         let ring = (2 * il + 1) * n * 4;
+        let (most, len) = (t * USED, n / nodes);
+        let cpu = (m.cpu.part(..t * USED * n), m.picks_host.part(..t * USED));
         if t > 1 {
-            let access = (&m.ins_y, m.wts.part(..t * USED), m.ids.part(..t * USED), m.parts.part(..nodes * tn));
-            gpu.call(g, (access, m.a.part_mut(..tn)), move |((y, wts, ids, parts), mut a)| -> Done {
+            let access = (&m.ins_y, m.wts.part(..t * USED), m.ids.part(..t * USED), cpu);
+            gpu.call(g, (access, m.a.part_mut(..tn)), move |((y, wts, ids, (cpu, picks)), mut a)| -> Done {
                 let (c, ex) = (e[ip].borrow(), &k.experts);
-                let (g, slots) = (each(n, t), c.slots);
+                let (g, slots, table) = (each(n, t), c.slots, &c.table);
                 match nodes {
-                    1 => ex.moe_rows::<1>(g, &y, &wts, &ids, &c.table, &parts, &mut a, n, slots, t)?,
-                    2 => ex.moe_rows::<2>(g, &y, &wts, &ids, &c.table, &parts, &mut a, n, slots, t)?,
-                    4 => ex.moe_rows::<4>(g, &y, &wts, &ids, &c.table, &parts, &mut a, n, slots, t)?,
-                    8 => ex.moe_rows::<8>(g, &y, &wts, &ids, &c.table, &parts, &mut a, n, slots, t)?,
+                    1 => ex.moe_rows::<1>(g, &y, &wts, &ids, table, &cpu, &picks, &mut a, n, slots, t, most, len)?,
+                    2 => ex.moe_rows::<2>(g, &y, &wts, &ids, table, &cpu, &picks, &mut a, n, slots, t, most, len)?,
+                    4 => ex.moe_rows::<4>(g, &y, &wts, &ids, table, &cpu, &picks, &mut a, n, slots, t, most, len)?,
+                    8 => ex.moe_rows::<8>(g, &y, &wts, &ids, table, &cpu, &picks, &mut a, n, slots, t, most, len)?,
                     _ => return Err(format!("{nodes} nodes; the engine has 1, 2, 4 or 8").into()),
                 }
                 Ok(())
@@ -2818,18 +2859,18 @@ impl Memory {
             return;
         }
         let access = (
-            (&m.ins_y, m.wts.part(..USED), m.places.part(..USED), m.parts.part(..nodes * n)),
+            (&m.ins_y, m.wts.part(..USED), m.places.part(..USED), cpu),
             (m.rings_n.part_mut(ring..ring + n * 4), m.stack.part_mut(x * n..(x + 1) * n)),
         );
-        gpu.call(g, access, move |((y, wts, places, parts), (mut ring, mut x))| -> Done {
+        gpu.call(g, access, move |((y, wts, places, (cpu, picks)), (mut ring, mut x))| -> Done {
             let (c, conv) = (e[ip].borrow(), &w.layers[ip].ffn_conv);
-            let (g, slots) = (each(n, 1), c.slots);
-            let ex = &k.experts;
+            let (g, slots, ex) = (each(n, 1), c.slots, &k.experts);
+            let (r, s) = ((&mut ring, &mut x), (n, slots, most, len, pscale));
             match nodes {
-                1 => ex.moe_res::<1>(g, &y, &wts, &places, &parts, conv, &mut ring, &mut x, n, slots, pscale)?,
-                2 => ex.moe_res::<2>(g, &y, &wts, &places, &parts, conv, &mut ring, &mut x, n, slots, pscale)?,
-                4 => ex.moe_res::<4>(g, &y, &wts, &places, &parts, conv, &mut ring, &mut x, n, slots, pscale)?,
-                8 => ex.moe_res::<8>(g, &y, &wts, &places, &parts, conv, &mut ring, &mut x, n, slots, pscale)?,
+                1 => ex.moe_res::<1>(g, &y, &wts, &places, &cpu, &picks, conv, r.0, r.1, s.0, s.1, s.2, s.3, s.4)?,
+                2 => ex.moe_res::<2>(g, &y, &wts, &places, &cpu, &picks, conv, r.0, r.1, s.0, s.1, s.2, s.3, s.4)?,
+                4 => ex.moe_res::<4>(g, &y, &wts, &places, &cpu, &picks, conv, r.0, r.1, s.0, s.1, s.2, s.3, s.4)?,
+                8 => ex.moe_res::<8>(g, &y, &wts, &places, &cpu, &picks, conv, r.0, r.1, s.0, s.1, s.2, s.3, s.4)?,
                 _ => return Err(format!("{nodes} nodes; the engine has 1, 2, 4 or 8").into()),
             }
             Ok(())

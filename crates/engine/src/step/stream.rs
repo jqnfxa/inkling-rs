@@ -198,10 +198,21 @@ fn shape(hp: &Hp, m: usize) -> (usize, usize) {
     if m == 0 { (2 * nff, n) } else { (n, nff) }
 }
 
+/// The rows of the checkpoint's of an expert's matrix `m` that node `p` of `nodes` has: of gate and up, those of its
+/// pairs; of down, its rows.
+fn part(hp: &Hp, m: usize, p: usize, nodes: usize) -> Range<usize> {
+    match m {
+        0 => {
+            let pairs = experts::pairs(hp.n_ff_exp, p, nodes);
+            2 * pairs.start..2 * pairs.end
+        }
+        _ => experts::rows(hp.n_embd, p, nodes),
+    }
+}
+
 /// The layout's bytes of node `p` of `nodes`'s part of an expert's matrix `m` of `format`.
 fn laid(hp: &Hp, format: Format, m: usize, p: usize, nodes: usize) -> usize {
-    let (n, w) = (hp.n_embd, experts::pairs(hp.n_ff_exp, p, nodes).len());
-    if m == 0 { 2 * w * format.laid(n) } else { n * format.laid(w) }
+    part(hp, m, p, nodes).len() / 8 * format.laid(shape(hp, m).1)
 }
 
 impl Stream {
@@ -388,7 +399,6 @@ impl Stream {
     /// that the slots held, and the work after the experts swapped in, as the tables and the nodes then say, so that
     /// no node's work may be in flight.
     pub fn land(&mut self, (cuda, k, hp): (&Cuda, &Kernels, &Hp), cached: &[RefCell<Cached>], all: bool) -> Done {
-        let (n, nff) = (hp.n_embd, hp.n_ff_exp);
         loop {
             let Some(front) = self.swapping.front() else { return Ok(()) };
             let mut ended = true;
@@ -413,12 +423,9 @@ impl Stream {
                 let slot = place.0;
                 for (mp, laid) in stage.iter().enumerate() {
                     let (p, m) = (mp % nodes, mp / nodes);
-                    let pairs = experts::pairs(nff, p, nodes);
                     let each = frozen.get(p).ok_or("a node past the frozen experts")?[m].len() / EXPERTS;
-                    let per = [n / 64, nff / 64][m];
-                    let (g, [groups, rows, base]) = node(format, m, per, &pairs, n, 1);
+                    let (g, p) = node(hp, format, m, p, nodes, each, 1);
                     let laid = laid.part(z * each..(z + 1) * each)?;
-                    let p = [per, groups, rows, shape(hp, m).0 * per, base, each, 1].map(|x| x as u32);
                     let [words, scales] = slot_each[m];
                     let (words, scales) = (slot * words..(slot + 1) * words, slot * scales..(slot + 1) * scales);
                     let bank = if m == 0 { &mut c.gate_up } else { &mut c.down };
@@ -555,12 +562,9 @@ impl Stream {
             }
             for (mp, laid) in stage.iter().enumerate() {
                 let (p, m) = (mp % nodes, mp / nodes);
-                let pairs = experts::pairs(nff, p, nodes);
                 let each = eaches[p][m];
-                let per = [n / 64, nff / 64][m];
-                let (g, [groups, rows, base]) = node(c.format, m, per, &pairs, n, round.len());
+                let (g, p) = node(hp, c.format, m, p, nodes, each, round.len());
                 let laid = laid.part(..round.len() * each)?;
-                let p = [per, groups, rows, shape(hp, m).0 * per, base, each, round.len()].map(|x| x as u32);
                 let into = (&mut self.codes[m], &mut self.halves[m], &mut self.bytes[m]);
                 unlay(k, c.format, m, g, &laid, into, p)?;
             }
@@ -588,21 +592,23 @@ impl Stream {
     }
 }
 
-/// The grid of [`unlay`] of `many` experts' matrix `m` of rows of `per` groups of a node of `pairs`, rows of `n` values
-/// of down, and its groups a row, rows and first group: of NVFP4 a block's tiles of 8 rows, as the bank has them,
-/// [`ik_gpu::experts::nvfp4_run`], its first group 8 times a row's.
-fn node(format: Format, m: usize, per: usize, pairs: &Range<usize>, n: usize, many: usize) -> (Grid, [usize; 3]) {
-    let tile = if format == Nvfp4 { 8 } else { 1 };
-    let (groups, rows, base) = match m {
-        0 => (per, 2 * pairs.len(), 2 * pairs.start * per),
-        _ => (pairs.len() / 64, n, tile * pairs.start / 64),
+/// The grid of [`unlay`] of `many` experts' matrix `m` of node `p` of `nodes`, of `each` bytes an expert, and the
+/// kernel's numbers: the groups of 64 values of a row, the node's rows, a slot's groups and the node's first, from
+/// row [`part`]'s first. Of NVFP4 a thread takes a row of a block's tile of 8 rows, as the bank has them,
+/// [`ik_gpu::experts::nvfp4_run`].
+fn node(hp: &Hp, format: Format, m: usize, p: usize, nodes: usize, each: usize, many: usize) -> (Grid, [u32; 6]) {
+    let ((rows, k), part) = (shape(hp, m), part(hp, m, p, nodes));
+    let groups = k / 64;
+    let g = match format {
+        Nvfp4 => Grid::of([groups.div_ceil(32), part.len() / 8, many], [32, 8, 1]),
+        Mxfp8 => Grid::of([groups.div_ceil(32), part.len(), many], [32, 1, 1]),
     };
-    (Grid::of([groups.div_ceil(32), rows / tile, many], [32, tile, 1]), [groups, rows, base])
+    (g, [groups, part.len(), rows * groups, part.start * groups, each, many].map(|x| x as u32))
 }
 
 /// Puts back a round's experts of matrix `m`, gate and up where 0, else down, as the bank has them: from `laid`,
 /// in ik-cpu's layout of `format`, into `codes` and the format's scales, `halves` or `bytes`, by `unlay_nvfp4` or
-/// `unlay_mxfp8` on `g`, `p` the kernel's numbers from `per` on.
+/// `unlay_mxfp8` on `g`, `p` the kernel's numbers of [`node`].
 fn unlay(
     k: &Kernels,
     format: Format,
@@ -610,14 +616,13 @@ fn unlay(
     g: Grid,
     laid: &Part<&Buffer<u8>>,
     (codes, halves, bytes): (&mut Buffer<u32>, &mut Buffer<u16>, &mut Buffer<u8>),
-    p: [u32; 7],
+    p: [u32; 6],
 ) -> Done {
-    let ([per, count, rows, slot, base, each, many], ex) = (p, &k.experts);
+    let ([groups, rows, slot, base, each, many], ex) = (p, &k.experts);
     match (format, m) {
-        (Nvfp4, 0) => ex.unlay_nvfp4::<1>(g, laid, codes, halves, per, count, rows, slot, base, each, many)?,
-        (Nvfp4, _) => ex.unlay_nvfp4::<0>(g, laid, codes, halves, per, count, rows, slot, base, each, many)?,
-        (Mxfp8, 0) => ex.unlay_mxfp8::<1>(g, laid, codes, bytes, per, count, rows, slot, base, each, many)?,
-        (Mxfp8, _) => ex.unlay_mxfp8::<0>(g, laid, codes, bytes, per, count, rows, slot, base, each, many)?,
+        (Nvfp4, _) => ex.unlay_nvfp4(g, laid, codes, halves, groups, rows, slot, base, each, many)?,
+        (Mxfp8, 0) => ex.unlay_mxfp8::<1>(g, laid, codes, bytes, groups, rows, rows / 8, slot, base, each, many)?,
+        (Mxfp8, _) => ex.unlay_mxfp8::<0>(g, laid, codes, bytes, groups, rows, rows / 8, slot, base, each, many)?,
     }
     Ok(())
 }
@@ -640,22 +645,19 @@ fn put(
     laid: &Part<&Buffer<u8>>,
     bank: &mut Bank,
     (words, scales): (Range<usize>, Range<usize>),
-    p: [u32; 7],
+    p: [u32; 6],
 ) -> Done {
-    let ([per, count, rows, slot, base, each, many], ex) = (p, &k.experts);
+    let ([groups, rows, slot, base, each, many], ex) = (p, &k.experts);
     match (bank, format, m) {
         (Bank::Nvfp4(codes, halves), Nvfp4, _) => {
             let (codes, halves) = (&mut codes.part_mut(words)?, &mut halves.part_mut(scales)?);
-            match m {
-                0 => ex.unlay_nvfp4::<1>(g, laid, codes, halves, per, count, rows, slot, base, each, many)?,
-                _ => ex.unlay_nvfp4::<0>(g, laid, codes, halves, per, count, rows, slot, base, each, many)?,
-            }
+            ex.unlay_nvfp4(g, laid, codes, halves, groups, rows, slot, base, each, many)?
         }
         (Bank::Mxfp8(codes, bytes), Mxfp8, _) => {
             let (codes, bytes) = (&mut codes.part_mut(words)?, &mut bytes.part_mut(scales)?);
             match m {
-                0 => ex.unlay_mxfp8::<1>(g, laid, codes, bytes, per, count, rows, slot, base, each, many)?,
-                _ => ex.unlay_mxfp8::<0>(g, laid, codes, bytes, per, count, rows, slot, base, each, many)?,
+                0 => ex.unlay_mxfp8::<1>(g, laid, codes, bytes, groups, rows, rows / 8, slot, base, each, many)?,
+                _ => ex.unlay_mxfp8::<0>(g, laid, codes, bytes, groups, rows, rows / 8, slot, base, each, many)?,
             }
         }
         _ => return Err("a bank of another format".into()),

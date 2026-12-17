@@ -11,3 +11,6 @@ kernite-cpu.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+ik-model = { path = "../model" }

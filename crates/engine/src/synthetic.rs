@@ -5,8 +5,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ik_cpu::{Format, mxfp8, nvfp4};
+use ik_cpu::{Format, mxfp8};
 use ik_model::config::Hp;
+use ik_model::numerics::{self, Matrices};
 use ik_model::reference::{Expert, Mat, Numbers, Weights};
 use ik_model::vision::{self, VisionHp, VisionWeights};
 use ik_model::{DraftHp, DraftWeights};
@@ -150,7 +151,9 @@ fn experts(t: &mut Tensors, r: &mut Numbers, hp: &Hp, format: Format, i: usize) 
                     ),
                 };
                 values.extend((0..k).map(|j| match format {
-                    Format::Nvfp4 => nvfp4::e2m1(c[j / 2] >> (4 * (j % 2)) & 15) * nvfp4::e4m3_abs(s[j / 16]) * factor,
+                    Format::Nvfp4 => {
+                        numerics::e2m1(c[j / 2] >> (4 * (j % 2)) & 15) * numerics::e4m3(s[j / 16]) * factor
+                    }
                     Format::Mxfp8 => mxfp8::e4m3(c[j]) * 2f32.powi(i32::from(s[j / 32]) - 127),
                 }));
                 codes.extend(c);
@@ -527,7 +530,7 @@ mod tests {
     use ik_model::Decoder;
     use ik_model::checkpoint::Checkpoint;
     use ik_model::decoder::Cancelled;
-    use ik_model::reference::{Model, Run, situ};
+    use ik_model::reference::{Model, Run};
     use ik_model::sampler::argmax;
     use ik_model::{Sampler, SamplingParams};
 
@@ -634,8 +637,10 @@ mod tests {
         assert_eq!(again, want[at..count]);
     }
 
+    /// The checkpoint has what the engine reads: each expert's codes and scales are the reference's values. And the
+    /// nodes give the output of each pick of an expert that `ik_model::numerics` gives of the codes, bit for bit.
     #[test]
-    fn the_checkpoint_has_what_the_engine_reads_and_its_nodes_give_the_references_experts() {
+    fn the_checkpoint_has_what_the_engine_reads_and_its_nodes_give_the_numerics_experts() {
         let s = Synthetic::new(5);
         let dir = Scratch::new("experts");
         s.write(&dir.0).unwrap();
@@ -644,31 +649,64 @@ mod tests {
         shape::check(&hp).unwrap();
         assert_eq!(hp.is_swa, s.hp.is_swa);
         let nodes = kernite_graph_engine::nodes::<2>().unwrap();
+        let (n, nff) = (hp.n_embd, hp.n_ff_exp);
         let mut r = Numbers::new(9);
-        let x = r.floats(hp.n_embd, 1.0);
-        let mut ordered = vec![0.0; hp.n_embd];
-        ik_cpu::order(&[&x], &mut ordered);
-        let chosen = [(5, 0.25), (17, 0.5), (127, 0.125)];
+        let x = r.floats(n, 1.0);
+        let picks = [(0, 5), (0, 17), (0, 127)];
+        let grid = kernite_cpu::Grid::new(1, 4);
         for (i, l) in s.weights.layers.iter().enumerate() {
             let layer = experts::read(&ck, &hp, i).unwrap();
-            assert_eq!(layer.format, format(&hp, i));
-            let mut got = vec![0.0; hp.n_embd];
-            for node in experts::at_nodes(&hp, &layer, &nodes, None).unwrap() {
-                let (picks, mut out) = (chosen.map(|(e, wt)| (0, e, wt)), vec![0.0; hp.n_embd]);
-                node.step(kernite_cpu::Grid::new(1, 4), &ordered, &picks, &mut ik_cpu::Room::default(), &mut out)
-                    .unwrap();
-                got.iter_mut().zip(&out).for_each(|(g, o)| *g += o);
+            let format = layer.format;
+            assert_eq!(format, super::format(&hp, i));
+            let at = experts::at_nodes(&hp, &layer, &nodes, None).unwrap();
+            let mut rooms: Vec<ik_cpu::Room> = at.iter().map(|_| ik_cpu::Room::default()).collect();
+            let mut acts: Vec<Vec<f32>> = at.iter().map(|node| vec![0.0; picks.len() * node.pairs().len()]).collect();
+            for ((node, room), act) in at.iter().zip(&mut rooms).zip(&mut acts) {
+                node.up(grid, &x, &picks, room, act).unwrap();
             }
-            let mut want = vec![0.0; hp.n_embd];
-            for &(e, wt) in &chosen {
+            let parts: Vec<&[f32]> = acts.iter().map(Vec::as_slice).collect();
+            let mut outs: Vec<Vec<f32>> = at.iter().map(|node| vec![0.0; picks.len() * node.rows().len()]).collect();
+            for ((node, room), out) in at.iter().zip(&mut rooms).zip(&mut outs) {
+                node.down(grid, &parts, &picks, room, out).unwrap();
+            }
+            for (p, &(_, e)) in picks.iter().enumerate() {
+                let of = |m: usize, rows: usize, k: usize| {
+                    let [q, s] = format.row(k);
+                    (&layer.codes[m][e * rows * q..][..rows * q], &layer.scales[m][e * rows * s..][..rows * s])
+                };
+                let ((gq, gs), (dq, ds)) = (of(0, 2 * nff, n), of(1, n, nff));
+                let nibbles = |q: &[u8]| q.iter().flat_map(|b| [b & 15, b >> 4]).collect::<Vec<u8>>();
+                let (gn, dn) = (nibbles(gq), nibbles(dq));
+                let factors = [layer.factors[0][e], layer.factors[1][e]];
                 let ex = &l.experts[e];
-                let gu = ex.gate_up.times(&x);
-                let act: Vec<f32> =
-                    gu.as_chunks().0.iter().map(|&[g, u]| situ(g, u, hp.situ_beta, hp.situ_lb)).collect();
-                want.iter_mut().zip(ex.down.times(&act)).for_each(|(w, y)| *w += wt * y);
+                for (m, (mat, (codes, scales))) in
+                    [(&ex.gate_up, (gq, gs)), (&ex.down, (dq, ds))].into_iter().enumerate()
+                {
+                    let value = |j: usize| match format {
+                        Format::Nvfp4 => {
+                            let c = codes[j / 2] >> (4 * (j % 2)) & 15;
+                            numerics::e2m1(c) * numerics::e4m3(scales[j / 16]) * factors[m]
+                        }
+                        Format::Mxfp8 => mxfp8::e4m3(codes[j]) * 2f32.powi(i32::from(scales[j / 32]) - 127),
+                    };
+                    let same = mat.w.iter().enumerate().all(|(j, w)| w.to_bits() == value(j).to_bits());
+                    assert!(same, "layer {i}, expert {e}, matrix {m}: the checkpoint's values are not the reference's");
+                }
+                let m = match format {
+                    Format::Nvfp4 => Matrices::Nvfp4 { gate_up: (&gn, gs, factors[0]), down: (&dn, ds, factors[1]) },
+                    Format::Mxfp8 => Matrices::Mxfp8 { gate_up: (gq, gs), down: (dq, ds) },
+                };
+                let want = numerics::expert(&m, &x, nff, hp.situ_beta, hp.situ_lb);
+                let slot = rooms[0].slots()[p];
+                let got: Vec<f32> = outs
+                    .iter()
+                    .flat_map(|o| o.chunks_exact(o.len() / picks.len()).nth(slot))
+                    .flatten()
+                    .copied()
+                    .collect();
+                let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&want), "layer {i}, expert {e}");
             }
-            let (worst, most) = apart(&got, &want);
-            assert!(worst <= 1e-4 * most, "layer {i}: {worst} apart of {most}");
         }
     }
 

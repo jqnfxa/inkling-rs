@@ -764,10 +764,15 @@ pub fn slot_bytes(hp: &Hp, format: Format) -> usize {
 }
 
 /// The pairs of each expert that node `p` of `nodes` has: as many groups of 64 as another, or one more.
-pub fn pairs(nff: usize, p: usize, nodes: usize) -> std::ops::Range<usize> {
+pub fn pairs(nff: usize, p: usize, nodes: usize) -> Range<usize> {
     let groups = nff / 64;
     let at = |p: usize| p * groups / nodes * 64;
     at(p)..at(p + 1)
+}
+
+/// The rows of down of each expert that node `p` of `nodes` has, of `n`, a multiple of 16 nodes: as many as another.
+pub fn rows(n: usize, p: usize, nodes: usize) -> Range<usize> {
+    p * n / nodes..(p + 1) * n / nodes
 }
 
 /// The experts of `layer` at each of `nodes`, in memory of each. With `pin`, the GPU that copies from the memory
@@ -790,8 +795,12 @@ pub fn at_nodes(
         beta: hp.situ_beta,
         lb: hp.situ_lb,
     };
+    if !hp.n_embd.is_multiple_of(16 * nodes.len()) {
+        let (n, count) = (hp.n_embd, nodes.len());
+        return Err(format!("{n} values of a token for {count} nodes: no multiple of 16 for each").into());
+    }
     let each = nodes.iter().enumerate().map(|(p, node)| {
-        let pairs = pairs(hp.n_ff_exp, p, nodes.len());
+        let (pairs, rows) = (pairs(hp.n_ff_exp, p, nodes.len()), rows(hp.n_embd, p, nodes.len()));
         let room = |len| {
             let mut near = node.zeros::<u8>(len)?;
             if let Some(cuda) = pin {
@@ -799,7 +808,7 @@ pub fn at_nodes(
             }
             Ok::<_, Error>(near)
         };
-        Experts::new(&source, pairs, room).map(Arc::new)
+        Experts::new(&source, pairs, rows, room).map(Arc::new)
     });
     each.collect()
 }

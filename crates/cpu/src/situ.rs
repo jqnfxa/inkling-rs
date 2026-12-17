@@ -90,6 +90,25 @@ pub(crate) mod tests {
         beta * (g / beta).tanh() / (1.0 + (-g).exp()) * lb * (u / lb).tanh()
     }
 
+    /// The kernel's activations are `ik_model::numerics`' bit for bit, of gates and ups from -80 to 80, near 0 and of
+    /// the bounds of the clamps.
+    #[test]
+    fn the_kernel_is_the_numerics_activation() {
+        let (beta, lb) = (4.0, 25.0);
+        let mut gu: Vec<f32> = floats(2, 1 << 16).iter().map(|x| 40.0 * x).collect();
+        for (i, v) in [0.0, 1e-6, -1e-5, 3e-7, 10.0, -20.0, 80.0, -80.0, 250.0, 500.0, -0.0].into_iter().enumerate() {
+            (gu[i], gu[i + 8], gu[16 * i + 7]) = (v, -v, v);
+        }
+        let mut a = vec![f32::NAN; gu.len() / 2];
+        situ(&gu, &mut a, beta, lb);
+        for (b, (gu, a)) in gu.as_chunks::<16>().0.iter().zip(a.as_chunks::<8>().0).enumerate() {
+            for (c, &got) in a.iter().enumerate() {
+                let want = ik_model::numerics::situ(gu[c], gu[8 + c], beta, lb);
+                assert_eq!(got.to_bits(), want.to_bits(), "block {b} pair {c}: {got} {want}");
+            }
+        }
+    }
+
     /// Gates and ups from -80 to 80, and near 0, to a few parts in a million of the activation.
     #[test]
     fn the_kernel_gives_the_activation() {
