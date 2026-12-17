@@ -93,9 +93,21 @@ pub struct Nvfp4 {
     pub g: f32,
 }
 
+/// The sum of a block's 16 terms in the order of halves: each of the first 8 plus the one 8 on, of those each of the
+/// first 4 plus the one 4 on, then 2 on, then 1 on, as vectors halve and as a warp's lanes add by `shfl.xor`.
+pub fn tree(t: [f32; 16]) -> f32 {
+    let mut t = t;
+    for half in [8, 4, 2, 1] {
+        for i in 0..half {
+            t[i] += t[i + half];
+        }
+    }
+    t[0]
+}
+
 /// `x`, of a multiple of 16 values, quantized to NVFP4: `g = amax / (6 · 448)`; of each block, of the two scales
-/// `e4m3(amax_b / (g · d))`, `d` 6 and 4, the codes `e2m1(x / (s g))`, and the scale of the least sum of `|x - e2m1 ·
-/// (s g)|`, 6's of a tie. Each operation rounds to the nearest f32, the sums in the values' order.
+/// `e4m3(amax_b / (g · d))`, `d` 6 and 4, the codes `e2m1(x / (s g))`, and the scale of the least sum, by [`tree`], of
+/// `|x - e2m1 · (s g)|`, 6's of a tie. Each operation rounds to the nearest f32.
 pub fn nvfp4(x: &[f32]) -> Nvfp4 {
     assert!(x.len().is_multiple_of(16), "{} values", x.len());
     let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
@@ -112,11 +124,12 @@ pub fn nvfp4(x: &[f32]) -> Nvfp4 {
             let s = e4m3_code(a / (g * d));
             let unit = e4m3(s) * g;
             let mut c = [0u8; 16];
-            let mut err = 0f32;
-            for (c, &v) in c.iter_mut().zip(block) {
+            let mut terms = [0f32; 16];
+            for ((c, t), &v) in c.iter_mut().zip(&mut terms).zip(block) {
                 *c = if unit == 0.0 { 0 } else { e2m1_code(v / unit) };
-                err += (v - e2m1(*c) * unit).abs();
+                *t = (v - e2m1(*c) * unit).abs();
             }
+            let err = tree(terms);
             if best.is_none_or(|(e, _, _)| err < e) {
                 best = Some((err, s, c));
             }
@@ -329,7 +342,9 @@ mod tests {
         let k = 2304;
         let x: Vec<f32> = (0..k).map(|i| r.float(1.0) * if i % 320 < 16 { 1e-4 } else { 1.0 }).collect();
         let (q, m) = (nvfp4(&x), mxfp8(&x));
-        for scales in [|w: u64| 0x20 + (w % 40) as u8, |w: u64| if w % 3 == 0 { 0x7e } else { (w % 0x7e) as u8 }] {
+        for scales in
+            [|w: u64| 0x20 + (w % 40) as u8, |w: u64| if w.is_multiple_of(3) { 0x7e } else { (w % 0x7e) as u8 }]
+        {
             let codes: Vec<u8> = (0..k).map(|_| (r.word() & 15) as u8).collect();
             let scales: Vec<u8> = (0..k / 16).map(|_| scales(r.word())).collect();
             let got = dot_nvfp4(&codes, &scales, &q, 0.5);
