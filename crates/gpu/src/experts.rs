@@ -48,7 +48,7 @@ pub mod kernels {
 
     /// Of round `q`, runs `8 q` to `8 q + 7` of `quads`, a multiple of 8, of token `token`'s input `x` and its weights
     /// `g`, into `xn` and `gn`; and of each, the 4 that go at it of `x_w`, the `k`-th of run `q % runs` of 32, into
-    /// `xw` and `gw`, with `into` 1 where there are such; of a round past the runs, none.
+    /// `xw` and `gw`, with `into` 1 where there are such; of a round past the runs, or where `none`, none.
     #[allow(clippy::too_many_arguments)]
     fn fetch(
         x: u64,
@@ -57,6 +57,7 @@ pub mod kernels {
         quads: u32,
         runs: u32,
         q: u32,
+        none: pred,
         xn: [f32; 32],
         gn: [f32; 32],
         xw: [f32; 32],
@@ -74,6 +75,9 @@ pub mod kernels {
                 mov.f32(xw[4 * r + u], 0.0);
                 mov.f32(gw[4 * r + u], 1.0);
             }
+        }
+        if none {
+            bra(fetched);
         }
         setp.ge.u32(past, q, quads);
         if past {
@@ -121,12 +125,13 @@ pub mod kernels {
     /// The 8 experts of token `ctaid.y` of `tokens`, by a block of 128, a thread an expert: those of the largest
     /// sigmoid of their logit plus their bias, a tie going to the lower index, in that order, into `ids` `[tokens][8]`;
     /// their sigmoids over the 8's sum, times `scale`, into `wts`; and their slots of `held` `[128]`, `u32::MAX` of one
-    /// that has none, into `places`. The first two into `ids_h` and `wts_h` too, and the token's input to the experts,
-    /// `x / sqrt(mean(x²) + eps) g` of its `quads` runs of 4 floats of `x`, a multiple of 8, or `x` itself where
-    /// `normed` is not 0, into `x_n`; into `x_h` too, memory that the host reads, where one of the 8 has no slot, for
-    /// the experts that the CPUs have, if `host` is not 0: a batch's go to the host as BF16, by [`to_host`]. And into
-    /// `x_w` again, its runs of 4 in the order that [`nvfp4`]'s gate and up read: the first 4 of each run of 32 in
-    /// turn, then the second 4 of each, and on to the eighth.
+    /// that has none, into `places`. The first two into `ids_h` and `wts_h` too; and where `lays` is not 0, the
+    /// token's input to the experts, `x / sqrt(mean(x²) + eps) g` of its `quads` runs of 4 floats of `x`, a multiple
+    /// of 8, into `x_n`; into `x_h` too, memory that the host reads, where one of the 8 has no slot, for the experts
+    /// that the CPUs have; and into `x_w` again, its runs of 4 in the order that [`nvfp4`]'s gate and up read: the
+    /// first 4 of each run of 32 in turn, then the second 4 of each, and on to the eighth. Of a batch, whose input the
+    /// caller norms and [`to_host`] sends to the host as BF16, it reads none of `x` and writes none of those: of 2048
+    /// tokens, it took 88 us where it copied the input normed already into `x_n` and `x_w`.
     ///
     /// A thread loads its expert's logit, bias and slot and its first round of runs before anything else, so that it
     /// waits for them all at once. It counts the keys before its own, and then finds the expert of its rank, 4 words of
@@ -150,8 +155,7 @@ pub mod kernels {
         quads: u32,
         scale: f32,
         eps: f32,
-        normed: u32,
-        host: u32,
+        lays: u32,
     ) {
         // Keys at 0, sigmoids at 512, ranks at 1024, slots at 1536; and each thread's sum of squares.
         let words: shared<[u32; 512], 16>;
@@ -188,9 +192,12 @@ pub mod kernels {
         }
         let (xn, gn, xw, gw): ([f32; 32], [f32; 32], [f32; 32], [f32; 32]);
         let (into, runs, q): ([u32; 8], u32, u32);
+        // Of a batch, none of the input: not its first round, its squares or its copies.
+        let none: pred;
+        setp.eq.u32(none, lays, 0);
         shr.b32(runs, quads, 3);
         mov.u32(q, t);
-        fetch(x, g, token, quads, runs, q, xn, gn, xw, gw, into);
+        fetch(x, g, token, quads, runs, q, none, xn, gn, xw, gw, into);
         // The token's input normed, its squares summed 4 values at a time, `ntid.x` apart, as kernite-dense's
         // `rms_norm` sums them, 16 a round, whose loads the thread makes before it takes any; then runs of 4 floats, 8
         // a round, `8 q` to `8 q + 7` of each thread's `q`, `tid.x` and every `ntid.x` after, of `quads` a multiple of
@@ -202,6 +209,9 @@ pub mod kernels {
         shl.b32(n, quads, 2);
         mov.f32(ss, 0.0);
         mov.u32(i, t);
+        if none {
+            bra(squared);
+        }
         label(squaring);
         setp.ge.u32(past, i, n);
         if past {
@@ -244,11 +254,6 @@ pub mod kernels {
         add.rn.f32(ss, ss, eps);
         sqrt.rn.f32(ss, ss);
         rcp.rn.f32(f, ss);
-        let raw: pred;
-        setp.eq.u32(raw, normed, 0);
-        if !raw {
-            mov.f32(f, 1.0);
-        }
         sigmoid(sig, l);
         add.rn.f32(key, sig, b);
         mov.u32(base, words);
@@ -351,10 +356,10 @@ pub mod kernels {
                 or.b32(mask, mask, fl[u]);
             }
         }
-        let sends: pred;
-        setp.ne.u32(sends, host, 0);
-        selp.u32(mask, mask, 0, sends);
         setp.ne.u32(away, mask, 0);
+        if none {
+            bra(copied);
+        }
         // Each round's runs as the thread fetched them: normed, into `x_n`, `x_h` and `x_w`; and the next round's.
         label(copying);
         let first: u32;
@@ -370,10 +375,7 @@ pub mod kernels {
         for r in 0..8 {
             let (at_n, at_h, at_w): (u64, u64, u64);
             let (run, placed): (u32, pred);
-            // The weights where the input is not normed already, 1 where it is.
             for u in 0..4 {
-                selp.f32(gn[4 * r + u], gn[4 * r + u], 1.0, raw);
-                selp.f32(gw[4 * r + u], gw[4 * r + u], 1.0, raw);
                 mul.rn.f32(xn[4 * r + u], xn[4 * r + u], f);
                 mul.rn.f32(xn[4 * r + u], xn[4 * r + u], gn[4 * r + u]);
                 mul.rn.f32(xw[4 * r + u], xw[4 * r + u], f);
@@ -394,7 +396,7 @@ pub mod kernels {
             }
         }
         add.u32(q, q, size);
-        fetch(x, g, token, quads, runs, q, xn, gn, xw, gw, into);
+        fetch(x, g, token, quads, runs, q, none, xn, gn, xw, gw, into);
         bra(copying);
         label(copied);
     }
@@ -1314,11 +1316,12 @@ pub mod kernels {
         st.global.f32([at], a_);
     }
 
-    /// The experts' outputs of a batch, before their short convolution: of token `ctaid.y` and channel `i`, the sum of
-    /// `wts[t][k]` times row `pos[t][k]` of `y` `[rows][n]`, for each `k` whose pair the GPU worked out, its row below
-    /// `rows`, and of the `PARTS` rows `cpu[p][t]`, `[PARTS][tokens][n]`, which the NUMA nodes worked out, each times
-    /// its weight, read where a pair's row is not below `rows`; into row `t` of `a`. `wts` and `pos` are `[tokens][8]`,
-    /// `a` `[tokens][n]`. A thread a channel, the token along y.
+    /// The experts' outputs of a batch, before their short convolution: of token `ctaid.y` and channels `2 i` and `2 i
+    /// + 1`, the sums of `wts[t][k]` times row `pos[t][k]` of `y` `[rows][half]`, of BF16 two a word, as the products
+    /// write them, for each `k` whose pair the GPU worked out, its row below `rows`, and of the `PARTS` rows
+    /// `cpu[p][t]`, `[PARTS][tokens][2 half]`, which the NUMA nodes worked out, each times its weight, read where a
+    /// pair's row is not below `rows`; into row `t` of `a`. `wts` and `pos` are `[tokens][8]`, `a` `[tokens][2 half]`.
+    /// A thread a word of a row, `i`, the token along y.
     #[instances(1, 2, 4, 8)]
     pub extern "ptx-kernel" fn moe_sum<const PARTS: usize>(
         y: *const f32,
@@ -1326,18 +1329,19 @@ pub mod kernels {
         pos: *const u32,
         cpu: *const f32,
         a: *mut f32,
-        n: u32,
+        half: u32,
         tokens: u32,
         rows: u32,
     ) {
-        let (block, size, t, i, e, row, k, total): (u32, u32, u32, u32, u32, u32, u32, u32);
+        let (block, size, t, i, e, row, k, total, n, c2): (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
         let (past, inside): (pred, pred);
         let at: u64;
         mov.u32(block, ctaid.x);
         mov.u32(size, ntid.x);
         mov.u32(t, tid.x);
         mad.lo.u32(i, block, size, t);
-        setp.ge.u32(past, i, n);
+        shl.b32(n, half, 1);
+        setp.ge.u32(past, i, half);
         if past {
             ret();
         }
@@ -1346,46 +1350,55 @@ pub mod kernels {
         if past {
             ret();
         }
-        let (sum, v, wt, c): (f32, f32, f32, f32);
+        let (s0, s1, v0, v1, wt, c0, c1): (f32, f32, f32, f32, f32, f32, f32);
         let nodes: pred;
-        mov.f32(sum, 0.0);
+        mov.f32(s0, 0.0);
+        mov.f32(s1, 0.0);
         setp.ne.u32(nodes, 0, 0);
-        mul.lo.u32(total, rows, n);
+        mul.lo.u32(total, rows, half);
         for j in 0..8 {
+            let (w, lo, hi): (u32, u32, u32);
             mad.lo.u32(k, t, 8, j as u32);
             mad.wide.u32(at, k, 4, wts);
             ld.global.nc.f32(wt, [at]);
             mad.wide.u32(at, k, 4, pos);
             ld.global.nc.u32(row, [at]);
-            mov.f32(v, 0.0);
+            mov.u32(w, 0);
             setp.ge.u32(past, row, rows);
             or.pred(nodes, nodes, past);
             if past {
                 bra(summed);
             }
-            mad.lo.u32(e, row, n, i);
+            mad.lo.u32(e, row, half, i);
             setp.lt.u32(inside, e, total);
             mad.wide.u32(at, e, 4, y);
             if inside {
-                ld.global.nc.f32(v, [at]);
+                ld.global.nc.u32(w, [at]);
             }
             label(summed);
-            fma.rn.f32(sum, wt, v, sum);
+            shl.b32(lo, w, 16);
+            and.b32(hi, w, 0xFFFF_0000);
+            mov.b32(v0, lo);
+            mov.b32(v1, hi);
+            fma.rn.f32(s0, wt, v0, s0);
+            fma.rn.f32(s1, wt, v1, s1);
         }
+        shl.b32(c2, i, 1);
         if !nodes {
             bra(added);
         }
         for p in 0..PARTS {
             mad.lo.u32(k, tokens, p as u32, t);
-            mad.lo.u32(e, k, n, i);
+            mad.lo.u32(e, k, n, c2);
             mad.wide.u32(at, e, 4, cpu);
-            ld.global.nc.f32(c, [at]);
-            add.rn.f32(sum, sum, c);
+            ld.global.nc.v2.f32((c0, c1), [at]);
+            add.rn.f32(s0, s0, c0);
+            add.rn.f32(s1, s1, c1);
         }
         label(added);
-        mad.lo.u32(e, t, n, i);
+        mad.lo.u32(e, t, n, c2);
         mad.wide.u32(at, e, 4, a);
-        st.global.f32([at], sum);
+        st.global.v2.f32([at], (s0, s1));
     }
 
     /// The f16 pair of the E2M1 codes of byte `B` of `w`, the low nibble's in the low half, times `sc`'s: a code `s e1
@@ -1466,6 +1479,25 @@ pub mod kernels {
         mov.b32(h, m);
     }
 
+    /// Four values of a pair's row of the products, `v0` to `v3`, as two words of halves, the first value in the low
+    /// half of `w[0]`: with `UP`, the SITU, which is under `beta lb` in magnitude, as f16; else the down's sums, which
+    /// no such bound keeps from what f16 holds, as BF16.
+    fn pack<const UP: usize>(w: [b32; 2], v0: f32, v1: f32, v2: f32, v3: f32) {
+        if UP == 1 {
+            let (lo, hi): (f16x2, f16x2);
+            cvt.rn.f16x2.f32(lo, v1, v0);
+            cvt.rn.f16x2.f32(hi, v3, v2);
+            mov.b32(w[0], lo);
+            mov.b32(w[1], hi);
+        } else {
+            let (lo, hi): (bf16x2, bf16x2);
+            cvt.rn.bf16x2.f32(lo, v1, v0);
+            cvt.rn.bf16x2.f32(hi, v3, v2);
+            mov.b32(w[0], lo);
+            mov.b32(w[1], hi);
+        }
+    }
+
     /// The sums of a block of `group_nvfp4`'s or `group_mxfp8`'s, `acc`, traded into `out` as kernite-dense's `gemm`
     /// trades its: with `UP`, first the SITU of each gate and up, rows g and g + 8 of tile `2 j + h`, into `acc[8 n + 4
     /// j + 2 h + p]`, of pair 2c + p of tile n; then each lane takes 4 values of pair g of each tile, `out[4 v + i]`,
@@ -1517,9 +1549,12 @@ pub mod kernels {
 
     /// The products of a batch's pairs of a token and an expert that the cache holds, in NVFP4, on the tensor cores in
     /// f16: with `UP` each pair's gate and up rows, as [`super::nvfp4_row`] has them, times its token's row of `x`
-    /// `[tokens][64 steps]`, into the SITU of each, else its expert's rows times its row of `x` `[tokens][64 steps]`;
-    /// into the pair's row of `y`, `quads` runs of 4 floats. The matrix has `8 quads` rows with `UP`, `4 quads` else,
-    /// of `64 steps` values, which the bank holds a step of 8 rows of together, [`super::nvfp4_run`].
+    /// `[tokens][64 steps]`, into the SITU of each, else its expert's rows times its row of `x` `[tokens][64 steps]`,
+    /// the SITU that `UP` wrote, f16 two a word; into the pair's row of `y`, `quads` runs of 4 values, two words a run,
+    /// as [`pack`] packs them. The matrix has `8 quads` rows with `UP`, `4 quads` else, of `64 steps` values, which
+    /// the bank holds a step of 8 rows of together, [`super::nvfp4_run`]. f16 and BF16 of the pairs' rows, against
+    /// f32, gave a prompt of 8192 tokens 141 MB more of the cache of experts at 2048 a step, and its steps 3.9% of
+    /// their time.
     ///
     /// A block is a warp, `[4][8]`, as kernite-dense's `gemm`'s, of an item of 32 pairs of one expert: item `ctaid.y`
     /// has slot `items[2 ctaid.y]` and expert `items[2 ctaid.y + 1]`, and the pairs of rows `8 (ctaid.y + n nctaid.y) +
@@ -1710,15 +1745,26 @@ pub mod kernels {
                     mad.lo.u32(e, c, 2, e);
                     add.u32(e, e, s as u32);
                     setp.lt.u32(inside, e, tx);
-                    mad.wide.u32(at, e, 16, x);
-                    if inside {
-                        ld.global.nc.v4.f32((v[4 * s], v[4 * s + 1], v[4 * s + 2], v[4 * s + 3]), [at]);
+                    if UP == 1 {
+                        mad.wide.u32(at, e, 16, x);
+                        if inside {
+                            ld.global.nc.v4.f32((v[4 * s], v[4 * s + 1], v[4 * s + 2], v[4 * s + 3]), [at]);
+                        }
+                    } else {
+                        mov.b32(b[4 * n + 2 * s], 0);
+                        mov.b32(b[4 * n + 2 * s + 1], 0);
+                        mad.wide.u32(at, e, 8, x);
+                        if inside {
+                            ld.global.nc.v2.b32((b[4 * n + 2 * s], b[4 * n + 2 * s + 1]), [at]);
+                        }
                     }
                 }
                 label(read);
-                for s in 0..2 {
-                    cvt.rn.f16x2.f32(b[4 * n + 2 * s], v[4 * s + 1], v[4 * s]);
-                    cvt.rn.f16x2.f32(b[4 * n + 2 * s + 1], v[4 * s + 3], v[4 * s + 2]);
+                if UP == 1 {
+                    for s in 0..2 {
+                        cvt.rn.f16x2.f32(b[4 * n + 2 * s], v[4 * s + 1], v[4 * s]);
+                        cvt.rn.f16x2.f32(b[4 * n + 2 * s + 1], v[4 * s + 3], v[4 * s + 2]);
+                    }
                 }
             }
             for s in 0..2 {
@@ -1788,9 +1834,11 @@ pub mod kernels {
         if past {
             bra(quads_stored);
         }
+        let halves: [b32; 2];
+        pack::<UP>(halves, out[0], out[1], out[2], out[3]);
         mad.lo.u32(e, t, quads, col);
-        mad.wide.u32(at, e, 16, y);
-        st.global.v4.f32([at], (out[0], out[1], out[2], out[3]));
+        mad.wide.u32(at, e, 8, y);
+        st.global.v2.b32([at], (halves[0], halves[1]));
         for i in 0..4 * runs - 4 {
             mov.f32(out[i], out[i + 4]);
         }
@@ -1809,8 +1857,9 @@ pub mod kernels {
 
     /// The products of a batch's pairs of a token and an expert that the cache holds, in MXFP8, on the tensor cores in
     /// f16: with `UP` each pair's gate and up rows, interleaved, times its token's row of `x` `[tokens][32 groups]`,
-    /// into the SITU of each, else its expert's rows times its row of `x` `[tokens][32 groups]`; into the pair's row of
-    /// `y`, `quads` runs of 4 floats. The matrix has `8 quads` rows with `UP`, `4 quads` else, of `32 groups` values.
+    /// into the SITU of each, else its expert's rows times its row of `x` `[tokens][32 groups]`, the SITU that `UP`
+    /// wrote, f16 two a word; into the pair's row of `y`, `quads` runs of 4 values, two words a run, as [`pack`] packs
+    /// them. The matrix has `8 quads` rows with `UP`, `4 quads` else, of `32 groups` values.
     ///
     /// A block is a warp, `[4][8]`, as kernite-dense's `gemm`'s, of an item of 32 pairs of one expert: item `ctaid.y`
     /// has slot `items[2 ctaid.y]` and expert `items[2 ctaid.y + 1]`, and the pairs of rows `8 (ctaid.y + n nctaid.y) +
@@ -1990,15 +2039,26 @@ pub mod kernels {
                 mad.lo.u32(e, c, 2, e);
                 add.u32(e, e, s as u32);
                 setp.lt.u32(inside, e, tx);
-                mad.wide.u32(at, e, 16, x);
-                if inside {
-                    ld.global.nc.v4.f32((v[4 * s], v[4 * s + 1], v[4 * s + 2], v[4 * s + 3]), [at]);
+                if UP == 1 {
+                    mad.wide.u32(at, e, 16, x);
+                    if inside {
+                        ld.global.nc.v4.f32((v[4 * s], v[4 * s + 1], v[4 * s + 2], v[4 * s + 3]), [at]);
+                    }
+                } else {
+                    mov.b32(b[4 * n + 2 * s], 0);
+                    mov.b32(b[4 * n + 2 * s + 1], 0);
+                    mad.wide.u32(at, e, 8, x);
+                    if inside {
+                        ld.global.nc.v2.b32((b[4 * n + 2 * s], b[4 * n + 2 * s + 1]), [at]);
+                    }
                 }
             }
             label(read);
-            for s in 0..2 {
-                cvt.rn.f16x2.f32(b[4 * n + 2 * s], v[4 * s + 1], v[4 * s]);
-                cvt.rn.f16x2.f32(b[4 * n + 2 * s + 1], v[4 * s + 3], v[4 * s + 2]);
+            if UP == 1 {
+                for s in 0..2 {
+                    cvt.rn.f16x2.f32(b[4 * n + 2 * s], v[4 * s + 1], v[4 * s]);
+                    cvt.rn.f16x2.f32(b[4 * n + 2 * s + 1], v[4 * s + 3], v[4 * s + 2]);
+                }
             }
         }
         for m in 0..4 {
@@ -2069,9 +2129,11 @@ pub mod kernels {
         if past {
             bra(quads_stored);
         }
+        let halves: [b32; 2];
+        pack::<UP>(halves, out[0], out[1], out[2], out[3]);
         mad.lo.u32(e, t, quads, col);
-        mad.wide.u32(at, e, 16, y);
-        st.global.v4.f32([at], (out[0], out[1], out[2], out[3]));
+        mad.wide.u32(at, e, 8, y);
+        st.global.v2.b32([at], (halves[0], halves[1]));
         for i in 0..4 * runs - 4 {
             mov.f32(out[i], out[i + 4]);
         }
@@ -2107,18 +2169,30 @@ pub mod kernels {
         }
     }
 
-    /// Of each row of `x` `[rows][64 steps]`, its two terms of NVFP4, which [`group_fp4`] multiplies: the row's scale
-    /// `g`, its largest magnitude over 6 times 448, into `gs`; of each 16 values, an E4M3 scale, their largest magnitude
-    /// over 6 g, and their E2M1 codes, each value over the scale times g, each rounded to the nearest and held to the
-    /// largest; then the same of what those leave of the values, under the same g. Of each run of 64 values, `codes`
-    /// has 16 words, `[4][2][2]`: of lane `l` of a product, of each term, values `8 l` to `8 l + 7`, then those 32 on,
-    /// value `i` of a word in its nibble `i`; and `scales` 2, the 4 scales of each term, the first in the low byte.
+    /// The two f16 of word `w`, the low half's first, into `lo` and `hi`.
+    fn halves(w: b32, lo: f32, hi: f32) {
+        let hs: f16x2;
+        let (h0, h1): (f16, f16);
+        mov.b32(hs, w);
+        mov.b32((h0, h1), hs);
+        cvt.f32.f16(lo, h0);
+        cvt.f32.f16(hi, h1);
+    }
+
+    /// Of each row of `x` `[rows][64 steps]`, of f32, or with `HALF` of f16 two a word, as the gate and up's products
+    /// write the SITU, [`pack`], its two terms of NVFP4, which [`group_fp4`] multiplies: the row's scale `g`, its
+    /// largest magnitude over 6 times 448, into `gs`; of each 16 values, an E4M3 scale, their largest magnitude over 6
+    /// g, and their E2M1 codes, each value over the scale times g, each rounded to the nearest and held to the largest;
+    /// then the same of what those leave of the values, under the same g. Of each run of 64 values, `codes` has 16
+    /// words, `[4][2][2]`: of lane `l` of a product, of each term, values `8 l` to `8 l + 7`, then those 32 on, value
+    /// `i` of a word in its nibble `i`; and `scales` 2, the 4 scales of each term, the first in the low byte.
     ///
     /// A warp a row, `tid.y + ntid.y ctaid.y`, of a grid of one block along x, and a lane a run, `tid.x` and every
     /// `ntid.x` after: the lanes find the row's largest magnitude first, then read the row again. A warp past the rows
     /// reads and writes nothing.
     #[cfg(feature = "blackwell")]
-    pub extern "ptx-kernel" fn quantize(
+    #[instances(0, 1)]
+    pub extern "ptx-kernel" fn quantize<const HALF: usize>(
         x: *const f32,
         codes: *mut u32,
         scales: *mut u32,
@@ -2157,12 +2231,24 @@ pub mod kernels {
             shl.b32(e, e, 4);
             add.u32(e, e, u as u32);
             setp.lt.u32(inside, e, units);
-            mad.wide.u32(at, e, 16, x);
             for i in 0..4 {
                 mov.f32(v[i], 0.0);
             }
-            if inside {
-                ld.global.nc.v4.f32((v[0], v[1], v[2], v[3]), [at]);
+            if HALF == 0 {
+                mad.wide.u32(at, e, 16, x);
+                if inside {
+                    ld.global.nc.v4.f32((v[0], v[1], v[2], v[3]), [at]);
+                }
+            } else {
+                let (w0, w1): (b32, b32);
+                mov.b32(w0, 0);
+                mov.b32(w1, 0);
+                mad.wide.u32(at, e, 8, x);
+                if inside {
+                    ld.global.nc.v2.b32((w0, w1), [at]);
+                }
+                halves(w0, v[0], v[1]);
+                halves(w1, v[2], v[3]);
             }
             for i in 0..4 {
                 abs.f32(a, v[i]);
@@ -2214,12 +2300,24 @@ pub mod kernels {
             shl.b32(e, e, 4);
             add.u32(e, e, u as u32);
             setp.lt.u32(inside, e, units);
-            mad.wide.u32(at, e, 16, x);
             for i in 0..4 {
                 mov.f32(v[4 * u + i], 0.0);
             }
-            if inside {
-                ld.global.nc.v4.f32((v[4 * u], v[4 * u + 1], v[4 * u + 2], v[4 * u + 3]), [at]);
+            if HALF == 0 {
+                mad.wide.u32(at, e, 16, x);
+                if inside {
+                    ld.global.nc.v4.f32((v[4 * u], v[4 * u + 1], v[4 * u + 2], v[4 * u + 3]), [at]);
+                }
+            } else {
+                let (w0, w1): (b32, b32);
+                mov.b32(w0, 0);
+                mov.b32(w1, 0);
+                mad.wide.u32(at, e, 8, x);
+                if inside {
+                    ld.global.nc.v2.b32((w0, w1), [at]);
+                }
+                halves(w0, v[4 * u], v[4 * u + 1]);
+                halves(w1, v[4 * u + 2], v[4 * u + 3]);
             }
         }
         // `w[2 (4 t + q) + i]`: of term t, values 8 i on of the 16 of `q`; `sw[t]` the term's 4 scales.
@@ -2316,11 +2414,16 @@ pub mod kernels {
     /// the matrix's from the lanes of even `tid.x` for row `g` of a tile and of odd for row `g + 8`, and the x's from
     /// each lane for its pair `g`; each product is of both terms, on the matrix's codes. The sums are times the
     /// expert's factor of `factors` `[128]` and that of the pair's row of `xg` after, then traded and written as
-    /// `group_nvfp4`'s. The block copies each step's codes, scales and x to shared memory, `cp.async`, three steps
-    /// before it multiplies them: as the bank lays out a step of 8 rows, [`super::nvfp4_run`], a warp's copy of a
-    /// step's codes or scales is whole lines of memory.
+    /// `group_nvfp4`'s. The block copies each step's codes, scales and x to shared memory, `cp.async`, a step before
+    /// it multiplies them: as the bank lays out a step of 8 rows, [`super::nvfp4_run`], a warp's copy of a step's
+    /// codes or scales is whole lines of memory, which it starts once a step, past the compares that bound its lanes'
+    /// bits. Two stages, 24 KB, leave room for four blocks an SM, as its 128 registers do: of a prompt of 8192 tokens,
+    /// where it copied and compared in each half of a step, it took 303 ms, 291 once a step, and 280 of four blocks an
+    /// SM, where three were of 132 registers; with four stages, 47 KB, two blocks of a full visit's 4446 took 1037 us,
+    /// three 948.
     #[cfg(feature = "blackwell")]
     #[instances(0, 1)]
+    #[maxnreg(128)]
     pub extern "ptx-kernel" fn group_fp4<const UP: usize>(
         codes: *const u32,
         scales: *const u16,
@@ -2462,28 +2565,20 @@ pub mod kernels {
         mad.lo.u32(tile, nby, w, tile);
         mad.lo.u32(pr, tile, 8, g);
         shl.b32(tx2, txs, 1);
-        // Four stages of a step's operands in shared memory: the warps' codes, `[4][4][32]` runs of 16 bytes, of tile
+        // Two stages of a step's operands in shared memory: the warps' codes, `[4][4][32]` runs of 16 bytes, of tile
         // m and warp w at `2048 m + 512 w`, lane L's at 16 L, as `ldmatrix` takes them; their scales, `[2][4][32]`
         // words, words `32 j + L` of warp w at `512 j + 128 w + 4 L`, rows `g` and `g + 8` of a tile together; of `x`,
         // `[4][8][4]` runs of 16 bytes, of tile n, pair g, lane c, and its scales, `[4][8][2]` words 16 bytes a pair
         // apart, as a block of `[4][8]` keeps its threads apart. Each tile's place is past the others', for kernite to
-        // keep the threads apart. A step is copied three steps ahead, `cp.async`, as the step before is multiplied.
+        // keep the threads apart. A step is copied a step ahead, `cp.async`, as the step before is multiplied.
         let wc0: shared<[u32; 2048], 16>;
         let wc1: shared<[u32; 2048], 16>;
-        let wc2: shared<[u32; 2048], 16>;
-        let wc3: shared<[u32; 2048], 16>;
         let ws0: shared<[u32; 256], 16>;
         let ws1: shared<[u32; 256], 16>;
-        let ws2: shared<[u32; 256], 16>;
-        let ws3: shared<[u32; 256], 16>;
         let xc0: shared<[u32; 512], 16>;
         let xc1: shared<[u32; 512], 16>;
-        let xc2: shared<[u32; 512], 16>;
-        let xc3: shared<[u32; 512], 16>;
         let xs0: shared<[u32; 128], 16>;
         let xs1: shared<[u32; 128], 16>;
-        let xs2: shared<[u32; 128], 16>;
-        let xs3: shared<[u32; 128], 16>;
         let (woff, wcopy, soff, sread, xoff, xread, xsoff, xsread): (u32, u32, u32, u32, u32, u32, u32, u32);
         mul.lo.u32(woff, lane, 16);
         mad.lo.u32(woff, w, 512, woff);
@@ -2515,18 +2610,12 @@ pub mod kernels {
         if past {
             bra(zeroed);
         }
-        for j4 in 0..4 {
+        for j4 in 0..2 {
             if j4 == 0 {
                 mov.u32(base, wc0);
             }
             if j4 == 1 {
                 mov.u32(base, wc1);
-            }
-            if j4 == 2 {
-                mov.u32(base, wc2);
-            }
-            if j4 == 3 {
-                mov.u32(base, wc3);
             }
             add.u32(base, base, wcopy);
             for m in 0..4 {
@@ -2538,12 +2627,6 @@ pub mod kernels {
             if j4 == 1 {
                 mov.u32(base, ws1);
             }
-            if j4 == 2 {
-                mov.u32(base, ws2);
-            }
-            if j4 == 3 {
-                mov.u32(base, ws3);
-            }
             add.u32(base, base, soff);
             for j in 0..2 {
                 st.shared.b32([base + (512 * j) as u32], zr);
@@ -2554,12 +2637,6 @@ pub mod kernels {
             if j4 == 1 {
                 mov.u32(base, xc1);
             }
-            if j4 == 2 {
-                mov.u32(base, xc2);
-            }
-            if j4 == 3 {
-                mov.u32(base, xc3);
-            }
             add.u32(base, base, xoff);
             st.shared.v4.b32([base], (zr, zr, zr, zr));
         }
@@ -2567,18 +2644,12 @@ pub mod kernels {
         if past {
             bra(zeroed);
         }
-        for j4 in 0..4 {
+        for j4 in 0..2 {
             if j4 == 0 {
                 mov.u32(base, xs0);
             }
             if j4 == 1 {
                 mov.u32(base, xs1);
-            }
-            if j4 == 2 {
-                mov.u32(base, xs2);
-            }
-            if j4 == 3 {
-                mov.u32(base, xs3);
             }
             add.u32(base, base, xsoff);
             st.shared.b32([base], zr);
@@ -2617,48 +2688,164 @@ pub mod kernels {
         for i in 0..4 {
             mov.u32(sa[i], 0);
         }
-        // Round `s` of 4 steps: in its step k, each thread waits for its copies of step `s + k - 3` and the block
-        // for all of them, at the barrier, past which each is done with stage k, of step `s + k - 4`, which it copies
-        // step `s + k` into, as it multiplies step `s + k - 3`, of stage `(k + 1) % 4`, where it is one. Round 0
-        // copies steps 0 to 3 alone. The rounds end at the top alone, where the copies in flight are those of the
-        // stages the round after reads last.
-        let steps3: u32;
-        add.u32(steps3, steps, 3);
+        // Round `s` of 2 steps: in its step k, each thread waits for its copies of step `s + k - 1` and the block
+        // for all of them, at the barrier, past which each is done with stage k, of step `s + k - 2`, which it copies
+        // step `s + k` into, as it multiplies step `s + k - 1`, of stage `(k + 1) % 2`, where it is one. Round 0
+        // copies step 0 alone. The rounds end at the top alone, where the copies in flight are those of the stage
+        // the round after reads first.
+        let steps1: u32;
+        add.u32(steps1, steps, 1);
         mov.u32(s, 0);
         label(top);
-        setp.ge.u32(past, s, steps3);
+        setp.ge.u32(past, s, steps1);
         if past {
             bra(done);
         }
-        for k in 0..4 {
-            let kk = (k + 1) % 4;
-            cp.r#async.wait_group(2);
+        for k in 0..2 {
+            let kk = (k + 1) % 2;
+            cp.r#async.wait_group(0);
             bar.sync(0);
             add.u32(sc, s, k as u32);
-            // In halves h, of tiles 2 h and 2 h + 1: the fragments of step `s + k - 3`, where it is one; the copies of
-            // step `s + k` of the two tiles' codes, and with h = 0 the scales and with h = 1 x's; then the products,
-            // so that the tensor cores work while the warp copies.
+            // The copies of step `s + k` of the four tiles' codes, the scales and x's, past the compares that bound each
+            // lane's bits once a step; then in halves h, of tiles 2 h and 2 h + 1, the fragments of step `s + k - 1`
+            // and their products, where it is one.
+            setp.ge.u32(past, c, 4);
+            if past {
+                bra(copied);
+            }
+            setp.ge.u32(past, g, 8);
+            if past {
+                bra(copied);
+            }
+            setp.ge.u32(past, w, 4);
+            if past {
+                bra(copied);
+            }
+            setp.gt.u32(past, sq, slots);
+            if past {
+                bra(copied);
+            }
+            setp.gt.u32(past, kh, 1);
+            if past {
+                bra(copied);
+            }
+            setp.gt.u32(past, kq, 1);
+            if past {
+                bra(copied);
+            }
+            setp.gt.u32(past, cq, 1);
+            if past {
+                bra(copied);
+            }
+            setp.gt.u32(past, sg, 7);
+            if past {
+                bra(copied);
+            }
+            setp.gt.u32(past, sh, 1);
+            if past {
+                bra(copied);
+            }
+            mul.lo.u32(sr, sq, rows);
+            mad.lo.u32(dc, kh, 8, sr);
+            mad.lo.u32(ds, sh, 8, sr);
+            if UP == 1 {
+                mad.lo.u32(ds, cq, 16, ds);
+            } else {
+                mad.lo.u32(ds, cq, nx16, ds);
+            }
+            if k == 0 {
+                mov.u32(base, wc0);
+            }
+            if k == 1 {
+                mov.u32(base, wc1);
+            }
+            add.u32(base, base, wcopy);
+            for m in 0..4 {
+                add.u32(e, dc, rm[m]);
+                mul.lo.u32(e, e, groups);
+                mad.lo.u32(e, sc, 16, e);
+                mad.lo.u32(e, g, 2, e);
+                add.u32(e, e, kq);
+                setp.lt.u32(inside, e, tw);
+                mad.wide.u32(at, e, 16, codes);
+                if inside {
+                    cp.r#async.ca.shared.global([base + (2048 * m) as u32], [at], 16);
+                }
+            }
+            if k == 0 {
+                mov.u32(base, ws0);
+            }
+            if k == 1 {
+                mov.u32(base, ws1);
+            }
+            add.u32(base, base, soff);
+            for j in 0..2 {
+                add.u32(e, ds, rs[j]);
+                mul.lo.u32(e, e, steps);
+                mad.lo.u32(e, sc, 8, e);
+                add.u32(e, e, sg);
+                setp.lt.u32(inside, e, ts);
+                mad.wide.u32(at, e, 4, scales);
+                if inside {
+                    cp.r#async.ca.shared.global([base + (512 * j) as u32], [at], 4);
+                }
+            }
+            if UP == 1 {
+                setp.gt.u32(past, xq, xrows);
+                if past {
+                    bra(copied);
+                }
+            } else {
+                mov.u32(xq, pr);
+            }
+            if k == 0 {
+                mov.u32(base, xc0);
+            }
+            if k == 1 {
+                mov.u32(base, xc1);
+            }
+            add.u32(base, base, xoff);
+            mad.lo.u32(e, xq, steps, sc);
+            mad.lo.u32(e, e, 4, c);
+            setp.lt.u32(inside, e, tx);
+            mad.wide.u32(at, e, 16, xc);
+            if inside {
+                cp.r#async.ca.shared.global([base], [at], 16);
+            }
+            setp.ge.u32(past, c, 2);
+            if past {
+                bra(copied);
+            }
+            if k == 0 {
+                mov.u32(base, xs0);
+            }
+            if k == 1 {
+                mov.u32(base, xs1);
+            }
+            add.u32(base, base, xsoff);
+            mad.lo.u32(e, xq, steps, sc);
+            mad.lo.u32(e, e, 2, c);
+            setp.lt.u32(inside, e, tx2);
+            mad.wide.u32(at, e, 4, xs);
+            if inside {
+                cp.r#async.ca.shared.global([base], [at], 4);
+            }
+            label(copied);
+            setp.ge.u32(past, sc, steps1);
+            if past {
+                bra(computed);
+            }
+            setp.lt.u32(past, sc, 1);
+            if past {
+                bra(computed);
+            }
             for h in 0..2 {
-                setp.ge.u32(past, sc, steps3);
-                if past {
-                    bra(fragments);
-                }
-                setp.lt.u32(past, sc, 3);
-                if past {
-                    bra(fragments);
-                }
                 if h == 0 {
                     if kk == 0 {
                         mov.u32(base, xc0);
                     }
                     if kk == 1 {
                         mov.u32(base, xc1);
-                    }
-                    if kk == 2 {
-                        mov.u32(base, xc2);
-                    }
-                    if kk == 3 {
-                        mov.u32(base, xc3);
                     }
                     add.u32(base, base, xread);
                     for n in 0..4 {
@@ -2672,12 +2859,6 @@ pub mod kernels {
                     if kk == 1 {
                         mov.u32(base, xs1);
                     }
-                    if kk == 2 {
-                        mov.u32(base, xs2);
-                    }
-                    if kk == 3 {
-                        mov.u32(base, xs3);
-                    }
                     add.u32(base, base, xsread);
                     for n in 0..4 {
                         ld.shared.v2.u32((sb[2 * n], sb[2 * n + 1]), [base + (128 * n) as u32]);
@@ -2689,12 +2870,6 @@ pub mod kernels {
                     }
                     if kk == 1 {
                         mov.u32(base, wc1);
-                    }
-                    if kk == 2 {
-                        mov.u32(base, wc2);
-                    }
-                    if kk == 3 {
-                        mov.u32(base, wc3);
                     }
                     add.u32(base, base, woff);
                     ldmatrix
@@ -2710,174 +2885,10 @@ pub mod kernels {
                     if kk == 1 {
                         mov.u32(base, ws1);
                     }
-                    if kk == 2 {
-                        mov.u32(base, ws2);
-                    }
-                    if kk == 3 {
-                        mov.u32(base, ws3);
-                    }
                     add.u32(base, base, sread);
                     ld.shared.v2.u32((s0, s1), [base + (512 * (m / 2) + 64 * (m % 2)) as u32]);
                     selp.b32(sa[m], s1, s0, odd);
                     and.b32(sa[m], sa[m], 0x7F7F_7F7F);
-                }
-                label(fragments);
-                setp.ge.u32(past, c, 4);
-                if past {
-                    bra(copied);
-                }
-                setp.ge.u32(past, g, 8);
-                if past {
-                    bra(copied);
-                }
-                setp.ge.u32(past, w, 4);
-                if past {
-                    bra(copied);
-                }
-                setp.gt.u32(past, sq, slots);
-                if past {
-                    bra(copied);
-                }
-                setp.gt.u32(past, kh, 1);
-                if past {
-                    bra(copied);
-                }
-                setp.gt.u32(past, kq, 1);
-                if past {
-                    bra(copied);
-                }
-                setp.gt.u32(past, cq, 1);
-                if past {
-                    bra(copied);
-                }
-                setp.gt.u32(past, sg, 7);
-                if past {
-                    bra(copied);
-                }
-                setp.gt.u32(past, sh, 1);
-                if past {
-                    bra(copied);
-                }
-                mul.lo.u32(sr, sq, rows);
-                mad.lo.u32(dc, kh, 8, sr);
-                mad.lo.u32(ds, sh, 8, sr);
-                if UP == 1 {
-                    mad.lo.u32(ds, cq, 16, ds);
-                } else {
-                    mad.lo.u32(ds, cq, nx16, ds);
-                }
-                if k == 0 {
-                    mov.u32(base, wc0);
-                }
-                if k == 1 {
-                    mov.u32(base, wc1);
-                }
-                if k == 2 {
-                    mov.u32(base, wc2);
-                }
-                if k == 3 {
-                    mov.u32(base, wc3);
-                }
-                add.u32(base, base, wcopy);
-                for m in 2 * h..2 * h + 2 {
-                    add.u32(e, dc, rm[m]);
-                    mul.lo.u32(e, e, groups);
-                    mad.lo.u32(e, sc, 16, e);
-                    mad.lo.u32(e, g, 2, e);
-                    add.u32(e, e, kq);
-                    setp.lt.u32(inside, e, tw);
-                    mad.wide.u32(at, e, 16, codes);
-                    if inside {
-                        cp.r#async.ca.shared.global([base + (2048 * m) as u32], [at], 16);
-                    }
-                }
-                if h == 0 {
-                    if k == 0 {
-                        mov.u32(base, ws0);
-                    }
-                    if k == 1 {
-                        mov.u32(base, ws1);
-                    }
-                    if k == 2 {
-                        mov.u32(base, ws2);
-                    }
-                    if k == 3 {
-                        mov.u32(base, ws3);
-                    }
-                    add.u32(base, base, soff);
-                    for j in 0..2 {
-                        add.u32(e, ds, rs[j]);
-                        mul.lo.u32(e, e, steps);
-                        mad.lo.u32(e, sc, 8, e);
-                        add.u32(e, e, sg);
-                        setp.lt.u32(inside, e, ts);
-                        mad.wide.u32(at, e, 4, scales);
-                        if inside {
-                            cp.r#async.ca.shared.global([base + (512 * j) as u32], [at], 4);
-                        }
-                    }
-                } else {
-                    if UP == 1 {
-                        setp.gt.u32(past, xq, xrows);
-                        if past {
-                            bra(copied);
-                        }
-                    } else {
-                        mov.u32(xq, pr);
-                    }
-                    if k == 0 {
-                        mov.u32(base, xc0);
-                    }
-                    if k == 1 {
-                        mov.u32(base, xc1);
-                    }
-                    if k == 2 {
-                        mov.u32(base, xc2);
-                    }
-                    if k == 3 {
-                        mov.u32(base, xc3);
-                    }
-                    add.u32(base, base, xoff);
-                    mad.lo.u32(e, xq, steps, sc);
-                    mad.lo.u32(e, e, 4, c);
-                    setp.lt.u32(inside, e, tx);
-                    mad.wide.u32(at, e, 16, xc);
-                    if inside {
-                        cp.r#async.ca.shared.global([base], [at], 16);
-                    }
-                    setp.ge.u32(past, c, 2);
-                    if past {
-                        bra(copied);
-                    }
-                    if k == 0 {
-                        mov.u32(base, xs0);
-                    }
-                    if k == 1 {
-                        mov.u32(base, xs1);
-                    }
-                    if k == 2 {
-                        mov.u32(base, xs2);
-                    }
-                    if k == 3 {
-                        mov.u32(base, xs3);
-                    }
-                    add.u32(base, base, xsoff);
-                    mad.lo.u32(e, xq, steps, sc);
-                    mad.lo.u32(e, e, 2, c);
-                    setp.lt.u32(inside, e, tx2);
-                    mad.wide.u32(at, e, 4, xs);
-                    if inside {
-                        cp.r#async.ca.shared.global([base], [at], 4);
-                    }
-                }
-                label(copied);
-                setp.ge.u32(past, sc, steps3);
-                if past {
-                    bra(computed);
-                }
-                setp.lt.u32(past, sc, 3);
-                if past {
-                    bra(computed);
                 }
                 for m in 2 * h..2 * h + 2 {
                     for n in 0..4 {
@@ -2908,11 +2919,11 @@ pub mod kernels {
                         }
                     }
                 }
-                label(computed);
             }
+            label(computed);
             cp.r#async.commit_group();
         }
-        add.u32(s, s, 4);
+        add.u32(s, s, 2);
         bra(top);
         label(done);
         cp.r#async.wait_all();
@@ -2990,9 +3001,11 @@ pub mod kernels {
         if past {
             bra(quads_stored);
         }
+        let halves: [b32; 2];
+        pack::<UP>(halves, out[0], out[1], out[2], out[3]);
         mad.lo.u32(e, t, quads, col);
-        mad.wide.u32(at, e, 16, y);
-        st.global.v4.f32([at], (out[0], out[1], out[2], out[3]));
+        mad.wide.u32(at, e, 8, y);
+        st.global.v2.b32([at], (halves[0], halves[1]));
         for i in 0..4 * runs - 4 {
             mov.f32(out[i], out[i + 4]);
         }
@@ -3293,6 +3306,8 @@ pub fn tile_nvfp4(up: bool, k: usize, codes: &mut [u8], scales: &mut [u8]) -> Re
 mod tests {
     use ik_cpu::{Experts, Format, Source};
     use kernite_cuda::{Cuda, Grid};
+    #[cfg(feature = "blackwell")]
+    use kernite_cuda::{bf16, f16};
 
     use super::kernels::Kernels;
 
@@ -3327,11 +3342,12 @@ mod tests {
         }
     }
 
-    /// `quantize`'s two terms of NVFP4 of rows of floats of many magnitudes, one of zeros, and `group_fp4`'s products
-    /// of them and of matrices in slots of a bank, in items of 32 pairs, some pairs of no token and an item of a slot
-    /// past the bank's: the terms give each value back to within 1/16 of the largest of its 16, and the products are
-    /// an f64's of the matrices and the values the terms give back, to the f32 that the tensor cores sum in; with
-    /// `UP`, the SITU of each gate and up. It runs where a GPU is.
+    /// `quantize`'s two terms of NVFP4 of rows of floats of many magnitudes, one of zeros, f32 of the tokens and f16
+    /// of the pairs, and `group_fp4`'s products of them and of matrices in slots of a bank, in items of 32 pairs, some
+    /// pairs of no token and an item of a slot past the bank's: the terms give each value back to within 1/16 of the
+    /// largest of its 16, and the products are an f64's of the matrices and the values the terms give back, to the
+    /// f32 that the tensor cores sum in and the f16, with `UP`, of the SITU of each gate and up, or else the BF16 that
+    /// they are written in. It runs where a GPU is.
     #[cfg(feature = "blackwell")]
     #[test]
     fn group_fp4_multiplies_the_values_the_two_terms_of_each_row_give_back() {
@@ -3368,19 +3384,28 @@ mod tests {
                 .map(|i| {
                     let (r, u) = (i / len, (next() >> 40) as f32 / (1u64 << 23) as f32 - 1.0);
                     let block = 2f32.powi((i / 16 % 5) as i32 - 2);
-                    if r == 3 { 0.0 } else { u * block * 2f32.powi((r % 9) as i32 - 4) }
+                    let v = if r == 3 { 0.0 } else { u * block * 2f32.powi((r % 9) as i32 - 4) };
+                    if up { v } else { f16::from_f32(v).to_f32() }
                 })
                 .collect();
-            let xg = cuda.upload(&x).unwrap();
+            // The pairs' rows as the gate and up's products write them, f16 two a word.
+            let half = |v: f32| u32::from(f16::from_f32(v).to_bits());
+            let words: Vec<f32> =
+                x.as_chunks::<2>().0.iter().map(|&[a, b]| f32::from_bits(half(a) | half(b) << 16)).collect();
+            let xg = cuda.upload(if up { &x } else { &words }).unwrap();
             let (mut xc, mut xs) =
                 (cuda.alloc::<u32>(xrows * steps * 16).unwrap(), cuda.alloc::<u32>(xrows * steps * 2).unwrap());
             let mut gs = cuda.alloc::<f32>(xrows).unwrap();
             let g = Grid::of([1, xrows.div_ceil(4), 1], [32, 4, 1]);
-            k.quantize(g, &xg, &mut xc, &mut xs, &mut gs, steps as u32, xrows as u32).unwrap();
+            match up {
+                true => k.quantize::<0>(g, &xg, &mut xc, &mut xs, &mut gs, steps as u32, xrows as u32),
+                false => k.quantize::<1>(g, &xg, &mut xc, &mut xs, &mut gs, steps as u32, xrows as u32),
+            }
+            .unwrap();
             let (tc, ts) = tiled(up, len, slots, &codes, &scales);
             let (cb, sb, fb) = (cuda.upload(&tc).unwrap(), cuda.upload(&ts).unwrap(), cuda.upload(&factors).unwrap());
             let (ib, tb) = (cuda.upload(&items).unwrap(), cuda.upload(&toks).unwrap());
-            let mut y = cuda.alloc::<f32>(pairs * out).unwrap();
+            let mut y = cuda.alloc::<f32>(pairs * out / 2).unwrap();
             let g = Grid::of([rows / 256, count, 1], [4, 8, 4]);
             let p = [quads, steps, slots, if up { tokens } else { pairs }].map(|x| x as u32);
             match up {
@@ -3450,7 +3475,13 @@ mod tests {
                                 (d, 1e-5 * m)
                             }
                         };
-                        let got = f64::from(y[pr * out + o]);
+                        let (word, at) = (y[(pr * out + o) / 2].to_bits(), (pr * out + o) % 2);
+                        let bits = (word >> (16 * at)) as u16;
+                        let (got, ulp) = match up {
+                            true => (f16::from_bits(bits).to_f32(), 2f64.powi(-11)),
+                            false => (bf16::from_bits(bits).to_f32(), 2f64.powi(-8)),
+                        };
+                        let (got, most) = (f64::from(got), most + ulp * want.abs() + 2f64.powi(-24));
                         assert!((got - want).abs() <= most, "up {up}, pair {pr}, output {o}: {got} for {want}");
                     }
                 }
@@ -3609,10 +3640,11 @@ mod tests {
     }
 
     /// `route` of 3 tokens, each with 2 of its 8 experts in no slot but the second's, of inputs of 256, 2304 and 4608
-    /// values, the last of two rounds of a block's runs, raw and normed: the 8 of the greatest keys in order, their
-    /// weights and slots, and the input normed to within 2e-6 of an f64's; `x_w` its runs of 4 in their order, and
-    /// `x_h` it, where one of the 8 has no slot, bit for bit; or where it writes none to the host, `to_host` after it
-    /// the BF16 nearest each value of those into `x_b`; and the host's copies the same. It runs where a GPU is.
+    /// values, the last of two rounds of a block's runs: the 8 of the greatest keys in order, their weights and slots,
+    /// and the host's copies the same; where it lays the input out, the input normed to within 2e-6 of an f64's,
+    /// `x_w` its runs of 4 in their order, and `x_h` it, where one of the 8 has no slot, bit for bit, and `to_host`
+    /// after it the BF16 nearest each value of those into `x_b`; where it does not, none of them. It runs where a GPU
+    /// is.
     #[test]
     fn route_picks_the_8_and_lays_the_input_out_for_the_experts() {
         let Ok(cuda) = Cuda::new() else {
@@ -3629,7 +3661,7 @@ mod tests {
         };
         let (tokens, scale, eps) = (3usize, 2.5f32, 1e-6f32);
         for n in [256usize, 2304, 4608] {
-            for (normed, host) in [(0u32, 1u32), (1, 1), (1, 0), (0, 0)] {
+            for lays in [1u32, 0] {
                 let (quads, runs) = (n / 4, n / 32);
                 let logits: Vec<f32> = (0..tokens * 128).map(|_| 4.0 * unit()).collect();
                 let bias: Vec<f32> = (0..128).map(|_| 0.1 * unit()).collect();
@@ -3686,22 +3718,21 @@ mod tests {
                     q32,
                     scale,
                     eps,
-                    normed,
-                    host,
+                    lays,
                 )
                 .unwrap();
                 let mut x_b = cuda.upload(&vec![u32::MAX; tokens * n / 2]).unwrap();
-                if host == 0 {
+                if lays == 1 {
                     let grid = Grid::of([tokens, 1, 1], [128, 1, 1]);
                     k.to_host(grid, &places, &x_n, &mut x_b, t32, q32 / 2).unwrap();
                 }
                 let (ids, wts) = (ids.read().unwrap(), wts.read().unwrap());
                 let slots: Vec<u32> = ids.iter().map(|&e| held[e as usize]).collect();
-                assert_eq!(places.read().unwrap(), slots, "{n} values, normed {normed}");
+                assert_eq!(places.read().unwrap(), slots, "{n} values, lays {lays}");
                 let (x_n, x_h, x_w) = (x_n.read().unwrap(), x_h.read().unwrap(), x_w.read().unwrap());
                 let x_b = x_b.read().unwrap();
-                assert_eq!(ids_h.read().unwrap(), ids, "{n} values, normed {normed}");
-                assert_eq!(wts_h.read().unwrap(), wts, "{n} values, normed {normed}");
+                assert_eq!(ids_h.read().unwrap(), ids, "{n} values, lays {lays}");
+                assert_eq!(wts_h.read().unwrap(), wts, "{n} values, lays {lays}");
                 for t in 0..tokens {
                     let of = &ids[t * 8..t * 8 + 8];
                     assert_eq!(of.iter().map(|&e| e as usize).collect::<Vec<_>>(), chosen[t], "token {t} of {n}");
@@ -3710,16 +3741,19 @@ mod tests {
                         let want = sigmoid(logits[t * 128 + e]) / total * f64::from(scale);
                         assert!((f64::from(wts[t * 8 + j]) - want).abs() < 1e-5 * want, "token {t}, expert {j}");
                     }
+                    if lays == 0 {
+                        let written = [&x_n, &x_h, &x_w].map(|v| v.iter().any(|v| !v.is_nan()));
+                        assert_eq!(written, [false; 3], "token {t} of {n}: x_n, x_h, x_w");
+                        assert!(x_b.iter().all(|&b| b == u32::MAX), "token {t} of {n}: x_b");
+                        continue;
+                    }
                     let row = &x[t * n..(t + 1) * n];
                     let rms = (row.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / n as f64
                         + f64::from(eps))
                     .sqrt();
                     let most = row.iter().fold(0f64, |m, &v| m.max(f64::from(v).abs())) * 1.5 / rms;
                     for i in 0..n {
-                        let want = match normed {
-                            0 => f64::from(row[i]) / rms * f64::from(g[i]),
-                            _ => f64::from(row[i]),
-                        };
+                        let want = f64::from(row[i]) / rms * f64::from(g[i]);
                         let got = f64::from(x_n[t * n + i]);
                         assert!((got - want).abs() <= 2e-6 * most.max(1.0), "token {t}, value {i}: {got} {want}");
                     }
@@ -3735,13 +3769,13 @@ mod tests {
                     let away = t != 1;
                     for i in 0..n {
                         let (h, v) = (x_h[t * n + i], x_n[t * n + i]);
-                        match away && host == 1 {
+                        match away {
                             true => assert_eq!(h.to_bits(), v.to_bits(), "token {t}, value {i}"),
                             false => assert!(h.is_nan(), "token {t}, value {i}: {h}"),
                         }
                         // The BF16 nearest the value, a tie to the even, of a token away; none of the others.
                         let (b, bits) = (x_b[(t * n + i) / 2] >> (16 * (i % 2)) & 0xffff, v.to_bits());
-                        let want = match away && host == 0 {
+                        let want = match away {
                             true => (bits + 0x7fff + (bits >> 16 & 1)) >> 16,
                             false => 0xffff,
                         };
