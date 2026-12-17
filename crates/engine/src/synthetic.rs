@@ -5,9 +5,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ik_cpu::{Format, mxfp8};
+use ik_cpu::Format;
 use ik_model::config::Hp;
-use ik_model::numerics::{self, Matrices};
 use ik_model::reference::{Expert, Mat, Numbers, Weights};
 use ik_model::vision::{self, VisionHp, VisionWeights};
 use ik_model::{DraftHp, DraftWeights};
@@ -113,12 +112,15 @@ fn conv(t: &mut Tensors, name: String, w: &[f32], c: usize, is_static: bool) {
     floats(t, name, &shape, &out);
 }
 
-/// The experts of layer `i` in `format`, from `r`, as tensors of `t`, and as the reference has them: each value the
-/// checkpoint's times its expert's factor. Each row is about `1 / sqrt(k)` long.
+/// An expert's matrix as the reference has it: its codes, its scales and its factor.
+type Matrix = (Vec<u8>, Vec<u8>, f32);
+
+/// The experts of layer `i` in `format`, from `r`, as tensors of `t`, and as the reference has them: the checkpoint's
+/// codes, a code a value, and scales, and of NVFP4 the factors. Each value is about `1 / sqrt(k)`.
 fn experts(t: &mut Tensors, r: &mut Numbers, hp: &Hp, format: Format, i: usize) -> Vec<Expert> {
     let (n, nff, ne) = (hp.n_embd, hp.n_ff_exp, hp.n_expert);
     let name = |w: &str, part: &str| format!("model.llm.layers.{i}.mlp.experts.{w}_{part}");
-    let mut mats: [Vec<Mat>; 2] = [vec![], vec![]];
+    let mut mats: [Vec<Matrix>; 2] = [vec![], vec![]];
     for (m, (w, rows, k)) in [("w13", 2 * nff, n), ("w2", n, nff)].into_iter().enumerate() {
         let [qw, sw] = format.row(k);
         let (mut codes, mut scales, mut amax) = (vec![], vec![], vec![]);
@@ -131,7 +133,7 @@ fn experts(t: &mut Tensors, r: &mut Numbers, hp: &Hp, format: Format, i: usize) 
                 }
                 Format::Mxfp8 => 1.0,
             };
-            let mut values = Vec::with_capacity(rows * k);
+            let (mut each, mut scaled) = (Vec::with_capacity(rows * k), Vec::with_capacity(rows * k / 16));
             for _ in 0..rows {
                 let (c, s): (Vec<u8>, Vec<u8>) = match format {
                     // Scales from 0.5 to 1.875.
@@ -150,16 +152,15 @@ fn experts(t: &mut Tensors, r: &mut Numbers, hp: &Hp, format: Format, i: usize) 
                         (0..sw).map(|_| 122 + (r.word() % 3) as u8).collect(),
                     ),
                 };
-                values.extend((0..k).map(|j| match format {
-                    Format::Nvfp4 => {
-                        numerics::e2m1(c[j / 2] >> (4 * (j % 2)) & 15) * numerics::e4m3(s[j / 16]) * factor
-                    }
-                    Format::Mxfp8 => mxfp8::e4m3(c[j]) * 2f32.powi(i32::from(s[j / 32]) - 127),
-                }));
+                match format {
+                    Format::Nvfp4 => each.extend(c.iter().flat_map(|b| [b & 15, b >> 4])),
+                    Format::Mxfp8 => each.extend(&c),
+                }
+                scaled.extend(&s);
                 codes.extend(c);
                 scales.extend(s);
             }
-            mats[m].push(Mat::new(rows, k, values));
+            mats[m].push((each, scaled, factor));
         }
         let (qt, st) = match format {
             Format::Nvfp4 => ("U8", "F8_E4M3"),
@@ -173,7 +174,11 @@ fn experts(t: &mut Tensors, r: &mut Numbers, hp: &Hp, format: Format, i: usize) 
         }
     }
     let [gate_up, down] = mats;
-    gate_up.into_iter().zip(down).map(|(gate_up, down)| Expert { gate_up, down }).collect()
+    let expert = |((gc, gs, gf), (dc, ds, df))| match format {
+        Format::Nvfp4 => Expert::Nvfp4 { gate_up: (gc, gs, gf), down: (dc, ds, df) },
+        Format::Mxfp8 => Expert::Mxfp8 { gate_up: (gc, gs), down: (dc, ds) },
+    };
+    gate_up.into_iter().zip(down).map(expert).collect()
 }
 
 impl Synthetic {
@@ -676,27 +681,16 @@ mod tests {
                 };
                 let ((gq, gs), (dq, ds)) = (of(0, 2 * nff, n), of(1, n, nff));
                 let nibbles = |q: &[u8]| q.iter().flat_map(|b| [b & 15, b >> 4]).collect::<Vec<u8>>();
-                let (gn, dn) = (nibbles(gq), nibbles(dq));
-                let factors = [layer.factors[0][e], layer.factors[1][e]];
-                let ex = &l.experts[e];
-                for (m, (mat, (codes, scales))) in
-                    [(&ex.gate_up, (gq, gs)), (&ex.down, (dq, ds))].into_iter().enumerate()
-                {
-                    let value = |j: usize| match format {
-                        Format::Nvfp4 => {
-                            let c = codes[j / 2] >> (4 * (j % 2)) & 15;
-                            numerics::e2m1(c) * numerics::e4m3(scales[j / 16]) * factors[m]
-                        }
-                        Format::Mxfp8 => mxfp8::e4m3(codes[j]) * 2f32.powi(i32::from(scales[j / 32]) - 127),
-                    };
-                    let same = mat.w.iter().enumerate().all(|(j, w)| w.to_bits() == value(j).to_bits());
-                    assert!(same, "layer {i}, expert {e}, matrix {m}: the checkpoint's values are not the reference's");
-                }
-                let m = match format {
-                    Format::Nvfp4 => Matrices::Nvfp4 { gate_up: (&gn, gs, factors[0]), down: (&dn, ds, factors[1]) },
-                    Format::Mxfp8 => Matrices::Mxfp8 { gate_up: (gq, gs), down: (dq, ds) },
+                let (gs, ds) = (gs.to_vec(), ds.to_vec());
+                let read = match format {
+                    Format::Nvfp4 => Expert::Nvfp4 {
+                        gate_up: (nibbles(gq), gs, layer.factors[0][e]),
+                        down: (nibbles(dq), ds, layer.factors[1][e]),
+                    },
+                    Format::Mxfp8 => Expert::Mxfp8 { gate_up: (gq.to_vec(), gs), down: (dq.to_vec(), ds) },
                 };
-                let want = numerics::expert(&m, &x, nff, hp.situ_beta, hp.situ_lb);
+                assert!(read == l.experts[e], "layer {i}, expert {e}: the checkpoint's is not the reference's");
+                let want = l.experts[e].output(&x, nff, hp.situ_beta, hp.situ_lb);
                 let slot = rooms[0].slots()[p];
                 let got: Vec<f32> = outs
                     .iter()

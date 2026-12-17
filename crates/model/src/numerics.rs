@@ -229,12 +229,14 @@ pub fn em1(x: f32) -> f32 {
 
 /// The activation of a pair's gate `g` and up `u`, `beta tanh(g / beta) sigmoid(g) lb tanh(u / lb)`: of `e1 =
 /// em1(2 g / beta)`, `e2 = em1(-g)` and `e3 = em1(2 u / lb)`, `(e1 e3 beta lb) / ((e1 + 2) (e2 + 2) (e3 + 2))`, the
-/// exponents of `e1` and `e3` in -20 to 20 and of `e2` in -20 to 80.
+/// exponents of `e1` and `e3` held to -20 to 20 and of `e2` to -20 to 80, by a max and then a min, each of which
+/// gives the number of a NaN and a number, as the GPU's and x86's do: a NaN's exponent is -20.
+#[expect(clippy::manual_clamp, reason = "`clamp` keeps a NaN, which the GPU's and x86's max and min do not")]
 pub fn situ(g: f32, u: f32, beta: f32, lb: f32) -> f32 {
     let (sg, su, product) = (2.0 / beta, 2.0 / lb, beta * lb);
-    let e1 = em1((sg * g).clamp(-20.0, 20.0));
-    let e2 = em1((-g).clamp(-20.0, 80.0));
-    let e3 = em1((su * u).clamp(-20.0, 20.0));
+    let e1 = em1((sg * g).max(-20.0).min(20.0));
+    let e2 = em1((-g).max(-20.0).min(80.0));
+    let e3 = em1((su * u).max(-20.0).min(20.0));
     let d = (e1 + 2.0) * (e2 + 2.0) * (e3 + 2.0);
     e1 * e3 * product / d
 }

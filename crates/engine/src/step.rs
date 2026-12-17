@@ -544,10 +544,10 @@ pub struct Memory {
     /// The q, k and v inputs normed, `[3][t][n]`, and their projections, `[t][rows]`: of a batch, those of k and v
     /// after the 3 rows of their convolutions' rings, and before a row that `kv_batch`'s bound of the taps reaches; of
     /// a token, all three in `qproj_act`, one after another, as the layer's `qkv` has their rows. The experts after
-    /// have their activations in `qproj_act`, and their input in the order of NVFP4's gate and up, `xw`, in `kproj_xw`.
+    /// have their activations in `qproj_act`.
     normed: Mem<Buffer<f32>>,
     qproj_act: Mem<Buffer<f32>>,
-    kproj_xw: Mem<Buffer<f32>>,
+    kproj: Mem<Buffer<f32>>,
     vproj: Mem<Buffer<f32>>,
     /// What a full-attention layer's clips are times, of each position of a sequence, and a sliding window's, 1s.
     taus: Mem<Buffer<f32>>,
@@ -577,6 +577,10 @@ pub struct Memory {
     /// `x_terms`, and of the pairs' activations, each round's, in `terms`.
     x_terms: Quantized,
     terms: Quantized,
+    /// Where the GPU multiplies NVFP4 as `ik_model::numerics` does, exactly: the tokens' inputs, and of tokens each
+    /// alone their experts' activations, quantized, as [`ik_gpu::experts`] has them, codes, scales and global scales.
+    exact_x: Exact,
+    exact_act: Exact,
     /// A batch's items of the cache's experts and of those that the GPU streams, the token of each pair's row and the
     /// row of each pair of a token, which the host writes, as [`group`] gives them, on the GPU and as the host has
     /// them; and how many items, of the cache and then of each round of the stream.
@@ -857,7 +861,7 @@ impl Memory {
             msgs: gf(g)?,
             normed: gf(g)?,
             qproj_act: gf(g)?,
-            kproj_xw: gf(g)?,
+            kproj: gf(g)?,
             vproj: gf(g)?,
             taus,
             ones: gf(g)?,
@@ -874,6 +878,8 @@ impl Memory {
             wts: gf(g)?,
             places: gu(g)?,
             x_terms: (gu(g)?, gu(g)?, gf(g)?),
+            exact_x: (gu(g)?, buffer::<u8>(g, cuda, 1)?, gf(g)?),
+            exact_act: (gu(g)?, buffer::<u8>(g, cuda, 1)?, gf(g)?),
             terms: (gu(g)?, gu(g)?, gf(g)?),
             items: gu(g)?,
             toks: gu(g)?,
@@ -946,7 +952,7 @@ impl Memory {
         let qrows = w.layers.first().map_or(1, |l| l.q.rows);
         let kvrows = w.layers.iter().map(|l| l.k.rows.max(l.v.rows)).max().unwrap_or(KV);
         let qkv = w.layers.iter().map(|l| l.qkv.rows).max().unwrap_or(0);
-        let pairs = 32 * most_items(b);
+        let (pairs, alone) = (32 * most_items(b), b.min(ALONE));
         let ([inputs, values], of) = match cfg!(feature = "blackwell") {
             true => ([b * n, pairs.max(USED) * nff], pairs.max(USED)),
             false => ([64, 64], 1),
@@ -962,7 +968,7 @@ impl Memory {
             (&mut self.msgs, 4 * b * n),
             (&mut self.normed, 3 * b * n),
             (&mut self.qproj_act, (b * qrows).max(b.min(ALONE) * qkv).max(pairs.max(USED) * nff / 2)),
-            (&mut self.kproj_xw, ((b + 4) * kvrows).max(b * n)),
+            (&mut self.kproj, (b + 4) * kvrows),
             (&mut self.vproj, (b + 4) * kvrows),
             (&mut self.q_ffn, b * nh.max(n)),
             (&mut self.r, b * HEADS * REL),
@@ -971,6 +977,8 @@ impl Memory {
             (&mut self.logits_r, b * hp.n_expert),
             (&mut self.wts, b * USED),
             (&mut self.x_terms.2, b),
+            (&mut self.exact_x.2, b),
+            (&mut self.exact_act.2, USED * alone),
             (&mut self.terms.2, of),
             (&mut self.out, b * n),
             (&mut self.taps, self.tapped.len() * b * n),
@@ -988,10 +996,14 @@ impl Memory {
             (&mut self.items, 2 * most_items(b)),
             (&mut self.toks, pairs),
             (&mut self.rows, b * USED),
+            (&mut self.exact_x.0, (b * n / 4).max(alone * n)),
+            (&mut self.exact_act.0, USED * alone * nff),
         ];
         for (x, len) in words {
             size.gpu(x, len)?;
         }
+        size.gpu(&mut self.exact_x.1, b * n / 16)?;
+        size.gpu(&mut self.exact_act.1, USED * alone * nff / 16)?;
         size.values(&mut self.ones, &vec![1.0; b])
     }
 
@@ -1494,6 +1506,9 @@ impl Bank {
 /// The memory of the two terms of NVFP4 of the rows that [`products`] multiplies: codes, scales and factors.
 type Quantized = (Mem<Buffer<u32>>, Mem<Buffer<u32>>, Mem<Buffer<f32>>);
 
+/// Rows quantized to NVFP4 as [`ik_gpu::experts`] has them: their codes, their blocks' scales, their global scales.
+type Exact = (Mem<Buffer<u32>>, Mem<Buffer<u8>>, Mem<Buffer<f32>>);
+
 /// The rows that [`products`] multiplies as two terms of NVFP4, codes, scales and factors, which [`quantize`] writes.
 type Terms<'a, 'b> =
     (&'a mut Part<&'b mut Buffer<u32>>, &'a mut Part<&'b mut Buffer<u32>>, &'a mut Part<&'b mut Buffer<f32>>);
@@ -1804,7 +1819,7 @@ impl Memory {
                 for (which, (j, rows)) in projections.into_iter().enumerate().filter(|_| at_nodes.is_empty()) {
                     let y = match which {
                         0 => m.qproj_act.part_mut(..t * rows),
-                        1 => m.kproj_xw.part_mut(3 * rows..(3 + t) * rows),
+                        1 => m.kproj.part_mut(3 * rows..(3 + t) * rows),
                         _ => m.vproj.part_mut(3 * rows..(3 + t) * rows),
                     };
                     let x = m.normed.part(j * tn..(j + 1) * tn);
@@ -2113,7 +2128,7 @@ impl Memory {
             }
         } else {
             for (values, proj, d, rings) in
-                [(0u32, &mut m.kproj_xw, &l.k, &mut m.rings_k), (1, &mut m.vproj, &l.v, &mut m.rings_v)]
+                [(0u32, &mut m.kproj, &l.k, &mut m.rings_k), (1, &mut m.vproj, &l.v, &mut m.rings_v)]
             {
                 let (stride, kv) = (d.rows, m.kv.clone());
                 let taps = d.parts.get(1).cloned();
@@ -2364,7 +2379,7 @@ impl Memory {
             let to = match (t, which) {
                 (1, _) => m.qproj_act.part_mut(at),
                 (_, 0) => m.qproj_act.part_mut(..t * rows),
-                (_, 1) => m.kproj_xw.part_mut(3 * rows..(3 + t) * rows),
+                (_, 1) => m.kproj.part_mut(3 * rows..(3 + t) * rows),
                 _ => m.vproj.part_mut(3 * rows..(3 + t) * rows),
             };
             gpu.call(g, (from.part(..t * rows), to), move |(x, mut y)| c.copy(&mut y, &x));
@@ -2449,32 +2464,38 @@ impl Memory {
         let (used, outs) = (m.ids.part_mut(..t * USED), (m.wts.part_mut(..t * USED), m.places.part_mut(..t * USED)));
         let host = (m.xn_host.part_mut(..tn), m.ids_host.part_mut(..t * USED), m.wts_host.part_mut(..t * USED));
         let (inputs, logits) = ((src, m.att_xn.part_mut(..tn)), m.logits_r.part_mut(..t * e));
-        let access = ((inputs, logits, used, outs), (m.kproj_xw.part_mut(..tn), host));
-        gpu.call(g, access, move |(((x, mut xn), mut logits, mut ids, outs), (mut xw, host))| -> Done {
-            let ((mut wts, mut slots), (l, (mut xh, mut ih, mut wh), c)) =
-                (outs, (&w.layers[ip], host, cached[ip].borrow()));
-            let (norm, bias, table) = (&l.ffn_norm, &l.router_bias, &c.table);
-            let (g, quads) = (Grid::of([1, t, 1], [128, 1, 1]), n / 4);
-            match alone {
-                true => {
-                    gemv_normed(k, &l.router, &x, norm, &mut logits, eps, Tokens::of(t, n, e))?;
-                    k.experts.route(
-                        g, &logits, bias, table, &x, norm, &mut ids, &mut wts, &mut slots, &mut xn, &mut xh, &mut xw,
-                        &mut ih, &mut wh, t, quads, scale, eps, 1,
-                    )?
-                }
-                // A batch's input normed into `xn`, of which the route reads none.
-                false => {
-                    k.dense.rms_norm(norms(t), &x, norm, &mut xn, n, t, n, eps)?;
-                    product(k, &l.router, &xn, &mut logits, t)?;
-                    k.experts.route(
-                        g, &logits, bias, table, &x, norm, &mut ids, &mut wts, &mut slots, &mut xn, &mut xh, &mut xw,
-                        &mut ih, &mut wh, t, quads, scale, eps, 0,
-                    )?
-                }
-            }
-            Ok(())
-        });
+        // Of tokens each alone, their input quantized too, for the cache's experts.
+        let q = &mut m.exact_x;
+        let quantized = (q.0.part_mut(..tn / 4), q.1.part_mut(..tn / 16), q.2.part_mut(..t));
+        let access = ((inputs, logits, used, outs), (quantized, host));
+        gpu.call(
+            g,
+            access,
+            move |(((x, mut xn), mut logits, mut ids, outs), ((mut qc, mut qs, mut qg), host))| -> Done {
+                let ((mut wts, mut slots), (l, (mut xh, mut ih, mut wh), c)) =
+                    (outs, (&w.layers[ip], host, cached[ip].borrow()));
+                let (norm, bias, table) = (&l.ffn_norm, &l.router_bias, &c.table);
+                let (g, quads, blocks) = (Grid::of([1, t, 1], [128, 1, 1]), n / 4, n / 16);
+                let lays = match alone {
+                    true => {
+                        gemv_normed(k, &l.router, &x, norm, &mut logits, eps, Tokens::of(t, n, e))?;
+                        1
+                    }
+                    // A batch's input normed into `xn`, of which the route reads none.
+                    false => {
+                        k.dense.rms_norm(norms(t), &x, norm, &mut xn, n, t, n, eps)?;
+                        product(k, &l.router, &xn, &mut logits, t)?;
+                        0
+                    }
+                };
+                let (ids, wts, xn) = (&mut ids, &mut wts, &mut xn);
+                k.experts.route(
+                    g, &logits, bias, table, &x, norm, ids, wts, &mut slots, xn, &mut xh, &mut qc, &mut qs, &mut qg,
+                    &mut ih, &mut wh, t, quads, blocks, scale, eps, lays,
+                )?;
+                Ok(())
+            },
+        );
         if alone {
             m.token_experts(g, given, gpu, cpus, v, t);
             return Ok(());
@@ -2735,99 +2756,77 @@ impl Memory {
         let slots = given.cached[ip].borrow().slots;
         if slots > 0 {
             let routed = (m.ids.part(..t * USED), m.places.part(..t * USED));
-            let access = (routed, (m.att_xn.part(..tn), m.kproj_xw.part(..tn)));
-            gpu.call(g, (access, &mut m.qproj_act), move |(((ids, places), (x, xw)), mut act)| -> Done {
-                let c = e[ip].borrow();
-                let (rows, blocks) = (2 * nff, 2 * nff / EXPERT_ROWS);
-                let g = |threads| Grid::of([t, USED, blocks], threads);
-                let [k32, slots] = [n / 32, c.slots];
-                // A token's input is `n` floats on: in runs of 4 of `xw`, of 32 of `x`.
-                let [runs4, runs32] = [n / 4, n / 32];
-                match &c.gate_up {
-                    Bank::Nvfp4(codes, scales) => k.experts.nvfp4::<1>(
-                        g(NVFP4_THREADS),
-                        codes,
-                        scales,
-                        &c.factors[0],
-                        &ids,
-                        &places,
-                        &xw,
-                        &mut act,
-                        rows,
-                        k32 / 2,
-                        slots,
-                        0,
-                        blocks,
-                        nff,
-                        beta,
-                        lb,
-                        runs4,
-                    )?,
-                    Bank::Mxfp8(codes, scales) => k.experts.mxfp8::<1>(
-                        g(MXFP8_THREADS),
-                        codes,
-                        scales,
-                        &places,
-                        &x,
-                        &mut act,
-                        rows,
-                        k32,
-                        slots,
-                        0,
-                        blocks,
-                        nff,
-                        beta,
-                        lb,
-                        runs32,
-                    )?,
-                }
-                Ok(())
-            });
-            let access = ((m.ids.part(..t * USED), m.places.part(..t * USED)), &m.qproj_act, &mut m.ins_y);
-            gpu.call(g, access, move |((ids, places), act, mut y)| -> Done {
+            // Of NVFP4, the input as `route` quantized it; of MXFP8, quantized here.
+            let (xq, xs, xg) = (&mut m.exact_x.0, &mut m.exact_x.1, &m.exact_x.2);
+            let quantized = (xq.part_mut(..tn), xs.part_mut(..tn / 16), xg.part(..t));
+            let access = ((routed, m.att_xn.part(..tn)), quantized);
+            gpu.call(
+                g,
+                (access, &mut m.qproj_act),
+                move |((((ids, places), x), (mut xq, mut xs, xg)), mut act)| -> Done {
+                    let c = e[ip].borrow();
+                    let (rows, blocks) = (2 * nff, 2 * nff / EXPERT_ROWS);
+                    let g = |threads| Grid::of([t, USED, blocks], threads);
+                    let [k32, slots] = [n / 32, c.slots];
+                    // A token's input is `n` floats on, or a row of its quantized ones, in runs of 32.
+                    let runs32 = n / 32;
+                    match &c.gate_up {
+                        Bank::Nvfp4(codes, scales) => {
+                            let (factors, x) = (&c.factors[0], (&xq, &xs, &xg));
+                            let p = [rows, k32 / 2, slots, 0, blocks, nff];
+                            let g = g(NVFP4_THREADS);
+                            k.experts.nvfp4::<1>(
+                                g, codes, scales, factors, &ids, &places, x.0, x.1, x.2, &mut act, p[0], p[1], p[2],
+                                p[3], p[4], p[5], beta, lb, 1,
+                            )?
+                        }
+                        Bank::Mxfp8(codes, scales) => {
+                            let q = Grid::of([t, k32.div_ceil(8), 1], [32, 8, 1]);
+                            k.experts.quantize_mxfp8(q, &x, &mut xq, &mut xs, t, k32)?;
+                            let p = [rows, k32, slots, 0, blocks, nff];
+                            let (g, xq, xs) = (g(MXFP8_THREADS), &xq, &xs);
+                            k.experts.mxfp8::<1>(
+                                g, codes, scales, &places, xq, xs, &mut act, p[0], p[1], p[2], p[3], p[4], p[5], beta,
+                                lb, runs32,
+                            )?
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            let (aq, a_s, ag) = (&mut m.exact_act.0, &mut m.exact_act.1, &mut m.exact_act.2);
+            let (most, pairs) = (t * USED, t * USED * nff);
+            let quantized = (aq.part_mut(..pairs), a_s.part_mut(..pairs / 16), ag.part_mut(..most));
+            let access = ((m.ids.part(..most), m.places.part(..most)), &m.qproj_act, (quantized, &mut m.ins_y));
+            gpu.call(g, access, move |((ids, places), act, ((mut aq, mut a_s, mut ag), mut y))| -> Done {
                 let c = e[ip].borrow();
                 let blocks = n / EXPERT_ROWS;
                 let g = |threads| Grid::of([t, USED, blocks], threads);
                 let [k32, slots] = [nff / 32, c.slots];
-                // A token's input is its 8 experts' activations, in runs of 32.
+                // A token's input is its 8 experts' activations, or their rows quantized, in runs of 32.
                 let runs = (USED * nff / 32) as u32;
                 match &c.down {
-                    Bank::Nvfp4(codes, scales) => k.experts.nvfp4::<0>(
-                        g(NVFP4_THREADS),
-                        codes,
-                        scales,
-                        &c.factors[1],
-                        &ids,
-                        &places,
-                        &act,
-                        &mut y,
-                        n,
-                        k32 / 2,
-                        slots,
-                        k32,
-                        blocks,
-                        n,
-                        beta,
-                        lb,
-                        runs,
-                    )?,
-                    Bank::Mxfp8(codes, scales) => k.experts.mxfp8::<0>(
-                        g(MXFP8_THREADS),
-                        codes,
-                        scales,
-                        &places,
-                        &act,
-                        &mut y,
-                        n,
-                        k32,
-                        slots,
-                        k32,
-                        blocks,
-                        n,
-                        beta,
-                        lb,
-                        runs,
-                    )?,
+                    Bank::Nvfp4(codes, scales) => {
+                        let q = Grid::of([most, 1, 1], [(nff / 16).next_multiple_of(32), 1, 1]);
+                        k.experts.quantize_nvfp4(q, &act, &mut aq, &mut a_s, &mut ag, most, nff / 16)?;
+                        let (factors, x) = (&c.factors[1], (&aq, &a_s, &ag));
+                        let p = [n, k32 / 2, slots, 1, blocks, n];
+                        let g = g(NVFP4_THREADS);
+                        k.experts.nvfp4::<0>(
+                            g, codes, scales, factors, &ids, &places, x.0, x.1, x.2, &mut y, p[0], p[1], p[2], p[3],
+                            p[4], p[5], beta, lb, USED,
+                        )?
+                    }
+                    Bank::Mxfp8(codes, scales) => {
+                        let q = Grid::of([most, k32.div_ceil(8), 1], [32, 8, 1]);
+                        k.experts.quantize_mxfp8(q, &act, &mut aq, &mut a_s, most, k32)?;
+                        let p = [n, k32, slots, k32, blocks, n];
+                        let (g, aq, a_s) = (g(MXFP8_THREADS), &aq, &a_s);
+                        k.experts.mxfp8::<0>(
+                            g, codes, scales, &places, aq, a_s, &mut y, p[0], p[1], p[2], p[3], p[4], p[5], beta, lb,
+                            runs,
+                        )?
+                    }
                 }
                 Ok(())
             });

@@ -183,6 +183,7 @@ name = "ik-gpu"
 version = "0.1.0"
 dependencies = [
  "ik-cpu",
+ "ik-model",
  "kernite-cuda",
  "kernite-macros",
 ]

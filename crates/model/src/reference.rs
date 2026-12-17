@@ -28,6 +28,7 @@ use std::ops::Range;
 
 use crate::config::{Hp, Step};
 use crate::decoder::{self, Decoder, Reuse};
+use crate::numerics::{self, Matrices};
 use crate::vision::{PICTURES, Picture, Pictures, VisionHp, VisionWeights, encode};
 
 /// A matrix of f32, `rows` of `cols`.
@@ -55,12 +56,28 @@ impl Mat {
     }
 }
 
-/// An expert: its gate and up rows, interleaved (gate i is row 2i, up i row 2i + 1), and its down rows, each times its
-/// factor.
-#[derive(Clone, Debug)]
-pub struct Expert {
-    pub gate_up: Mat,
-    pub down: Mat,
+/// An expert as a checkpoint has it, of which [`numerics::expert`] gives the output: of its gate and up rows, a gate
+/// and then its up of each pair, and of its down rows, the codes, a code a value, and the scales, of NVFP4 one of each
+/// 16 values and each matrix's factor, of MXFP8 one of each 32.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expert {
+    Nvfp4 { gate_up: (Vec<u8>, Vec<u8>, f32), down: (Vec<u8>, Vec<u8>, f32) },
+    Mxfp8 { gate_up: (Vec<u8>, Vec<u8>), down: (Vec<u8>, Vec<u8>) },
+}
+
+impl Expert {
+    /// Its output for a token's row `x`, of `pairs` pairs.
+    pub fn output(&self, x: &[f32], pairs: usize, beta: f32, lb: f32) -> Vec<f32> {
+        let m = match self {
+            Expert::Nvfp4 { gate_up: (gc, gs, gf), down: (dc, ds, df) } => {
+                Matrices::Nvfp4 { gate_up: (gc, gs, *gf), down: (dc, ds, *df) }
+            }
+            Expert::Mxfp8 { gate_up: (gc, gs), down: (dc, ds) } => {
+                Matrices::Mxfp8 { gate_up: (gc, gs), down: (dc, ds) }
+            }
+        };
+        numerics::expert(&m, x, pairs, beta, lb)
+    }
 }
 
 /// The controllers of a layer of the loop: of the q, k and v inputs and of the experts', in that order.
@@ -360,11 +377,6 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-/// The activation of an expert's gate `g` and up `u`.
-pub fn situ(g: f32, u: f32, beta: f32, lb: f32) -> f32 {
-    beta * (g / beta).tanh() * sigmoid(g) * lb * (u / lb).tanh()
-}
-
 /// Rows of `d` values of `x`, each times the same row of the scales `s`, clipped to the norm `thr`, times `post`.
 pub fn clip_rows(x: &[f32], s: &[f32], d: usize, thr: f32, post: f32) -> Vec<f32> {
     let mut y: Vec<f32> = x.iter().zip(s).map(|(x, s)| x * s).collect();
@@ -578,10 +590,8 @@ impl Model<'_> {
         let (ids, wts) = route(&l.router.times(&xn), &l.router_bias, hp.w_scale);
         let mut out = vec![0.0; n];
         for (&e, &wt) in ids.iter().zip(&wts) {
-            let ex = &l.experts[e as usize];
-            let gu = ex.gate_up.times(&xn);
-            let act: Vec<f32> = gu.as_chunks().0.iter().map(|&[g, u]| situ(g, u, hp.situ_beta, hp.situ_lb)).collect();
-            for (o, y) in out.iter_mut().zip(ex.down.times(&act)) {
+            let y = l.experts[e as usize].output(&xn, hp.n_ff_exp, hp.situ_beta, hp.situ_lb);
+            for (o, y) in out.iter_mut().zip(y) {
                 *o = wt.mul_add(y, *o);
             }
         }
@@ -617,6 +627,14 @@ impl Numbers {
     pub fn mat(&mut self, rows: usize, cols: usize) -> Mat {
         let a = 1.0 / (cols as f32).sqrt();
         Mat::new(rows, cols, self.floats(rows * cols, a))
+    }
+
+    /// An NVFP4 matrix of `rows` of `k` values, each about `1 / sqrt(k)`, its rows about 1 long: its codes, a code a
+    /// value, its scales, from 0.5 to 1.875, and its factor.
+    pub fn nvfp4(&mut self, rows: usize, k: usize) -> (Vec<u8>, Vec<u8>, f32) {
+        let codes = (0..rows * k).map(|_| self.word() as u8 & 15).collect();
+        let scales = (0..rows * k / 16).map(|_| 0x30 + (self.word() % 16) as u8).collect();
+        (codes, scales, 0.25 / (k as f32).sqrt() * (1.0 + self.float(0.25)))
     }
 }
 
@@ -657,7 +675,7 @@ impl Weights {
                     rel_clip: ones(&mut r, hp.n_head * hp.n_rel),
                     rel_proj: r.floats(hp.n_rel * extent, 0.5),
                     experts: (0..hp.n_expert)
-                        .map(|_| Expert { gate_up: r.mat(2 * hp.n_ff_exp, n), down: r.mat(n, hp.n_ff_exp) })
+                        .map(|_| Expert::Nvfp4 { gate_up: r.nvfp4(2 * hp.n_ff_exp, n), down: r.nvfp4(n, hp.n_ff_exp) })
                         .collect(),
                     lp: core.contains(&i).then(|| LoopWeights {
                         down: std::array::from_fn(|_| r.mat(hp.gate_rank, 2 * n)),
