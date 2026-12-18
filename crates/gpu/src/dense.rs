@@ -120,25 +120,28 @@ pub mod kernels {
     }
 
     /// `y[t][r]`, row `r` of `w` times token `t`'s input, as the module says, of a token a block, by blocks of one
-    /// warp, `[4][2][4]`, each a tile of 8 rows, of `S` stages of its rows' steps in shared memory. `w` is `rows` rows
-    /// of `64 steps` BF16 values, two a word, the first in the low half, `rows` a multiple of 8, of 3072 values at
-    /// most, of `P = 1` 2304. A token's input is `x`, of `P = 0`, and of `P = 1` `x` normed by `g`, as [`norm`] norms
-    /// it, each rounded to the nearest BF16. Of three inputs of one matrix's rows, a block's rows from `second` on, and
-    /// again from `third`, take the second input and weights and the third, `zx` runs of 4 floats on in `x` and `zg` in
-    /// `g`, of the `xs` and `gs` runs they have; token `i`'s inputs are `i tx` runs on, and its products `i ty` runs on
-    /// in `y`, of `ys` runs. Of `K = 1`, a tile of 16 rows that `keep`, of `tiles`, marks 0 is neither summed nor
-    /// written.
+    /// warp, `[4][2][4]`, each a tile of 8 rows, of `S` stages of its rows' steps of 128 values in shared memory. `w`
+    /// is `rows` rows of `128 steps` BF16 values, two a word, the first in the low half, `rows` a multiple of 8, of
+    /// 3072 values at most, of `P = 1` 2304. A token's input is `x`, of `P = 0`, and of `P = 1` `x` normed by `g`, as
+    /// [`norm`] norms it, each rounded to the nearest BF16. Of three inputs of one matrix's rows, a block's rows from
+    /// `second` on, and again from `third`, take the second input and weights and the third, `zx` runs of 4 floats on
+    /// in `x` and `zg` in `g`, of the `xs` and `gs` runs they have; token `i`'s inputs are `i tx` runs on, and its
+    /// products `i ty` runs on in `y`, of `ys` runs. Of `K = 1`, a tile of 16 rows that `keep`, of `tiles`, marks 0 is
+    /// neither summed nor written.
     ///
     /// The token is `ctaid.x`, of `tokens`, and the rows `8 ctaid.y` on, so that the blocks of one tile's tokens run
-    /// together, of its rows in L2. The token is the rows of the `mma`s' first operand, and the matrix's rows the
-    /// columns of their second: lane `c + 4 g`, `g = h + 2 i`, has the sums of rows `2 c` and `2 c + 1`. Each lane
-    /// loads the token's pairs `32 u + lane`, and of `P = 1` their weights, all at once; the warp copies steps 0 to
-    /// `S - 2` of its rows, `cp.async`, each a group, lane `c + 4 h + 8 i` piece `c + 4 h` of 16 bytes of rows `2 i`
-    /// and `2 i + 1`, piece p of row r at `16 (8 p + r)`, where `ldmatrix` reads them; of `P = 1` it works out the
-    /// norm, as [`norm`] does; and puts the pairs, normed and rounded, in shared memory, pair `32 u + 8 i + 4 h + c` at
-    /// word `32 u + 8 c + 2 i + h`, so that a lane's of a step are 8 words in a row. At step s it copies step
-    /// `s + S - 1` into the stage of the step before, loads the fragments of step s + 1, and multiplies step s, 4
-    /// `mma`s. The first row of lanes writes the sums.
+    /// together, of its rows in L2. The token is the rows of the `mma`s' first operand, of which rows `g + 8` are 0, so
+    /// that an `mma` takes its four registers as they are, and the matrix's rows the columns of their second: lane `c +
+    /// 4 g`, `g = h + 2 i`, has the sums of rows `2 c` and `2 c + 1`. Of `P = 1`, each lane loads the token's pairs `32
+    /// u + lane` and their weights all at once, before the copies, as the norm waits for them; the warp copies steps 0
+    /// to `S - 2` of its rows, `cp.async`, each a group, lane `c + 4 h + 8 i` pieces `i` and `i + 4` of 16 bytes of row
+    /// `c + 4 h` of each half of the step, piece p of row r of half q at `1024 q + 256 (p % 4) + 32 r + 16 (p / 4)`, 32
+    /// bytes of a lane in a row, where `ldmatrix` reads them, and of `P = 0` the step's pairs of the token after them,
+    /// lane `lane` pairs `lane` and `32 + lane`; of `P = 1` it works out the norm, as [`norm`] does, and puts the
+    /// pairs, normed and rounded, in shared memory, pair `32 u + 8 i + 4 h + c` at word `32 u + 8 c + 2 i + h`. At step
+    /// s it multiplies step s, 8 `mma`s in a chain, and between them copies step `s + S - 1` into the stage of the step
+    /// before, and loads the fragments of step s + 1, which no branch keeps apart from the chain. The first row of
+    /// lanes writes the sums.
     #[instances((0, 4, 0), (1, 4, 0), (0, 8, 0), (1, 8, 0), (1, 4, 1), (1, 8, 1))]
     pub extern "ptx-kernel" fn token<const P: usize, const S: usize, const K: usize>(
         w: *const u32,
@@ -161,23 +164,23 @@ pub mod kernels {
         keep: *const u32,
         tiles: u32,
     ) {
-        let xb: shared<[u32; 1536], 16>;
-        let sl0: shared<[u32; 256 * ((S + 15) / 16) + 4], 16>;
-        let sl1: shared<[u32; 256 * ((S + 14) / 16) + 4], 16>;
-        let sl2: shared<[u32; 256 * ((S + 13) / 16) + 4], 16>;
-        let sl3: shared<[u32; 256 * ((S + 12) / 16) + 4], 16>;
-        let sl4: shared<[u32; 256 * ((S + 11) / 16) + 4], 16>;
-        let sl5: shared<[u32; 256 * ((S + 10) / 16) + 4], 16>;
-        let sl6: shared<[u32; 256 * ((S + 9) / 16) + 4], 16>;
-        let sl7: shared<[u32; 256 * ((S + 8) / 16) + 4], 16>;
-        let sl8: shared<[u32; 256 * ((S + 7) / 16) + 4], 16>;
-        let sl9: shared<[u32; 256 * ((S + 6) / 16) + 4], 16>;
-        let sl10: shared<[u32; 256 * ((S + 5) / 16) + 4], 16>;
-        let sl11: shared<[u32; 256 * ((S + 4) / 16) + 4], 16>;
-        let sl12: shared<[u32; 256 * ((S + 3) / 16) + 4], 16>;
-        let sl13: shared<[u32; 256 * ((S + 2) / 16) + 4], 16>;
-        let sl14: shared<[u32; 256 * ((S + 1) / 16) + 4], 16>;
-        let sl15: shared<[u32; 256 * ((S + 0) / 16) + 4], 16>;
+        let xb: shared<[u32; 1152 * P + 4], 16>;
+        let sl0: shared<[u32; (512 + 128 * (1 - P)) * ((S + 15) / 16) + 4], 16>;
+        let sl1: shared<[u32; (512 + 128 * (1 - P)) * ((S + 14) / 16) + 4], 16>;
+        let sl2: shared<[u32; (512 + 128 * (1 - P)) * ((S + 13) / 16) + 4], 16>;
+        let sl3: shared<[u32; (512 + 128 * (1 - P)) * ((S + 12) / 16) + 4], 16>;
+        let sl4: shared<[u32; (512 + 128 * (1 - P)) * ((S + 11) / 16) + 4], 16>;
+        let sl5: shared<[u32; (512 + 128 * (1 - P)) * ((S + 10) / 16) + 4], 16>;
+        let sl6: shared<[u32; (512 + 128 * (1 - P)) * ((S + 9) / 16) + 4], 16>;
+        let sl7: shared<[u32; (512 + 128 * (1 - P)) * ((S + 8) / 16) + 4], 16>;
+        let sl8: shared<[u32; (512 + 128 * (1 - P)) * ((S + 7) / 16) + 4], 16>;
+        let sl9: shared<[u32; (512 + 128 * (1 - P)) * ((S + 6) / 16) + 4], 16>;
+        let sl10: shared<[u32; (512 + 128 * (1 - P)) * ((S + 5) / 16) + 4], 16>;
+        let sl11: shared<[u32; (512 + 128 * (1 - P)) * ((S + 4) / 16) + 4], 16>;
+        let sl12: shared<[u32; (512 + 128 * (1 - P)) * ((S + 3) / 16) + 4], 16>;
+        let sl13: shared<[u32; (512 + 128 * (1 - P)) * ((S + 2) / 16) + 4], 16>;
+        let sl14: shared<[u32; (512 + 128 * (1 - P)) * ((S + 1) / 16) + 4], 16>;
+        let sl15: shared<[u32; (512 + 128 * (1 - P)) * ((S + 0) / 16) + 4], 16>;
         let marked: shared<[u32; 4], 16>;
         // The weights, which a launch reads once, leave L2 first, so that what the kernels after read again stays.
         let stream: b64;
@@ -201,7 +204,7 @@ pub mod kernels {
             u32,
             u32,
         );
-        let (past, inside): (pred, pred);
+        let (past, inside, more): (pred, pred, pred);
         let at: u64;
         mov.u32(c, tid.x);
         mov.u32(h, tid.y);
@@ -211,14 +214,15 @@ pub mod kernels {
         mov.u32(tok, ctaid.x);
         mov.u32(first, ctaid.y);
         shl.b32(first, first, 3);
-        shl.b32(words, steps, 5);
+        shl.b32(words, steps, 6);
         mul.lo.u32(total, rows, words);
-        // A copy of 4 words at e of the matrix's reaches e + 3: the last it may start at is 3 words before its end.
-        setp.lt.u32(past, total, 4);
+        // A lane's copies of 4 words at e, e + 16, e + 32 and e + 48 of the matrix's reach e + 51: the last e may be is
+        // 51 words before its end.
+        setp.lt.u32(past, total, 52);
         if past {
             ret();
         }
-        sub.u32(total, total, 3);
+        sub.u32(total, total, 51);
         // The block's input: the third from `third` on, the second from `second`, the first before. A block of no
         // token, or of an input past `x` or `g`, has nothing to do.
         let j2: u32;
@@ -286,28 +290,30 @@ pub mod kernels {
                 ret();
             }
         }
-        // The lane's piece `c + 4 h` of 8 of a step's row, of the rows `2 i + q`, a row's 128 bytes of a step 8 lanes',
-        // and its place in the stage, of piece p of row r `16 (8 p + r)` bytes on.
+        // The lane's pieces `i` and `i + 4` of 8 of a step's row `c + 4 h`, a row's 128 bytes of a step 4 lanes', and
+        // their place in the stage, 32 bytes in a row, of piece p of row r `256 (p % 4) + 32 r + 16 (p / 4)` bytes on:
+        // where `ldmatrix` reads the same pieces of the same row, of lane `c + 4 h + 8 i`.
         let (wofs, rofs, piece): (u32, u32, u32);
-        shl.b32(rofs, lane, 4);
         mad.lo.u32(piece, h, 4, c);
-        mad.lo.u32(src, i, 2, first);
-        mad.lo.u32(wofs, piece, 4, i);
+        add.u32(src, first, piece);
+        mad.lo.u32(wofs, i, 8, piece);
         shl.b32(wofs, wofs, 5);
+        mov.u32(rofs, wofs);
         // Its first word of a step's, of the matrix's.
         let e0: u32;
         mul.lo.u32(e0, src, words);
-        mad.lo.u32(e0, piece, 4, e0);
-        // The token's pairs `32 u + lane` of each lane, and of `P = 1` their weights, all loaded before the first use:
-        // of `P = 1` the norm, as [`norm`]'s; then the pairs, normed and rounded, into `xb`. A row's pairs are a
-        // multiple of 32, so that a lane's pair `32 u + lane` is the row's where `32 u` is.
-        let (nk, np, bx, bg, xs2, gs2): (u32, u32, u32, u32, u32, u32);
+        mad.lo.u32(e0, i, 4, e0);
+        // Of `P = 1`, the token's pairs `32 u + lane` of each lane and their weights, all loaded before the first use;
+        // the norm, as [`norm`]'s; then the pairs, normed and rounded, into `xb`. A row's pairs are a multiple of 32,
+        // so that a lane's pair `32 u + lane` is the row's where `32 u` is. Of `P = 0`, each stage has its step's
+        // pairs too, lane `lane` pair `32 s + lane`, which the lanes round as they load their fragments.
+        let (nk, np, bx, bg, xs2, gs2, xd): (u32, u32, u32, u32, u32, u32, u32);
         let inv: f32;
-        let (xv, gv): ([f32; 96], [f32; 72]);
+        let (xv, gv): ([f32; 72], [f32; 72]);
         let has: pred;
         let word: bf16x2;
-        shl.b32(nk, steps, 6);
-        shl.b32(np, steps, 5);
+        shl.b32(nk, steps, 7);
+        shl.b32(np, steps, 6);
         mad.lo.u32(bx, tok, tx, input);
         shl.b32(bx, bx, 1);
         add.u32(bx, bx, lane);
@@ -315,26 +321,22 @@ pub mod kernels {
         shl.b32(bg, gt, 1);
         add.u32(bg, bg, lane);
         shl.b32(gs2, gs, 1);
-        for u in 0..96 - 24 * P {
-            mov.f32(xv[u], 0.0);
-        }
         if P == 1 {
             for u in 0..72 {
+                mov.f32(xv[u], 0.0);
                 mov.f32(gv[u], 0.0);
             }
-        }
-        for u in 0..48 - 12 * P {
-            setp.le.u32(past, np, (32 * u) as u32);
-            if past {
-                bra(loaded);
-            }
-            add.u32(k, bx, (32 * u) as u32);
-            setp.lt.u32(has, k, xs2);
-            mad.wide.u32(at, k, 8, x);
-            if has {
-                ld.global.nc.v2.f32((xv[2 * u], xv[2 * u + 1]), [at]);
-            }
-            if P == 1 {
+            for u in 0..36 {
+                setp.le.u32(past, np, (32 * u) as u32);
+                if past {
+                    bra(loaded);
+                }
+                add.u32(k, bx, (32 * u) as u32);
+                setp.lt.u32(has, k, xs2);
+                mad.wide.u32(at, k, 8, x);
+                if has {
+                    ld.global.nc.v2.f32((xv[2 * u], xv[2 * u + 1]), [at]);
+                }
                 add.u32(k, bg, (32 * u) as u32);
                 setp.lt.u32(has, k, gs2);
                 mad.wide.u32(at, k, 8, g);
@@ -342,8 +344,8 @@ pub mod kernels {
                     ld.global.nc.v2.f32((gv[2 * u], gv[2 * u + 1]), [at]);
                 }
             }
+            label(loaded);
         }
-        label(loaded);
         // The first stages' copies, while the loads are in flight.
         for slot in 0..S - 1 {
             mov.u32(step, slot as u32);
@@ -400,13 +402,25 @@ pub mod kernels {
             if past {
                 bra(copied);
             }
-            mad.lo.u32(k, step, 32, e0);
-            for q in 0..2 {
-                mad.lo.u32(e, words, q as u32, k);
-                setp.lt.u32(inside, e, total);
-                mad.wide.u32(at, e, 4, w);
+            mad.lo.u32(e, step, 64, e0);
+            setp.lt.u32(inside, e, total);
+            mad.wide.u32(at, e, 4, w);
+            if inside {
+                for q in 0..2 {
+                    let (to, from) = ((1024 * q) as u32, (128 * q) as i32);
+                    cp.r#async.ca.shared.global.L2__cache_hint([dw + to], [at + from], 16, stream);
+                    cp.r#async.ca.shared.global.L2__cache_hint([dw + (to + 16)], [at + (from + 64)], 16, stream);
+                }
+            }
+            if P == 0 {
+                mad.lo.u32(e, step, 64, bx);
+                add.u32(k, e, 32);
+                setp.lt.u32(inside, k, xs2);
+                mad.wide.u32(at, e, 8, x);
+                mad.lo.u32(xd, lane, 8, sb);
                 if inside {
-                    cp.r#async.ca.shared.global.L2__cache_hint([dw + (16 * q) as u32], [at], 16, stream);
+                    cp.r#async.ca.shared.global([xd + 2048], [at], 8);
+                    cp.r#async.ca.shared.global([xd + 2304], [at + 256], 8);
                 }
             }
             label(copied);
@@ -423,31 +437,37 @@ pub mod kernels {
                 mul.rn.f32(xv[u], xv[u], gv[u]);
             }
         }
-        let (xw, xo): (u32, u32);
-        mad.lo.u32(xo, c, 8, h);
-        mad.lo.u32(xo, i, 2, xo);
-        mov.u32(xw, xb);
-        mad.lo.u32(xw, xo, 4, xw);
-        for u in 0..48 - 12 * P {
-            setp.le.u32(past, np, (32 * u) as u32);
-            if past {
-                bra(converted);
+        if P == 1 {
+            let (xw, xo): (u32, u32);
+            mad.lo.u32(xo, i, 2, h);
+            mad.lo.u32(xo, c, 8, xo);
+            mov.u32(xw, xb);
+            mad.lo.u32(xw, xo, 4, xw);
+            for u in 0..36 {
+                setp.le.u32(past, np, (32 * u) as u32);
+                if past {
+                    bra(converted);
+                }
+                cvt.rn.bf16x2.f32(word, xv[2 * u + 1], xv[2 * u]);
+                st.shared.b32([xw + (128 * u) as u32], word);
             }
-            cvt.rn.bf16x2.f32(word, xv[2 * u + 1], xv[2 * u]);
-            st.shared.b32([xw + (128 * u) as u32], word);
+            label(converted);
         }
-        label(converted);
         // The chain, of the fragments of step s, which the lanes loaded the round before, while they load those of
         // step s + 1: two sets of registers, a round's and the next's.
         let acc: [f32; 4];
         for r in 0..4 {
             mov.f32(acc[r], 0.0);
         }
-        let (s, xr, xbase): (u32, u32, u32);
-        let (a, b): ([bf16x2; 16], [bf16x2; 16]);
-        // A round past the last step loads no fragments, and its registers keep what they had.
-        for u in 8..16 {
+        let (s, xr, xbase, xa): (u32, u32, u32, u32);
+        let (a, b): ([bf16x2; 32], [bf16x2; 64]);
+        let xf: [f32; 16];
+        // A round past the last step loads no fragments, and its registers keep what they had. Rows `g + 8` of the
+        // first operand are 0, so that each `mma` takes its four registers as they are.
+        for u in 16..32 {
             mov.b32(a[u], 0);
+        }
+        for u in 0..64 {
             mov.b32(b[u], 0);
         }
         mov.u32(s, 0);
@@ -458,21 +478,38 @@ pub mod kernels {
         bar.sync(0);
         mov.u32(sb, sl0);
         add.u32(dw, sb, rofs);
-        ld.shared.v4.b32((b[0], b[1], b[2], b[3]), [xr]);
-        ld.shared.v4.b32((b[4], b[5], b[6], b[7]), [xr + 16]);
-        for m in 0..2 {
-            ldmatrix
-                .sync
-                .aligned
-                .m8n8
-                .x4
-                .shared
-                .b16((a[4 * m], a[4 * m + 1], a[4 * m + 2], a[4 * m + 3]), [dw + (512 * m) as u32]);
+        if P == 1 {
+            for q in 0..2 {
+                for j in 0..4 {
+                    let f = 16 * q + 4 * j;
+                    ld.shared.b32(b[f], [xr + (128 * q + 8 * j) as u32]);
+                    ld.shared.b32(b[f + 2], [xr + (128 * q + 8 * j + 4) as u32]);
+                }
+            }
+        }
+        if P == 0 {
+            mad.lo.u32(xa, c, 8, sb);
+            for q in 0..2 {
+                for f in 0..8 {
+                    let to = (2048 + 256 * q + 64 * (f / 2) + 32 * (f % 2)) as u32;
+                    ld.shared.v2.f32((xf[2 * f], xf[2 * f + 1]), [xa + to]);
+                }
+                for f in 0..8 {
+                    cvt.rn.bf16x2.f32(b[16 * q + 2 * f], xf[2 * f + 1], xf[2 * f]);
+                }
+            }
+        }
+        for q in 0..2 {
+            for m in 0..2 {
+                let f = 8 * q + 4 * m;
+                let to = (1024 * q + 16 * m) as u32;
+                ldmatrix.sync.aligned.m8n8.x4.shared.b16((a[f], a[f + 1], a[f + 2], a[f + 3]), [dw + to]);
+            }
         }
         label(each_round);
         for st in 0..S {
             let (slot, next, cur) = ((st + S - 1) % S, (st + 1) % S, st % 2);
-            let (ca, cb, na, nb) = (8 * cur, 8 * cur, 8 - 8 * cur, 8 - 8 * cur);
+            let (ca, cb, na, nb) = (16 * cur, 32 * cur, 16 - 16 * cur, 32 - 32 * cur);
             setp.ge.u32(past, s, steps);
             if past {
                 bra(leave);
@@ -483,14 +520,17 @@ pub mod kernels {
             cp.r#async.wait_all();
             bra(chained);
             label(stay);
-            // The stage of step s + 1 is in; every lane is past its loads of step s - 1, whose stage takes step s + S
-            // - 1.
+            // The stage of step s + 1 is in; every lane is past its loads of step s - 1, whose stage takes step
+            // s + S - 1.
             cp.r#async.wait_group((S - 3) as u32);
             bar.sync(0);
-            // The step's products, between the lanes' other work, each a while after the one before.
+            // The step's 8 products in a chain, and between each and the next a part of the lanes' other work, which
+            // its predicates keep from branching: the copies of step s + S - 1, of a step there is, and the fragments
+            // of step s + 1, of a step there is; `ldmatrix` loads those of the stage of step s + 1 even past the last,
+            // which no round uses.
             mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
                 (acc[0], acc[1], acc[2], acc[3]),
-                (b[cb + 0], b[cb + 0], b[cb + 1], b[cb + 1]),
+                (b[cb + 0], b[cb + 1], b[cb + 2], b[cb + 3]),
                 (a[ca + 0], a[ca + 1]),
                 (acc[0], acc[1], acc[2], acc[3]),
             );
@@ -548,29 +588,43 @@ pub mod kernels {
             if past {
                 bra(copied);
             }
-            mad.lo.u32(k, step, 32, e0);
-            for q in 0..2 {
-                mad.lo.u32(e, words, q as u32, k);
-                setp.lt.u32(inside, e, total);
-                mad.wide.u32(at, e, 4, w);
+            mad.lo.u32(e, step, 64, e0);
+            setp.lt.u32(inside, e, total);
+            mad.wide.u32(at, e, 4, w);
+            if inside {
+                cp.r#async.ca.shared.global.L2__cache_hint([dw], [at], 16, stream);
+                cp.r#async.ca.shared.global.L2__cache_hint([dw + 16], [at + 64], 16, stream);
+                cp.r#async.ca.shared.global.L2__cache_hint([dw + 1024], [at + 128], 16, stream);
+                cp.r#async.ca.shared.global.L2__cache_hint([dw + 1040], [at + 192], 16, stream);
+            }
+            if P == 0 {
+                mad.lo.u32(e, step, 64, bx);
+                add.u32(k, e, 32);
+                setp.lt.u32(inside, k, xs2);
+                mad.wide.u32(at, e, 8, x);
+                mad.lo.u32(xd, lane, 8, sb);
                 if inside {
-                    cp.r#async.ca.shared.global.L2__cache_hint([dw + (16 * q) as u32], [at], 16, stream);
+                    cp.r#async.ca.shared.global([xd + 2048], [at], 8);
+                    cp.r#async.ca.shared.global([xd + 2304], [at + 256], 8);
                 }
             }
             label(copied);
             cp.r#async.commit_group();
             mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
                 (acc[0], acc[1], acc[2], acc[3]),
-                (b[cb + 2], b[cb + 2], b[cb + 3], b[cb + 3]),
+                (b[cb + 4], b[cb + 5], b[cb + 6], b[cb + 7]),
                 (a[ca + 2], a[ca + 3]),
                 (acc[0], acc[1], acc[2], acc[3]),
             );
+            mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
+                (acc[0], acc[1], acc[2], acc[3]),
+                (b[cb + 8], b[cb + 9], b[cb + 10], b[cb + 11]),
+                (a[ca + 4], a[ca + 5]),
+                (acc[0], acc[1], acc[2], acc[3]),
+            );
             add.u32(k, s, 1);
-            setp.ge.u32(past, k, steps);
-            if past {
-                bra(next_loaded);
-            }
-            mad.lo.u32(xr, k, 128, xbase);
+            setp.lt.u32(more, k, steps);
+            mad.lo.u32(xr, k, 256, xbase);
             if next == 0 {
                 mov.u32(sb, sl0);
             }
@@ -620,25 +674,99 @@ pub mod kernels {
                 mov.u32(sb, sl15);
             }
             add.u32(dw, sb, rofs);
-            ld.shared.v4.b32((b[nb + 0], b[nb + 1], b[nb + 2], b[nb + 3]), [xr]);
-            ld.shared.v4.b32((b[nb + 4], b[nb + 5], b[nb + 6], b[nb + 7]), [xr + 16]);
-            for m in 0..2 {
-                ldmatrix.sync.aligned.m8n8.x4.shared.b16(
-                    (a[na + 4 * m], a[na + 4 * m + 1], a[na + 4 * m + 2], a[na + 4 * m + 3]),
-                    [dw + (512 * m) as u32],
-                );
+            mad.lo.u32(xa, c, 8, sb);
+            if P == 1 {
+                for j in 0..4 {
+                    let f = nb + 0 + 4 * j;
+                    if more {
+                        ld.shared.b32(b[f], [xr + (0 + 8 * j) as u32]);
+                        ld.shared.b32(b[f + 2], [xr + (0 + 8 * j + 4) as u32]);
+                    }
+                }
             }
-            label(next_loaded);
+            if P == 0 {
+                for f in 0..8 {
+                    let to = (2048 + 64 * (f / 2) + 32 * (f % 2)) as u32;
+                    if more {
+                        ld.shared.v2.f32((xf[2 * f], xf[2 * f + 1]), [xa + to]);
+                    }
+                }
+                for f in 0..8 {
+                    if more {
+                        cvt.rn.bf16x2.f32(b[nb + 0 + 2 * f], xf[2 * f + 1], xf[2 * f]);
+                    }
+                }
+            }
             mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
                 (acc[0], acc[1], acc[2], acc[3]),
-                (b[cb + 4], b[cb + 4], b[cb + 5], b[cb + 5]),
-                (a[ca + 4], a[ca + 5]),
+                (b[cb + 12], b[cb + 13], b[cb + 14], b[cb + 15]),
+                (a[ca + 6], a[ca + 7]),
+                (acc[0], acc[1], acc[2], acc[3]),
+            );
+            if P == 1 {
+                for j in 0..4 {
+                    let f = nb + 16 + 4 * j;
+                    if more {
+                        ld.shared.b32(b[f], [xr + (128 + 8 * j) as u32]);
+                        ld.shared.b32(b[f + 2], [xr + (128 + 8 * j + 4) as u32]);
+                    }
+                }
+            }
+            if P == 0 {
+                for f in 0..8 {
+                    let to = (2304 + 64 * (f / 2) + 32 * (f % 2)) as u32;
+                    if more {
+                        ld.shared.v2.f32((xf[2 * f], xf[2 * f + 1]), [xa + to]);
+                    }
+                }
+                for f in 0..8 {
+                    if more {
+                        cvt.rn.bf16x2.f32(b[nb + 16 + 2 * f], xf[2 * f + 1], xf[2 * f]);
+                    }
+                }
+            }
+            mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
+                (acc[0], acc[1], acc[2], acc[3]),
+                (b[cb + 16], b[cb + 17], b[cb + 18], b[cb + 19]),
+                (a[ca + 8], a[ca + 9]),
+                (acc[0], acc[1], acc[2], acc[3]),
+            );
+            for m in 0..2 {
+                let f = na + 0 + 4 * m;
+                ldmatrix
+                    .sync
+                    .aligned
+                    .m8n8
+                    .x4
+                    .shared
+                    .b16((a[f], a[f + 1], a[f + 2], a[f + 3]), [dw + (0 + 16 * m) as u32]);
+            }
+            mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
+                (acc[0], acc[1], acc[2], acc[3]),
+                (b[cb + 20], b[cb + 21], b[cb + 22], b[cb + 23]),
+                (a[ca + 10], a[ca + 11]),
+                (acc[0], acc[1], acc[2], acc[3]),
+            );
+            for m in 0..2 {
+                let f = na + 8 + 4 * m;
+                ldmatrix
+                    .sync
+                    .aligned
+                    .m8n8
+                    .x4
+                    .shared
+                    .b16((a[f], a[f + 1], a[f + 2], a[f + 3]), [dw + (1024 + 16 * m) as u32]);
+            }
+            mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
+                (acc[0], acc[1], acc[2], acc[3]),
+                (b[cb + 24], b[cb + 25], b[cb + 26], b[cb + 27]),
+                (a[ca + 12], a[ca + 13]),
                 (acc[0], acc[1], acc[2], acc[3]),
             );
             mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
                 (acc[0], acc[1], acc[2], acc[3]),
-                (b[cb + 6], b[cb + 6], b[cb + 7], b[cb + 7]),
-                (a[ca + 6], a[ca + 7]),
+                (b[cb + 28], b[cb + 29], b[cb + 30], b[cb + 31]),
+                (a[ca + 14], a[ca + 15]),
                 (acc[0], acc[1], acc[2], acc[3]),
             );
             add.u32(s, s, 1);
@@ -683,15 +811,16 @@ pub mod kernels {
 
     /// `y[t][r]`, row `r` of `w` times token `t`'s input `x`, as it is, as [`token`] has it of `P = 0`, of 8 tokens a
     /// block, by blocks of one warp, `[4][2][4]`, each a tile of 8 rows and 8 tokens, of `S` stages of its rows' steps
-    /// in shared memory: the rows `8 ctaid.x` on, the tokens `8 ctaid.y` on. The tokens are the rows of the `mma`s'
-    /// first operand, the matrix's rows the columns of their second: lane `c + 4 g`, `g = h + 2 i`, has token g's sums
-    /// of rows `2 c` and `2 c + 1`, the same bits as of the matrix's rows the first operand.
+    /// of 128 values in shared memory: the rows `8 ctaid.x` on, the tokens `8 ctaid.y` on. The tokens are the rows of
+    /// the `mma`s' first operand, of which rows `g + 8` are 0, the matrix's rows the columns of their second: lane `c +
+    /// 4 g`, `g = h + 2 i`, has token g's sums of rows `2 c` and `2 c + 1`, the same bits as of the matrix's rows the
+    /// first operand.
     ///
-    /// The warp copies steps 0 to `S - 2` of its rows first, `cp.async`, each a group, lane `c + 4 h + 8 i` piece `c +
-    /// 4 h` of 16 bytes of rows `2 i` and `2 i + 1`, piece p of row r at `16 (8 p + r)`, where `ldmatrix` reads them,
-    /// and loads its token's floats of step 0: its pairs `8 q + c` and `8 q + 4 + c` of the step's 32. At step s it
-    /// copies step `s + S - 1` into the stage of the step before, loads the floats of step s + 1, and multiplies step
-    /// s, 4 `mma`s, of its floats rounded to BF16. A lane past the tokens loads none and writes none.
+    /// The warp copies steps 0 to `S - 2` of its rows first, `cp.async`, each a group, each lane its pieces as
+    /// [`token`]'s lane does, and loads its token's floats of step 0: its pairs `4 u + c` of the step's 64. At step s
+    /// it multiplies step s, 8 `mma`s in a chain of its floats rounded to BF16, and between them copies step `s + S -
+    /// 1` into the stage of the step before, and loads the floats and the fragments of step s + 1. A lane past the
+    /// tokens loads another's floats, or none past `x`, and writes none.
     #[instances((4, 0), (8, 0), (4, 1))]
     pub extern "ptx-kernel" fn tokens<const S: usize, const K: usize>(
         w: *const u32,
@@ -710,22 +839,22 @@ pub mod kernels {
         keep: *const u32,
         tiles: u32,
     ) {
-        let sl0: shared<[u32; 256 * ((S + 15) / 16) + 4], 16>;
-        let sl1: shared<[u32; 256 * ((S + 14) / 16) + 4], 16>;
-        let sl2: shared<[u32; 256 * ((S + 13) / 16) + 4], 16>;
-        let sl3: shared<[u32; 256 * ((S + 12) / 16) + 4], 16>;
-        let sl4: shared<[u32; 256 * ((S + 11) / 16) + 4], 16>;
-        let sl5: shared<[u32; 256 * ((S + 10) / 16) + 4], 16>;
-        let sl6: shared<[u32; 256 * ((S + 9) / 16) + 4], 16>;
-        let sl7: shared<[u32; 256 * ((S + 8) / 16) + 4], 16>;
-        let sl8: shared<[u32; 256 * ((S + 7) / 16) + 4], 16>;
-        let sl9: shared<[u32; 256 * ((S + 6) / 16) + 4], 16>;
-        let sl10: shared<[u32; 256 * ((S + 5) / 16) + 4], 16>;
-        let sl11: shared<[u32; 256 * ((S + 4) / 16) + 4], 16>;
-        let sl12: shared<[u32; 256 * ((S + 3) / 16) + 4], 16>;
-        let sl13: shared<[u32; 256 * ((S + 2) / 16) + 4], 16>;
-        let sl14: shared<[u32; 256 * ((S + 1) / 16) + 4], 16>;
-        let sl15: shared<[u32; 256 * ((S + 0) / 16) + 4], 16>;
+        let sl0: shared<[u32; 512 * ((S + 15) / 16) + 4], 16>;
+        let sl1: shared<[u32; 512 * ((S + 14) / 16) + 4], 16>;
+        let sl2: shared<[u32; 512 * ((S + 13) / 16) + 4], 16>;
+        let sl3: shared<[u32; 512 * ((S + 12) / 16) + 4], 16>;
+        let sl4: shared<[u32; 512 * ((S + 11) / 16) + 4], 16>;
+        let sl5: shared<[u32; 512 * ((S + 10) / 16) + 4], 16>;
+        let sl6: shared<[u32; 512 * ((S + 9) / 16) + 4], 16>;
+        let sl7: shared<[u32; 512 * ((S + 8) / 16) + 4], 16>;
+        let sl8: shared<[u32; 512 * ((S + 7) / 16) + 4], 16>;
+        let sl9: shared<[u32; 512 * ((S + 6) / 16) + 4], 16>;
+        let sl10: shared<[u32; 512 * ((S + 5) / 16) + 4], 16>;
+        let sl11: shared<[u32; 512 * ((S + 4) / 16) + 4], 16>;
+        let sl12: shared<[u32; 512 * ((S + 3) / 16) + 4], 16>;
+        let sl13: shared<[u32; 512 * ((S + 2) / 16) + 4], 16>;
+        let sl14: shared<[u32; 512 * ((S + 1) / 16) + 4], 16>;
+        let sl15: shared<[u32; 512 * ((S + 0) / 16) + 4], 16>;
         let marked: shared<[u32; 4], 16>;
         // The weights, which a launch reads once, leave L2 first, so that what the kernels after read again stays.
         let stream: b64;
@@ -762,14 +891,15 @@ pub mod kernels {
         shl.b32(first, first, 3);
         mov.u32(tok, ctaid.y);
         mad.lo.u32(tok, tok, 8, gi);
-        shl.b32(words, steps, 5);
+        shl.b32(words, steps, 6);
         mul.lo.u32(total, rows, words);
-        // A copy of 4 words at e of the matrix's reaches e + 3: the last it may start at is 3 words before its end.
-        setp.lt.u32(past, total, 4);
+        // A lane's copies of 4 words at e, e + 16, e + 32 and e + 48 of the matrix's reach e + 51: the last e may be is
+        // 51 words before its end.
+        setp.lt.u32(past, total, 52);
         if past {
             ret();
         }
-        sub.u32(total, total, 3);
+        sub.u32(total, total, 51);
         // The block's input: the third from `third` on, the second from `second`, the first before. A block of no
         // token, or of an input past `x`, has nothing to do.
         setp.lt.u32(past, tokens, 1);
@@ -829,42 +959,44 @@ pub mod kernels {
         if past {
             ret();
         }
-        // The lane's piece `c + 4 h` of 8 of a step's row, of the rows `2 i + q`, a row's 128 bytes of a step 8 lanes',
-        // and its place in the stage, of piece p of row r `16 (8 p + r)` bytes on.
+        // The lane's pieces `i` and `i + 4` of 8 of each half of a step's row `c + 4 h`, a half's 128 bytes of a row 4
+        // lanes', and their place in the stage, 32 bytes in a row, of piece p of row r of half q `1024 q + 256 (p % 4)
+        // + 32 r + 16 (p / 4)` bytes on: where `ldmatrix` reads the same pieces of the same row, of lane `c + 4 h +
+        // 8 i`.
         let (wofs, rofs, piece): (u32, u32, u32);
-        shl.b32(rofs, lane, 4);
         mad.lo.u32(piece, h, 4, c);
-        mad.lo.u32(src, i, 2, first);
-        mad.lo.u32(wofs, piece, 4, i);
+        add.u32(src, first, piece);
+        mad.lo.u32(wofs, i, 8, piece);
         shl.b32(wofs, wofs, 5);
+        mov.u32(rofs, wofs);
         let e0: u32;
         mul.lo.u32(e0, src, words);
-        mad.lo.u32(e0, piece, 4, e0);
-        // The lane's pairs of its token's, `bx` on, of the `2 xs` of `x`: of step s and `mma` q, `32 s + 8 q + c` and
-        // `32 s + 8 q + 4 + c`, two sets of registers, a round's and the next's.
-        let (bx, xs2): (u32, u32);
-        let xf: [f32; 32];
-        let xa: [bf16x2; 8];
+        mad.lo.u32(e0, i, 4, e0);
+        // The lane's pairs of its token's, `bx` on, of the `2 xs` of `x`: of step s, `64 s + 4 u + c`, u to 16, two
+        // sets of registers, a round's and the next's. A lane past the tokens loads another's, or none past `x`, and
+        // writes none.
+        let (bx, xs2, xe): (u32, u32, u32);
+        let xf: [f32; 64];
+        let b: [bf16x2; 32];
         shl.b32(xs2, xs, 1);
-        for u in 0..32 {
+        for u in 0..64 {
             mov.f32(xf[u], 0.0);
         }
-        setp.ge.u32(past, tok, tokens);
-        if past {
-            bra(first_loaded);
+        // Rows `g + 8` of the first operand are 0, so that each `mma` takes its four registers as they are.
+        for u in 0..32 {
+            mov.b32(b[u], 0);
         }
         mad.lo.u32(bx, tok, tx, input);
         shl.b32(bx, bx, 1);
         add.u32(bx, bx, c);
-        for u in 0..8 {
-            add.u32(k, bx, (4 * u) as u32);
-            setp.lt.u32(has, k, xs2);
-            mad.wide.u32(at, k, 8, x);
+        add.u32(xe, bx, 60);
+        setp.lt.u32(has, xe, xs2);
+        mad.wide.u32(at, bx, 8, x);
+        for u in 0..16 {
             if has {
-                ld.global.nc.v2.f32((xf[2 * u], xf[2 * u + 1]), [at]);
+                ld.global.nc.v2.f32((xf[2 * u], xf[2 * u + 1]), [at + (32 * u) as i32]);
             }
         }
-        label(first_loaded);
         // The first stages' copies.
         for slot in 0..S - 1 {
             mov.u32(step, slot as u32);
@@ -921,14 +1053,14 @@ pub mod kernels {
             if past {
                 bra(copied);
             }
-            mad.lo.u32(k, step, 32, e0);
-            for q in 0..2 {
-                mad.lo.u32(e, words, q as u32, k);
-                setp.lt.u32(inside, e, total);
-                mad.wide.u32(at, e, 4, w);
-                if inside {
-                    cp.r#async.ca.shared.global.L2__cache_hint([dw + (16 * q) as u32], [at], 16, stream);
-                }
+            mad.lo.u32(e, step, 64, e0);
+            setp.lt.u32(inside, e, total);
+            mad.wide.u32(at, e, 4, w);
+            if inside {
+                cp.r#async.ca.shared.global.L2__cache_hint([dw], [at], 16, stream);
+                cp.r#async.ca.shared.global.L2__cache_hint([dw + 16], [at + 64], 16, stream);
+                cp.r#async.ca.shared.global.L2__cache_hint([dw + 1024], [at + 128], 16, stream);
+                cp.r#async.ca.shared.global.L2__cache_hint([dw + 1040], [at + 192], 16, stream);
             }
             label(copied);
             cp.r#async.commit_group();
@@ -938,9 +1070,9 @@ pub mod kernels {
             mov.f32(acc[r], 0.0);
         }
         let s: u32;
-        let a: [bf16x2; 16];
+        let a: [bf16x2; 32];
         // A round past the last step loads no fragments, and its registers keep what they had.
-        for u in 8..16 {
+        for u in 16..32 {
             mov.b32(a[u], 0);
         }
         mov.u32(s, 0);
@@ -948,19 +1080,22 @@ pub mod kernels {
         bar.sync(0);
         mov.u32(sb, sl0);
         add.u32(dw, sb, rofs);
-        for m in 0..2 {
-            ldmatrix
-                .sync
-                .aligned
-                .m8n8
-                .x4
-                .shared
-                .b16((a[4 * m], a[4 * m + 1], a[4 * m + 2], a[4 * m + 3]), [dw + (512 * m) as u32]);
+        for q in 0..2 {
+            for m in 0..2 {
+                let f = 8 * q + 4 * m;
+                ldmatrix
+                    .sync
+                    .aligned
+                    .m8n8
+                    .x4
+                    .shared
+                    .b16((a[f], a[f + 1], a[f + 2], a[f + 3]), [dw + (1024 * q + 16 * m) as u32]);
+            }
         }
         label(each_round);
         for st in 0..S {
             let (slot, next, cur) = ((st + S - 1) % S, (st + 1) % S, st % 2);
-            let (ca, na, cf, nf) = (8 * cur, 8 - 8 * cur, 16 * cur, 16 - 16 * cur);
+            let (ca, na, cf, nf) = (16 * cur, 16 - 16 * cur, 32 * cur, 32 - 32 * cur);
             setp.ge.u32(past, s, steps);
             if past {
                 bra(leave);
@@ -971,16 +1106,18 @@ pub mod kernels {
             cp.r#async.wait_all();
             bra(chained);
             label(stay);
-            // The stage of step s + 1 is in; every lane is past its loads of step s - 1, whose stage takes step s + S
-            // - 1.
+            // The stage of step s + 1 is in; every lane is past its loads of step s - 1, whose stage takes step
+            // s + S - 1.
             cp.r#async.wait_group((S - 3) as u32);
             bar.sync(0);
-            for u in 0..8 {
-                cvt.rn.bf16x2.f32(xa[u], xf[cf + 2 * u + 1], xf[cf + 2 * u]);
-            }
+            // The step's 8 products in a chain, of its floats rounded to BF16, and between each and the next a part of
+            // the lanes' other work: the copies of step s + S - 1, of a step there is, and the floats and fragments of
+            // step s + 1; `ldmatrix` loads those of the stage of step s + 1 even past the last, which no round uses.
+            cvt.rn.bf16x2.f32(b[0], xf[cf + 1], xf[cf + 0]);
+            cvt.rn.bf16x2.f32(b[2], xf[cf + 3], xf[cf + 2]);
             mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
                 (acc[0], acc[1], acc[2], acc[3]),
-                (xa[0], xa[0], xa[1], xa[1]),
+                (b[0], b[1], b[2], b[3]),
                 (a[ca + 0], a[ca + 1]),
                 (acc[0], acc[1], acc[2], acc[3]),
             );
@@ -1038,28 +1175,30 @@ pub mod kernels {
             if past {
                 bra(copied);
             }
-            mad.lo.u32(k, step, 32, e0);
-            for q in 0..2 {
-                mad.lo.u32(e, words, q as u32, k);
-                setp.lt.u32(inside, e, total);
-                mad.wide.u32(at, e, 4, w);
-                if inside {
-                    cp.r#async.ca.shared.global.L2__cache_hint([dw + (16 * q) as u32], [at], 16, stream);
-                }
+            mad.lo.u32(e, step, 64, e0);
+            setp.lt.u32(inside, e, total);
+            mad.wide.u32(at, e, 4, w);
+            if inside {
+                cp.r#async.ca.shared.global.L2__cache_hint([dw], [at], 16, stream);
+                cp.r#async.ca.shared.global.L2__cache_hint([dw + 16], [at + 64], 16, stream);
+                cp.r#async.ca.shared.global.L2__cache_hint([dw + 1024], [at + 128], 16, stream);
+                cp.r#async.ca.shared.global.L2__cache_hint([dw + 1040], [at + 192], 16, stream);
             }
             label(copied);
             cp.r#async.commit_group();
+            cvt.rn.bf16x2.f32(b[4], xf[cf + 5], xf[cf + 4]);
+            cvt.rn.bf16x2.f32(b[6], xf[cf + 7], xf[cf + 6]);
             mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
                 (acc[0], acc[1], acc[2], acc[3]),
-                (xa[2], xa[2], xa[3], xa[3]),
+                (b[4], b[5], b[6], b[7]),
                 (a[ca + 2], a[ca + 3]),
                 (acc[0], acc[1], acc[2], acc[3]),
             );
             add.u32(k, s, 1);
-            setp.ge.u32(past, k, steps);
-            if past {
-                bra(next_loaded);
-            }
+            mad.lo.u32(e, k, 64, bx);
+            add.u32(xe, e, 60);
+            setp.lt.u32(has, xe, xs2);
+            mad.wide.u32(at, e, 8, x);
             if next == 0 {
                 mov.u32(sb, sl0);
             }
@@ -1109,39 +1248,82 @@ pub mod kernels {
                 mov.u32(sb, sl15);
             }
             add.u32(dw, sb, rofs);
-            for m in 0..2 {
-                ldmatrix.sync.aligned.m8n8.x4.shared.b16(
-                    (a[na + 4 * m], a[na + 4 * m + 1], a[na + 4 * m + 2], a[na + 4 * m + 3]),
-                    [dw + (512 * m) as u32],
-                );
-            }
-            setp.ge.u32(past, tok, tokens);
-            if past {
-                bra(next_loaded);
-            }
-            mad.lo.u32(bx, tok, tx, input);
-            shl.b32(bx, bx, 1);
-            add.u32(bx, bx, c);
-            mad.lo.u32(k, k, 32, bx);
-            for u in 0..8 {
-                add.u32(e, k, (4 * u) as u32);
-                setp.lt.u32(has, e, xs2);
-                mad.wide.u32(at, e, 8, x);
-                if has {
-                    ld.global.nc.v2.f32((xf[nf + 2 * u], xf[nf + 2 * u + 1]), [at]);
-                }
-            }
-            label(next_loaded);
+            cvt.rn.bf16x2.f32(b[8], xf[cf + 9], xf[cf + 8]);
+            cvt.rn.bf16x2.f32(b[10], xf[cf + 11], xf[cf + 10]);
             mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
                 (acc[0], acc[1], acc[2], acc[3]),
-                (xa[4], xa[4], xa[5], xa[5]),
+                (b[8], b[9], b[10], b[11]),
                 (a[ca + 4], a[ca + 5]),
                 (acc[0], acc[1], acc[2], acc[3]),
             );
+            for u in 0..8 {
+                if has {
+                    ld.global.nc.v2.f32((xf[nf + 2 * u], xf[nf + 2 * u + 1]), [at + (32 * u) as i32]);
+                }
+            }
+            cvt.rn.bf16x2.f32(b[12], xf[cf + 13], xf[cf + 12]);
+            cvt.rn.bf16x2.f32(b[14], xf[cf + 15], xf[cf + 14]);
             mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
                 (acc[0], acc[1], acc[2], acc[3]),
-                (xa[6], xa[6], xa[7], xa[7]),
+                (b[12], b[13], b[14], b[15]),
                 (a[ca + 6], a[ca + 7]),
+                (acc[0], acc[1], acc[2], acc[3]),
+            );
+            for u in 8..16 {
+                if has {
+                    ld.global.nc.v2.f32((xf[nf + 2 * u], xf[nf + 2 * u + 1]), [at + (32 * u) as i32]);
+                }
+            }
+            cvt.rn.bf16x2.f32(b[16], xf[cf + 17], xf[cf + 16]);
+            cvt.rn.bf16x2.f32(b[18], xf[cf + 19], xf[cf + 18]);
+            mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
+                (acc[0], acc[1], acc[2], acc[3]),
+                (b[16], b[17], b[18], b[19]),
+                (a[ca + 8], a[ca + 9]),
+                (acc[0], acc[1], acc[2], acc[3]),
+            );
+            for m in 0..2 {
+                let f = na + 0 + 4 * m;
+                ldmatrix
+                    .sync
+                    .aligned
+                    .m8n8
+                    .x4
+                    .shared
+                    .b16((a[f], a[f + 1], a[f + 2], a[f + 3]), [dw + (0 + 16 * m) as u32]);
+            }
+            cvt.rn.bf16x2.f32(b[20], xf[cf + 21], xf[cf + 20]);
+            cvt.rn.bf16x2.f32(b[22], xf[cf + 23], xf[cf + 22]);
+            mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
+                (acc[0], acc[1], acc[2], acc[3]),
+                (b[20], b[21], b[22], b[23]),
+                (a[ca + 10], a[ca + 11]),
+                (acc[0], acc[1], acc[2], acc[3]),
+            );
+            for m in 0..2 {
+                let f = na + 8 + 4 * m;
+                ldmatrix
+                    .sync
+                    .aligned
+                    .m8n8
+                    .x4
+                    .shared
+                    .b16((a[f], a[f + 1], a[f + 2], a[f + 3]), [dw + (1024 + 16 * m) as u32]);
+            }
+            cvt.rn.bf16x2.f32(b[24], xf[cf + 25], xf[cf + 24]);
+            cvt.rn.bf16x2.f32(b[26], xf[cf + 27], xf[cf + 26]);
+            mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
+                (acc[0], acc[1], acc[2], acc[3]),
+                (b[24], b[25], b[26], b[27]),
+                (a[ca + 12], a[ca + 13]),
+                (acc[0], acc[1], acc[2], acc[3]),
+            );
+            cvt.rn.bf16x2.f32(b[28], xf[cf + 29], xf[cf + 28]);
+            cvt.rn.bf16x2.f32(b[30], xf[cf + 31], xf[cf + 30]);
+            mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
+                (acc[0], acc[1], acc[2], acc[3]),
+                (b[28], b[29], b[30], b[31]),
+                (a[ca + 14], a[ca + 15]),
                 (acc[0], acc[1], acc[2], acc[3]),
             );
             add.u32(s, s, 1);
@@ -1246,23 +1428,118 @@ mod tests {
         let r = rows as u32;
         match (p, t, s) {
             (0, 0, 8) => k.token::<0, 8, 0>(
-                grid, w, x, g, y, r, steps, eps, second, third, zx, xs, zg, gs, tx, ty, ys, n, keep, kt,
+                grid,
+                w,
+                x,
+                g,
+                y,
+                r,
+                steps / 2,
+                eps,
+                second,
+                third,
+                zx,
+                xs,
+                zg,
+                gs,
+                tx,
+                ty,
+                ys,
+                n,
+                keep,
+                kt,
             ),
             (1, 0, 8) => k.token::<1, 8, 0>(
-                grid, w, x, g, y, r, steps, eps, second, third, zx, xs, zg, gs, tx, ty, ys, n, keep, kt,
+                grid,
+                w,
+                x,
+                g,
+                y,
+                r,
+                steps / 2,
+                eps,
+                second,
+                third,
+                zx,
+                xs,
+                zg,
+                gs,
+                tx,
+                ty,
+                ys,
+                n,
+                keep,
+                kt,
             ),
             (0, 0, 4) => k.token::<0, 4, 0>(
-                grid, w, x, g, y, r, steps, eps, second, third, zx, xs, zg, gs, tx, ty, ys, n, keep, kt,
+                grid,
+                w,
+                x,
+                g,
+                y,
+                r,
+                steps / 2,
+                eps,
+                second,
+                third,
+                zx,
+                xs,
+                zg,
+                gs,
+                tx,
+                ty,
+                ys,
+                n,
+                keep,
+                kt,
             ),
             (1, 0, 4) => k.token::<1, 4, 0>(
-                grid, w, x, g, y, r, steps, eps, second, third, zx, xs, zg, gs, tx, ty, ys, n, keep, kt,
+                grid,
+                w,
+                x,
+                g,
+                y,
+                r,
+                steps / 2,
+                eps,
+                second,
+                third,
+                zx,
+                xs,
+                zg,
+                gs,
+                tx,
+                ty,
+                ys,
+                n,
+                keep,
+                kt,
             ),
             (1, 3, 4) => k.token::<1, 4, 1>(
-                grid, w, x, g, y, r, steps, eps, second, third, zx, xs, zg, gs, tx, ty, ys, n, keep, kt,
+                grid,
+                w,
+                x,
+                g,
+                y,
+                r,
+                steps / 2,
+                eps,
+                second,
+                third,
+                zx,
+                xs,
+                zg,
+                gs,
+                tx,
+                ty,
+                ys,
+                n,
+                keep,
+                kt,
             ),
-            (0, 2, 4) => k.tokens::<4, 0>(grid, w, x, y, r, steps, second, third, zx, xs, tx, ty, ys, n, keep, kt),
-            (0, 2, 8) => k.tokens::<8, 0>(grid, w, x, y, r, steps, second, third, zx, xs, tx, ty, ys, n, keep, kt),
-            (0, 4, 4) => k.tokens::<4, 1>(grid, w, x, y, r, steps, second, third, zx, xs, tx, ty, ys, n, keep, kt),
+            (0, 2, 4) => k.tokens::<4, 0>(grid, w, x, y, r, steps / 2, second, third, zx, xs, tx, ty, ys, n, keep, kt),
+            (0, 2, 8) => k.tokens::<8, 0>(grid, w, x, y, r, steps / 2, second, third, zx, xs, tx, ty, ys, n, keep, kt),
+            (0, 4, 4) => k.tokens::<4, 1>(grid, w, x, y, r, steps / 2, second, third, zx, xs, tx, ty, ys, n, keep, kt),
             _ => unreachable!(),
         }
         .unwrap();
@@ -1271,7 +1548,7 @@ mod tests {
     /// The instances that [`product`] takes, `(T, S)`: of `token`, T = 0, and of `tokens`, T = 2, of S stages.
     const INSTANCES: [(usize, usize); 4] = [(0, 4), (0, 8), (2, 4), (2, 8)];
 
-    /// The products of 11 tokens of 64 to 3072 values, of P = 1 2304 at most, of 3 inputs of 128 rows, each instance:
+    /// The products of 11 tokens of 128 to 3072 values, of P = 1 2304 at most, of 3 inputs of 128 rows, each instance:
     /// each sum the same, bit for bit, as kernite-dense's `gemm_shared` of the input's rows, of the input; and of P =
     /// 1, of it as `norm` norms it by its weights. Of a `keep`, the tiles it marks 0 are not written. And `norm` of
     /// each token alone is the same as of the 11. It runs where a GPU is.
@@ -1283,7 +1560,7 @@ mod tests {
         };
         let k = Kernels::load(&cuda).unwrap();
         let dense = kernite_dense::kernels::Kernels::load(&cuda).unwrap();
-        for values in [64usize, 128, 192, 320, 2304, 3072] {
+        for values in [128usize, 256, 384, 640, 2304, 3072] {
             sums_as_gemm_shared_do(&cuda, &k, &dense, values);
         }
     }
@@ -1387,7 +1664,7 @@ mod tests {
         let cuda = Cuda::new().unwrap();
         let k = Kernels::load(&cuda).unwrap();
         let dense = kernite_dense::kernels::Kernels::load(&cuda).unwrap();
-        let shapes = [(8608usize, 2304usize, 1usize), (8608, 2304, 0), (2304, 3072, 0), (128, 2304, 1)];
+        let shapes = [(8608usize, 2304usize, 1usize), (8608, 2304, 0), (2304, 3072, 0), (128, 2304, 1), (128, 2304, 0)];
         for ((rows, values, p), tokens) in shapes.into_iter().flat_map(|shape| [1, 8].map(|n| (shape, n))) {
             // Copies of the weights, 240 MB of them, a launch each in turn: L2 holds none that a launch reads.
             let copies = (240 << 20) / (rows * values * 2);

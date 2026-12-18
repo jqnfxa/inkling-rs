@@ -270,14 +270,14 @@ fn tokens_product<const P: usize>(
     products_of::<P>(k, &d.w, (d.rows, d.k), (x, g), y, e, places, tokens, keep)
 }
 
-/// `y = w x` of `rows` rows of `values`, of the tokens each alone, each sum `gemm_shared`'s of the token, bit for bit,
-/// of any count: of one token, by [`token`](ik_gpu::dense::kernels), a block for each 8 rows, which norms its input of
-/// `P = 1`; of more, of `P = 0`, by `tokens`, a block for each 8 rows and 8 tokens. `token`'s blocks of 8 stages are
-/// for matrices of fewer than 1024 rows, too few blocks to keep the GPU's reads in flight else: on this PC, of 8608
-/// rows of 2304 normed, 4 stages took 50.7 us and 8 51.2, and of 128 rows 9.1 and 5.8; of 2304 rows of 3072, 21.4 us
-/// both. Of 8 tokens, `tokens` of 4 stages took 52.4 us of 8608 rows of 2304, where 8 took 55.4; of fewer than 1024
-/// rows, unkept, `token` takes each of them, as `tokens` keeps too few of the GPU's reads in flight: of the router, 128
-/// rows of 2304, 8 tokens' `tokens` took 16.0 us in the engine.
+/// `y = w x` of `rows` rows of `values`, a multiple of 128, of the tokens each alone, each sum `gemm_shared`'s of the
+/// token, bit for bit, of any count: of one token, by [`token`](ik_gpu::dense::kernels), a block for each 8 rows, which
+/// norms its input of `P = 1`; of more, of `P = 0`, by `tokens`, a block for each 8 rows and 8 tokens. `token`'s blocks
+/// of 8 stages are for matrices of fewer than 1024 rows, too few blocks to keep the GPU's reads in flight else: on this
+/// PC, of 8608 rows of 2304 normed, 4 stages took 50.7 us and 8 51.6, and of 128 rows 5.9 and 4.5; of 2304 rows of
+/// 3072, 19.5 and 23.1. Of 8 tokens, `tokens` of 4 stages took 53.3 us of 8608 rows of 2304, where 8 took 55.3; of
+/// fewer than 1024 rows, unkept, `token` takes each of them, as `tokens` keeps too few of the GPU's reads in flight: of
+/// the router, 128 rows of 2304, 8 tokens' `tokens` took 7.9 us, and `token` of each 5.6 in the engine.
 #[allow(clippy::too_many_arguments)]
 fn products_of<const P: usize>(
     k: &Kernels,
@@ -293,14 +293,14 @@ fn products_of<const P: usize>(
     if [s2, s3].iter().any(|&end| end != ONE && end % 8 != 0) {
         return Err(format!("inputs from rows {s2} and {s3} on, which are not multiples of 8").into());
     }
-    let fits = rows.is_multiple_of(8) && values.is_multiple_of(64) && values <= TOKEN_VALUES[P];
+    let fits = rows.is_multiple_of(8) && values.is_multiple_of(128) && values <= TOKEN_VALUES[P];
     let apart = [zx, xs, zg, gs, tokens.x, tokens.y].iter().all(|f| f.is_multiple_of(4));
     let (count, kept) = (tokens.count, keep.is_some());
     if !fits || !apart || count == 0 || (P == 1 && count > 1) || (P == 0 && count == 1 && kept) {
         return Err(format!("a product of {count} tokens of {rows} rows of {values}, P {P}").into());
     }
     let runs = |f: usize| (f / 4) as u32;
-    let (kp, rs, steps, n) = (&k.products, rows as u32, (values / 64) as u32, count as u32);
+    let (kp, rs, steps, n) = (&k.products, rows as u32, (values / 128) as u32, count as u32);
     let [s2, s3] = [s2, s3].map(|end| end as u32);
     let (tx, ty, ys) = (runs(tokens.x), runs(tokens.y), runs((count - 1) * tokens.y + rows));
     let [zx, xs, zg, gs] = [zx, xs, zg, gs].map(runs);
@@ -1416,7 +1416,7 @@ pub(crate) fn gemm(
     (rows, values): (usize, usize),
     tokens: usize,
 ) -> Done {
-    let fits = rows.is_multiple_of(8) && values.is_multiple_of(64) && values <= TOKEN_VALUES[0];
+    let fits = rows.is_multiple_of(8) && values.is_multiple_of(128) && values <= TOKEN_VALUES[0];
     if tokens <= FEW && fits {
         let places = [0, tokens * values, ONE, ONE, 0, 0];
         return products_of::<0>(k, w, (rows, values), (x, x), y, 0.0, places, Tokens::of(tokens, values, rows), ALL);
