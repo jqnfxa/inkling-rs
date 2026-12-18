@@ -6,7 +6,9 @@
 //! way it says how many positions' logits are the same bit for bit, the largest difference of a logit, the mean and
 //! the largest KL divergence of the softmax of the decoded logits from the other's, and how many positions' most
 //! likely tokens differ, and maps the positions: `=` the same bits, `~` the same most likely token, `x` another.
-//! Sampling that trains on what the engine samples, as reinforcement learning does, wants all of them 0.
+//! Sampling that trains on what the engine samples, as reinforcement learning does, wants all of them 0. With
+//! `--taps`, it says instead, of a step of the first 8 tokens and of a step of them each alone, from the same state,
+//! how many tokens' inputs of each visit are the same bit for bit, and their largest difference.
 
 use std::path::Path;
 
@@ -68,9 +70,32 @@ fn compare(name: &str, want: &[Vec<f32>], got: &[(usize, Vec<f32>)]) {
     println!("{:24} {each}", "");
 }
 
+/// Of a step of `tokens` and a step of them each alone, after `prompt`, each visit's inputs, as [`Engine::taps`] has
+/// them: how many tokens' are the same bit for bit, and the largest difference.
+fn taps(e: &mut Engine, prompt: &[u32], tokens: &[u32]) -> Result<()> {
+    let (count, n, t) = (e.hp.schedule().len(), e.hp.n_embd, tokens.len());
+    let targets: Vec<usize> = (0..=count).collect();
+    e.tap(&targets)?;
+    e.reset()?;
+    e.feed(prompt, &mut |_, _| {})?;
+    e.checkpoint()?;
+    e.extend(tokens, &mut |_| {})?;
+    let batch = e.taps(t)?;
+    e.back_to_checkpoint()?;
+    e.alone(tokens)?;
+    let alone = e.taps(t)?;
+    for (k, (b, a)) in batch.chunks_exact(t * n).zip(alone.chunks_exact(t * n)).enumerate() {
+        let alike = |(b, a): &(&[f32], &[f32])| b.iter().zip(*a).all(|(x, y)| x.to_bits() == y.to_bits());
+        let same = b.chunks_exact(n).zip(a.chunks_exact(n)).filter(alike).count();
+        let most = b.iter().zip(a).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        println!("visit {k:3}: {same} of {t} the same, largest difference {most:.3e}");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
-    let usage = "usage: ik-mismatch <checkpoint dir> [n_gen] [--draft N] [--slots N] [--nodes N]";
+    let usage = "usage: ik-mismatch <checkpoint dir> [n_gen] [--draft N] [--slots N] [--nodes N] [--taps]";
     let dir = Path::new(a.get(1).ok_or(usage)?);
     let flag = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1));
     let n_gen = a.get(2).filter(|s| !s.starts_with("--")).map_or(Ok(32), |s| s.parse().map_err(|_| usage))?;
@@ -81,6 +106,9 @@ fn main() -> Result<()> {
     let (ctx, draft) = (d.ctx.max(prompt.len() + n_gen + 64), num("--draft")?.unwrap_or(0));
     let options = Options { ctx, draft, slots: num("--slots")?, nodes: num("--nodes")?, ..d };
     let mut e = Engine::load(dir, &options)?;
+    if a.iter().any(|x| x == "--taps") {
+        return taps(&mut e, &prompt, &[8, 8, 1, 2, 30, 5, 6, 7].map(|t| prompt[t]));
+    }
     // The decoded tokens and the logits of each position after the prompt's last token.
     e.reset()?;
     let (first, _) = e.feed(&prompt, &mut |_, _| {})?;

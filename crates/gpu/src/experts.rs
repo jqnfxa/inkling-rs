@@ -185,57 +185,59 @@ pub mod kernels {
         setp.eq.u32(none, lays, 0);
         mov.u32(q, t);
         fetch(x, g, token, quads, q, none, xn, gn);
-        // The token's input normed, its squares summed 4 values at a time, `ntid.x` apart, as kernite-dense's
-        // `rms_norm` sums them, 16 a round, whose loads the thread makes before it takes any; then runs of 4 floats, 8
-        // a round, `8 q` to `8 q + 7` of each thread's `q`, `tid.x` and every `ntid.x` after, of `quads` a multiple of
-        // 8.
-        let (size, n, i): (u32, u32, u32);
-        let run: [f32; 16];
-        let (ss, f, v): (f32, f32, f32);
+        // The token's input normed as [`dense::norm`](crate::dense) norms it: lane `l` of the first warp sums the
+        // squares of the pairs `32 u + l`, u up, by fma from +0, 48 pairs a round, a row of 3072 values, whose loads it
+        // makes before it takes any; then the lanes' sums by halves, 16 to 1, which the first lane gives the others.
+        // Then runs of 4 floats, 8 a round, `8 q` to `8 q + 7` of each thread's `q`, `tid.x` and every `ntid.x` after,
+        // of `quads` a multiple of 8.
+        let (size, n, i, pairs): (u32, u32, u32, u32);
+        let sq: [f32; 96];
+        let (ss, f): (f32, f32);
         mov.u32(size, ntid.x);
         shl.b32(n, quads, 2);
+        shl.b32(pairs, quads, 1);
         mov.f32(ss, 0.0);
         mov.u32(i, t);
         if none {
             bra(squared);
         }
-        label(squaring);
-        setp.ge.u32(past, i, n);
+        setp.ge.u32(past, t, 32);
         if past {
             bra(squared);
         }
-        for u in 0..16 {
+        label(squaring);
+        setp.ge.u32(past, i, pairs);
+        if past {
+            bra(squared);
+        }
+        for u in 0..48 {
             let (j, has): (u32, pred);
-            mad.lo.u32(j, size, u as u32, i);
-            setp.lt.u32(has, j, n);
-            mad.lo.u32(e, token, n, j);
-            mad.wide.u32(at, e, 4, x);
-            mov.f32(run[u], 0.0);
+            add.u32(j, i, (32 * u) as u32);
+            setp.lt.u32(has, j, pairs);
+            mad.lo.u32(e, token, pairs, j);
+            mad.wide.u32(at, e, 8, x);
+            mov.f32(sq[2 * u], 0.0);
+            mov.f32(sq[2 * u + 1], 0.0);
             if has {
-                ld.global.nc.f32(run[u], [at]);
+                ld.global.nc.v2.f32((sq[2 * u], sq[2 * u + 1]), [at]);
             }
         }
-        for u in 0..16 {
-            fma.rn.f32(ss, run[u], run[u], ss);
+        for u in 0..96 {
+            fma.rn.f32(ss, sq[u], sq[u], ss);
         }
-        mad.lo.u32(i, size, 16, i);
+        add.u32(i, i, 1536);
         bra(squaring);
         label(squared);
         warp_sum(ss);
         mov.u32(base, squares);
-        setp.ge.u32(past, t, 128);
+        setp.ge.u32(past, t, 1);
         if past {
             bra(stored);
         }
-        mad.lo.u32(mine, t, 4, base);
-        st.shared.f32([mine], ss);
+        st.shared.f32([base], ss);
         label(stored);
         bar.sync(0);
-        mov.f32(ss, 0.0);
-        for w in 0..4 {
-            ld.shared.f32(v, [base + 128 * w]);
-            add.rn.f32(ss, ss, v);
-        }
+        ld.shared.f32(ss, [base]);
         cvt.rn.f32.u32(f, n);
         div.rn.f32(ss, ss, f);
         add.rn.f32(ss, ss, eps);
@@ -4077,10 +4079,10 @@ mod tests {
 
     /// `route` of 3 tokens, each with 2 of its 8 experts in no slot but the second's, of inputs of 256, 2304 and 4608
     /// values, the last of two rounds of a block's runs: the 8 of the greatest keys in order, their weights and slots,
-    /// and the host's copies the same; where it lays the input out, the input normed to within 2e-6 of an f64's, its
-    /// codes, scales and global scale `ik_model::numerics::nvfp4`'s of it, and `x_h` it, where one of the 8 has no
-    /// slot, bit for bit, and `to_host` after it those values into `x_b`; where it does not, none of them. It runs
-    /// where a GPU is.
+    /// and the host's copies the same; where it lays the input out, the input normed, its codes, scales and global
+    /// scale, `ik_model::reference::norm`'s of it and `ik_model::numerics::nvfp4`'s of that, and `x_h` it, where one of
+    /// the 8 has no slot, bit for bit, and `to_host` after it those values into `x_b`; where it does not, none of
+    /// them. It runs where a GPU is.
     #[test]
     fn route_picks_the_8_and_lays_the_input_out_for_the_experts() {
         let Ok(cuda) = Cuda::new() else {
@@ -4193,15 +4195,10 @@ mod tests {
                         assert!(bytes.iter().chain(&scales).all(|&b| b == 0), "token {t} of {n}: codes, scales");
                         continue;
                     }
-                    let row = &x[t * n..(t + 1) * n];
-                    let rms = (row.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / n as f64
-                        + f64::from(eps))
-                    .sqrt();
-                    let most = row.iter().fold(0f64, |m, &v| m.max(f64::from(v).abs())) * 1.5 / rms;
+                    let want = ik_model::reference::norm(&x[t * n..(t + 1) * n], &g, eps);
                     for i in 0..n {
-                        let want = f64::from(row[i]) / rms * f64::from(g[i]);
-                        let got = f64::from(x_n[t * n + i]);
-                        assert!((got - want).abs() <= 2e-6 * most.max(1.0), "token {t}, value {i}: {got} {want}");
+                        let got = x_n[t * n + i];
+                        assert_eq!(got.to_bits(), want[i].to_bits(), "token {t}, value {i}: {got} {}", want[i]);
                     }
                     let q = numerics::nvfp4(&x_n[t * n..][..n]);
                     assert_eq!(gs[t].to_bits(), q.g.to_bits(), "token {t} of {n}: the global scale");

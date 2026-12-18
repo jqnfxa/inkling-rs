@@ -12,6 +12,7 @@ compile_error!("ik-gpu is built for one set of GPUs: the feature `ampere` or `bl
 compile_error!("ik-gpu is built for one set of GPUs: the feature `ampere` or `blackwell`");
 
 pub mod attention;
+pub mod dense;
 pub mod draft;
 pub mod experts;
 pub mod prefill;

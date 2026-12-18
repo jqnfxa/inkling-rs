@@ -1,7 +1,9 @@
 //! The model's forward pass in plain Rust, one token at a time, with each weight as an f32: what the engine's kernels
 //! compute, written as plainly as it can be, to test them against. It is the engine before this one's math, which was
 //! checked against the reference code's. It is slow, and the checkpoint's weights take four times their memory in it,
-//! so it runs on small models made up for tests, [`Weights::random`].
+//! so it runs on small models made up for tests, [`Weights::random`]. Where the engine's arithmetic is fixed bit for
+//! bit on all its routes, the reference's is the same: its norms are [`norm`]'s, the products of the checkpoint's BF16
+//! matrices take their input rounded to BF16, [`Mat::of_bf16`], and the experts are [`numerics::expert`]'s.
 //!
 //! A token's step: its embedding, normed; the layers' visits of [`Hp::schedule`], the prelude, three passes of the loop
 //! core and the coda; then the mix of the residual streams by the output query, normed, the unembedding and the soft
@@ -53,6 +55,12 @@ impl Mat {
 
     pub fn row(&self, r: usize) -> &[f32] {
         &self.w[r * self.cols..(r + 1) * self.cols]
+    }
+
+    /// `y = W x` of `x` rounded to the nearest BF16, as training multiplies its activations, and the engine's dense
+    /// products of the checkpoint's BF16 matrices.
+    pub fn of_bf16(&self, x: &[f32]) -> Vec<f32> {
+        self.times(&x.iter().map(|&v| bf16_round(v)).collect::<Vec<_>>())
     }
 }
 
@@ -345,6 +353,34 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).fold(0.0, |s, (a, b)| a.mul_add(*b, s))
 }
 
+/// `x / sqrt(mean(x²) + eps) w` as the engine's norms work it out, bit for bit, of `x` of an even length: the sum of
+/// the squares as [`squares`] adds them, its inverse `1 / sqrt(sum / n + eps)` and each value `x inv`, then times its
+/// weight, each rounded to the nearest.
+pub fn norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+    let inv = 1.0 / (squares(x) / x.len() as f32 + eps).sqrt();
+    x.iter().zip(w).map(|(x, w)| x * inv * w).collect()
+}
+
+/// The sum of the squares of `x`, of an even length, as the engine's norms add them: lane `l` of 32 the squares of
+/// values `64 j + 2 l` and `64 j + 2 l + 1`, j up, by fma from +0; then the lanes' sums, each plus that of the lane
+/// `half` apart, of halves 16 to 1.
+pub fn squares(x: &[f32]) -> f32 {
+    let mut lanes = [0.0f32; 32];
+    for (i, pair) in x.chunks(2).enumerate() {
+        let l = &mut lanes[i % 32];
+        for v in pair {
+            *l = v.mul_add(*v, *l);
+        }
+    }
+    for half in [16, 8, 4, 2, 1] {
+        let before = lanes;
+        for (l, lane) in lanes.iter_mut().enumerate() {
+            *lane = before[l] + before[l ^ half];
+        }
+    }
+    lanes[0]
+}
+
 /// `x / sqrt(mean(x²) + eps)`, times `w` where it is given.
 pub fn rms_norm(x: &[f32], w: Option<&[f32]>, eps: f32) -> Vec<f32> {
     let f = 1.0 / (dot(x, x) / x.len() as f32 + eps).sqrt();
@@ -385,6 +421,11 @@ pub fn clip_rows(x: &[f32], s: &[f32], d: usize, thr: f32, post: f32) -> Vec<f32
         row.iter_mut().for_each(|v| *v *= f);
     }
     y
+}
+
+/// `x` rounded to the nearest BF16, ties to even, as an f32.
+pub fn bf16_round(x: f32) -> f32 {
+    half::bf16::from_f32(x).to_f32()
 }
 
 /// `x` rounded to the nearest f16, as an f32.
@@ -437,7 +478,7 @@ impl Model<'_> {
     /// The logits after `token`, at the end of `seq`, which it joins, and the taps of `targets`, as a drafter has them:
     /// of a visit, its input, the current stream as it starts; of the visits' count, the output normed.
     pub fn tapped(&self, seq: &mut Sequence, token: u32, targets: &[usize]) -> (Vec<f32>, Vec<Vec<f32>>) {
-        let x = rms_norm(self.w.embed.row(token as usize), Some(&self.w.tok_norm), self.hp.eps);
+        let x = norm(self.w.embed.row(token as usize), &self.w.tok_norm, self.hp.eps);
         self.tapped_from(seq, x, targets)
     }
 
@@ -468,12 +509,12 @@ impl Model<'_> {
         }
         let mut states: Vec<&[f32]> = s.blocks.iter().map(Vec::as_slice).collect();
         states.push(&s.x);
-        let out = rms_norm(&mix(&states, &w.out_q), Some(&w.out_norm), hp.eps);
+        let out = norm(&mix(&states, &w.out_q), &w.out_norm, hp.eps);
         for (tap, _) in taps.iter_mut().zip(targets).filter(|&(_, &t)| t == schedule.len()) {
             tap.clone_from(&out);
         }
         seq.pos += 1;
-        (w.unembed.times(&out).into_iter().map(|l| hp.softcap * (l / hp.softcap).tanh()).collect(), taps)
+        (w.unembed.of_bf16(&out).into_iter().map(|l| hp.softcap * (l / hp.softcap).tanh()).collect(), taps)
     }
 
     /// The controller `c` of a visit of the loop: `cur` mixed with `msg` by the gates of the down product of both,
@@ -517,16 +558,15 @@ impl Model<'_> {
             ins = (0..3).map(|c| self.control(lp, c, &ins[if swa { 0 } else { c }], &msgs[MSG[c]])).collect();
         }
         let nin = if swa && lp.is_none() { 1 } else { 3 };
-        let normed: Vec<Vec<f32>> = (0..nin)
-            .map(|j| rms_norm(&ins[j.min(ins.len() - 1)], Some(&l.in_norms[if swa { 0 } else { j }]), hp.eps))
-            .collect();
+        let normed: Vec<Vec<f32>> =
+            (0..nin).map(|j| norm(&ins[j.min(ins.len() - 1)], &l.in_norms[if swa { 0 } else { j }], hp.eps)).collect();
         let (xq, xk, xv) = (&normed[0], &normed[1.min(nin - 1)], &normed[2.min(nin - 1)]);
         // K and V of the token, into the cache.
         let slot = &mut seq.slots[st.il];
         let cscale = 1.0 / ((if swa { 1 } else { 2 } * hp.n_conv + 1) as f32).sqrt();
-        let taps = l.taps.as_ref().map(|[tk, tv]| (tk.times(xk), tv.times(xv)));
-        let k = slot.k.conv(&l.wk.times(xk), &l.k_conv, taps.as_ref().map(|t| (t.0.as_slice(), dim)), cscale);
-        let mut v = slot.v.conv(&l.wv.times(xv), &l.v_conv, taps.as_ref().map(|t| (t.1.as_slice(), dim)), cscale);
+        let taps = l.taps.as_ref().map(|[tk, tv]| (tk.of_bf16(xk), tv.of_bf16(xv)));
+        let k = slot.k.conv(&l.wk.of_bf16(xk), &l.k_conv, taps.as_ref().map(|t| (t.0.as_slice(), dim)), cscale);
+        let mut v = slot.v.conv(&l.wv.of_bf16(xv), &l.v_conv, taps.as_ref().map(|t| (t.1.as_slice(), dim)), cscale);
         let mut k = k;
         for (kh, vh) in k.chunks_exact_mut(dim).zip(v.chunks_exact_mut(dim)) {
             let f = (hp.qk_clip / (dot(kh, kh).sqrt() + 1e-6)).clamp(0.0, 1.0);
@@ -539,10 +579,10 @@ impl Model<'_> {
         slot.values.push(v);
         // The queries, the relative states and the sinks.
         let post = if swa { 1.0 } else { hp.tau(pos) };
-        let q = clip_rows(&l.wq.times(xq), &l.q_clip, dim, hp.qk_clip, post);
-        let r = clip_rows(&l.wr.times(xq), &l.rel_clip, hp.n_rel, hp.rel_clip, post);
-        let sink = l.sink.times(xq);
-        let gate = l.gate.times(xq);
+        let q = clip_rows(&l.wq.of_bf16(xq), &l.q_clip, dim, hp.qk_clip, post);
+        let r = clip_rows(&l.wr.of_bf16(xq), &l.rel_clip, hp.n_rel, hp.rel_clip, post);
+        let sink = l.sink.of_bf16(xq);
+        let gate = l.gate.of_bf16(xq);
         // Attention.
         let (extent, window) = if swa { (hp.n_swa, hp.n_swa) } else { (hp.rel_extent, usize::MAX) };
         let scale = 1.0 / (dim as f32).sqrt();
@@ -572,7 +612,7 @@ impl Model<'_> {
         }
         let gated: Vec<f32> = att.iter().zip(&gate).map(|(a, g)| a * sigmoid(*g)).collect();
         let pscale = 1.0 / ((hp.n_conv + 1) as f32).sqrt();
-        let a = slot.post.conv(&l.wo.times(&gated), &l.post_conv, None, pscale);
+        let a = slot.post.conv(&l.wo.of_bf16(&gated), &l.post_conv, None, pscale);
         if starts {
             s.blocks.push(input);
             s.x = a;
@@ -586,8 +626,8 @@ impl Model<'_> {
         if let Some(lp) = lp {
             m = self.control(lp, 3, &m, &msgs[MSG[3]]);
         }
-        let xn = rms_norm(&m, Some(&l.ffn_norm), hp.eps);
-        let (ids, wts) = route(&l.router.times(&xn), &l.router_bias, hp.w_scale);
+        let xn = norm(&m, &l.ffn_norm, hp.eps);
+        let (ids, wts) = route(&l.router.of_bf16(&xn), &l.router_bias, hp.w_scale);
         let mut out = vec![0.0; n];
         for (&e, &wt) in ids.iter().zip(&wts) {
             let y = l.experts[e as usize].output(&xn, hp.n_ff_exp, hp.situ_beta, hp.situ_lb);

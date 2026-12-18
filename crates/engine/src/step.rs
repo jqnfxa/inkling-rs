@@ -52,13 +52,12 @@ pub struct Kernels {
     pub vector: ik_gpu::vector::kernels::Kernels,
     pub attention: ik_gpu::attention::kernels::Kernels,
     pub dense: kernite_dense::kernels::Kernels,
+    pub products: ik_gpu::dense::kernels::Kernels,
     pub experts: ik_gpu::experts::kernels::Kernels,
     pub prefill: ik_gpu::prefill::kernels::Kernels,
     pub draft: ik_gpu::draft::kernels::Kernels,
     pub vision: ik_gpu::vision::kernels::Kernels,
     pub sample: ik_gpu::sample::kernels::Kernels,
-    /// The GPU's SMs.
-    pub sms: usize,
 }
 
 impl Kernels {
@@ -67,12 +66,12 @@ impl Kernels {
             vector: ik_gpu::vector::kernels::Kernels::load(cuda)?,
             attention: ik_gpu::attention::kernels::Kernels::load(cuda)?,
             dense: kernite_dense::kernels::Kernels::load(cuda)?,
+            products: ik_gpu::dense::kernels::Kernels::load(cuda)?,
             experts: ik_gpu::experts::kernels::Kernels::load(cuda)?,
             prefill: ik_gpu::prefill::kernels::Kernels::load(cuda)?,
             draft: ik_gpu::draft::kernels::Kernels::load(cuda)?,
             vision: ik_gpu::vision::kernels::Kernels::load(cuda)?,
             sample: ik_gpu::sample::kernels::Kernels::load(cuda)?,
-            sms: cuda.multiprocessors() as usize,
         })
     }
 }
@@ -169,11 +168,9 @@ fn each(n: usize, tokens: usize) -> Grid {
     Grid::of([n.div_ceil(256), tokens, 1], [256, 1, 1])
 }
 
-/// A grid of a block for each of `tokens`, along z: of 1024 threads, which take a token's 2304 values in one pass,
-/// where the tokens are fewer than 64, and the blocks too few to fill the GPU; else of 256, 6 of which an SM holds at
-/// once where it holds one of 1024. A batch of 2048 tokens' norm took 70 us with blocks of 1024, and takes 46 now.
+/// A grid of [`norm`](ik_gpu::dense::kernels)'s of `tokens`: a block of a warp each.
 fn norms(tokens: usize) -> Grid {
-    Grid::of([1, 1, tokens], [if tokens < 64 { 1024 } else { 256 }, 1, 1])
+    Grid::of([tokens, 1, 1], [32, 1, 1])
 }
 
 /// How long a node's threads spin for the next launch, and its place's thread for the next call, before they sleep:
@@ -181,36 +178,30 @@ fn norms(tokens: usize) -> Grid {
 /// sleep, once its core has gone idle, costs the visit about 100 us.
 pub(crate) const NODE_SPIN: Duration = Duration::from_millis(30);
 
-/// The tokens of a product of tokens each alone, as [`gemv`](kernite_dense::kernels) takes them: how many, and in
-/// floats how far apart their inputs are in `x` and in `x2`, and their products in `y`.
+/// The tokens of a product of tokens each alone: how many, and in floats how far apart their inputs are in `x`, and
+/// their products in `y`.
 #[derive(Clone, Copy, Debug)]
 struct Tokens {
     count: usize,
     x: usize,
-    x2: usize,
     y: usize,
 }
 
 impl Tokens {
     /// One token, of products of `y` floats at most.
     fn one(y: usize) -> Tokens {
-        Tokens { count: 1, x: 0, x2: 0, y }
+        Tokens { count: 1, x: 0, y }
     }
 
     /// `count` tokens, of inputs `x` floats apart and products `y` apart.
     fn of(count: usize, x: usize, y: usize) -> Tokens {
-        Tokens { count, x, x2: x, y }
-    }
-
-    /// The parameters of `gemv`: the tokens' runs apart in `x` and in `x2`, and their products' floats in `y`.
-    fn params(self) -> [usize; 3] {
-        [self.x / 8, self.x2 / 8, self.y]
+        Tokens { count, x, y }
     }
 }
 
-/// The dense product of tokens each alone, `y = d x`, as [`gemv`](kernite_dense::kernels) has it, of `x` as it is.
+/// The dense product of tokens each alone, `y = d x`, of `x` as it is, as [`tokens_product`] has it.
 fn gemv(k: &Kernels, d: &Dense, x: &impl Reads<f32>, y: &mut impl Writes<f32>, tokens: Tokens) -> Done {
-    gemv_of::<0>(k, d, x, x, x, y, 0.0, tokens)
+    gemv_of::<0>(k, d, x, x, y, 0.0, tokens)
 }
 
 /// The dense product of tokens each alone, of `x` normed by its rms, `eps` and the weights `g`.
@@ -223,82 +214,147 @@ fn gemv_normed(
     eps: f32,
     tokens: Tokens,
 ) -> Done {
-    gemv_of::<1>(k, d, x, x, g, y, eps, tokens)
+    gemv_of::<1>(k, d, x, g, y, eps, tokens)
 }
 
-/// `y = d x` of `x` as `gemv` takes it of `P`, of `tokens`, of [`tokens_product`].
-#[allow(clippy::too_many_arguments)]
+/// `y = d x` of `x` as [`tokens_product`] takes it of `P`, of `tokens`, each of one input.
 fn gemv_of<const P: usize>(
     k: &Kernels,
     d: &Dense,
     x: &impl Reads<f32>,
-    x2: &impl Reads<f32>,
     g: &impl Reads<f32>,
     y: &mut impl Writes<f32>,
     e: f32,
     tokens: Tokens,
 ) -> Done {
-    let ([tx, tx2, _], q) = (tokens.params(), d.k / 8 / P.max(1));
-    // The runs of the tokens before the last and of the last.
-    let before = tokens.count.saturating_sub(1);
-    let (xs, xs2) = (before * tx + q, if P == 2 { before * tx2 + q } else { 0 });
-    tokens_product::<P>(k, d, (x, x2, g), y, e, [0, xs, xs2, ONE, ONE, 0, q], tokens)
+    let xs = tokens.count.saturating_sub(1) * tokens.x + d.k;
+    tokens_product::<P>(k, d, (x, g), y, e, [0, xs, ONE, ONE, 0, d.k], tokens, ALL)
 }
 
-/// The `second` and `third` of `gemv` that leave all rows to one input.
+/// The `second` and `third` of `token` that leave all rows to one input.
 const ONE: usize = u32::MAX as usize;
 
-/// The rows from which on a matrix's products are `gemv_mma`'s, of a block for each 16 rows and 8 tokens, on the
-/// tensor cores, which takes 8 tokens as fast as one; of fewer, whose blocks are too few to keep the GPU's reads in
-/// flight, `gemv`'s, of a block for each 4 rows and token, which takes one token in less time: on this PC, of 128 rows
-/// of 2304, 2.3 us where `gemv_mma` takes 3.9, of 1536 rows 9.9 us where it takes 10.4, and of 8 tokens 33.5 where it
-/// takes 10.4. Which a matrix's are does not hang on the count of tokens, so that each token's products are the same,
-/// bit for bit, of any count. Of 4 rows a block, a token's take as long as of 2, and 8 tokens' a third less: of the
-/// router, 128 rows of 2304, 3.00 us where 2 rows took 2.95, and of 8 tokens 4.21 where they took 6.17.
+/// The rows from which on the vocabulary head's products, and the drafter's, are `gemv_mma`'s, of a block for each 16
+/// rows and 8 tokens, on the tensor cores, which takes 8 tokens as fast as one; of fewer, whose blocks are too few to
+/// keep the GPU's reads in flight, `gemv`'s: on this PC, of 128 rows of 2304, `gemv` took 2.3 us where `gemv_mma` took
+/// 3.9, of 1536 rows 9.9 us where it took 10.4, and of 8 tokens 33.5 where it took 10.4.
 pub(crate) const MMA_ROWS: usize = 256;
 
 /// The warps of a block of `gemv_mma` of `k` columns: 8 of 4608 at most, else 16, as many as keep the GPU's reads in
-/// flight, each round of 64 columns of a warp's. Of 8608 rows of 2304, in the engine, 8 take 52.7 us where 4 took 54.5.
+/// flight, each round of 64 columns of a warp's. Of 8608 rows of 2304, in the engine, 8 took 52.7 us where 4 took 54.5.
 pub(crate) fn mma_warps(k: usize) -> usize {
     if k <= 4608 { 8 } else { 16 }
 }
 
-/// `y = d x` of the tokens, of `gemv_mma` of a matrix of [`MMA_ROWS`] rows or more, of [`mma_warps`], else of `gemv`:
-/// of `x`, `x2` and `g` as they take them of `P`, and of `[zx, xs, xs2, second, third, zg, gs]`, which `second` and
-/// `third`, where they are not [`ONE`], are multiples of 16 of.
+/// The values of a token's input of `token` at most, of `P = 0`, and of `P = 1`, which it norms.
+const TOKEN_VALUES: [usize; 2] = [3072, 2304];
+
+/// No tiles kept back: each tile's rows are summed.
+const ALL: Option<&Buffer<u32>> = None;
+
+/// `y = d x` of the tokens, each alone, as [`products_of`] has it, of `x` as it is of `P = 0`, and of `P = 1`, of one
+/// token, normed by its rms, `eps` and the weights `g`, as [`norm`](ik_gpu::dense::kernels) norms it; of `[zx, xs,
+/// second, third, zg, gs]`, in floats, of which `second` and `third`, where they are not [`ONE`], are multiples of 8.
+/// Of a `keep`, only the rows of the tiles of 16 that it marks 1.
 #[allow(clippy::too_many_arguments)]
 fn tokens_product<const P: usize>(
     k: &Kernels,
     d: &Dense,
-    (x, x2, g): (&impl Reads<f32>, &impl Reads<f32>, &impl Reads<f32>),
+    (x, g): (&impl Reads<f32>, &impl Reads<f32>),
     y: &mut impl Writes<f32>,
     e: f32,
-    [zx, xs, xs2, s2, s3, zg, gs]: [usize; 7],
+    places: [usize; 6],
     tokens: Tokens,
+    keep: Option<&impl Reads<u32>>,
 ) -> Done {
-    let (w, kd, rs, q) = (&d.w, &k.dense, d.rows, d.k / 8 / P.max(1));
-    let ([tx, tx2, ty], n) = (tokens.params(), tokens.count);
-    if [s2, s3].iter().any(|&end| end != ONE && end % 16 != 0) {
-        return Err(format!("inputs from rows {s2} and {s3} on, which are not multiples of 16").into());
+    products_of::<P>(k, &d.w, (d.rows, d.k), (x, g), y, e, places, tokens, keep)
+}
+
+/// `y = w x` of `rows` rows of `values`, of the tokens each alone, each sum `gemm_shared`'s of the token, bit for bit,
+/// of any count: of one token, by [`token`](ik_gpu::dense::kernels), a block for each 8 rows, which norms its input of
+/// `P = 1`; of more, of `P = 0`, by `tokens`, a block for each 8 rows and 8 tokens. `token`'s blocks of 8 stages are
+/// for matrices of fewer than 1024 rows, too few blocks to keep the GPU's reads in flight else: on this PC, of 8608
+/// rows of 2304 normed, 4 stages took 50.7 us and 8 51.2, and of 128 rows 9.1 and 5.8; of 2304 rows of 3072, 21.4 us
+/// both. Of 8 tokens, `tokens` of 4 stages took 52.4 us of 8608 rows of 2304, where 8 took 55.4; of fewer than 1024
+/// rows, unkept, `token` takes each of them, as `tokens` keeps too few of the GPU's reads in flight: of the router, 128
+/// rows of 2304, 8 tokens' `tokens` took 16.0 us in the engine.
+#[allow(clippy::too_many_arguments)]
+fn products_of<const P: usize>(
+    k: &Kernels,
+    w: &impl Reads<u32>,
+    (rows, values): (usize, usize),
+    (x, g): (&impl Reads<f32>, &impl Reads<f32>),
+    y: &mut impl Writes<f32>,
+    e: f32,
+    [zx, xs, s2, s3, zg, gs]: [usize; 6],
+    tokens: Tokens,
+    keep: Option<&impl Reads<u32>>,
+) -> Done {
+    if [s2, s3].iter().any(|&end| end != ONE && end % 8 != 0) {
+        return Err(format!("inputs from rows {s2} and {s3} on, which are not multiples of 8").into());
     }
-    if d.rows < MMA_ROWS {
-        if !d.rows.is_multiple_of(4) {
-            return Err(format!("a product of {} rows, which `gemv` takes 4 at a time", d.rows).into());
-        }
-        let b = Grid::of([tokens.count, d.rows.div_ceil(4), 1], [32 * d.k.div_ceil(256).clamp(1, 16), 1, 1]);
-        kd.gemv::<4, P>(b, w, x, x2, g, y, rs, q, e, zx, 0, xs, xs2, 1, s2, s3, zg, gs, tx, tx2, ty, n)?;
+    let fits = rows.is_multiple_of(8) && values.is_multiple_of(64) && values <= TOKEN_VALUES[P];
+    let apart = [zx, xs, zg, gs, tokens.x, tokens.y].iter().all(|f| f.is_multiple_of(4));
+    let (count, kept) = (tokens.count, keep.is_some());
+    if !fits || !apart || count == 0 || (P == 1 && count > 1) || (P == 0 && count == 1 && kept) {
+        return Err(format!("a product of {count} tokens of {rows} rows of {values}, P {P}").into());
+    }
+    let runs = |f: usize| (f / 4) as u32;
+    let (kp, rs, steps, n) = (&k.products, rows as u32, (values / 64) as u32, count as u32);
+    let [s2, s3] = [s2, s3].map(|end| end as u32);
+    let (tx, ty, ys) = (runs(tokens.x), runs(tokens.y), runs((count - 1) * tokens.y + rows));
+    let [zx, xs, zg, gs] = [zx, xs, zg, gs].map(runs);
+    let (tiles, few) = ((rows / 16) as u32, rows < 1024);
+    if count > 1 && !(few && keep.is_none()) {
+        let b = Grid::of([rows / 8, count.div_ceil(8), 1], [4, 2, 4]);
+        match keep {
+            Some(keep) => kp.tokens::<4, 1>(b, w, x, y, rs, steps, s2, s3, zx, xs, tx, ty, ys, n, keep, tiles),
+            None => kp.tokens::<4, 0>(b, w, x, y, rs, steps, s2, s3, zx, xs, tx, ty, ys, n, w, 0),
+        }?;
         return Ok(());
     }
-    let b = Grid::of([d.rows.div_ceil(16), tokens.count.div_ceil(8), 1], [4, 8, mma_warps(d.k)]);
-    match mma_warps(d.k) {
-        8 => {
-            kd.gemv_mma::<8, P, 0>(b, w, x, x2, g, y, rs, q, e, zx, 0, xs, xs2, 1, s2, s3, zg, gs, tx, tx2, ty, n, w)?
+    let b = Grid::of([count, rows / 8, 1], [4, 2, 4]);
+    match (P, few, keep) {
+        (0, false, _) => kp.token::<0, 4, 0>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n, w, 0),
+        (0, true, _) => kp.token::<0, 8, 0>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n, w, 0),
+        (_, false, None) => {
+            kp.token::<1, 4, 0>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n, w, 0)
         }
-        _ => {
-            kd.gemv_mma::<16, P, 0>(b, w, x, x2, g, y, rs, q, e, zx, 0, xs, xs2, 1, s2, s3, zg, gs, tx, tx2, ty, n, w)?
+        (_, true, None) => {
+            kp.token::<1, 8, 0>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n, w, 0)
         }
-    }
+        (_, false, Some(c)) => {
+            kp.token::<1, 4, 1>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n, c, tiles)
+        }
+        (_, true, Some(c)) => {
+            kp.token::<1, 8, 1>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n, c, tiles)
+        }
+    }?;
     Ok(())
+}
+
+/// `y = d x` of the tokens each alone, of `x` normed by its rms, `eps` and the weights `g`, as [`tokens_product`] has
+/// it of one token: of more, by `norm` into `xn` and `tokens` of that.
+#[allow(clippy::too_many_arguments)]
+fn normed_product<X: Reads<f32> + Writes<f32>>(
+    k: &Kernels,
+    d: &Dense,
+    (x, g): (&impl Reads<f32>, &impl Reads<f32>),
+    xn: &mut X,
+    y: &mut impl Writes<f32>,
+    eps: f32,
+    tokens: Tokens,
+    keep: Option<&impl Reads<u32>>,
+) -> Done {
+    let (count, xs) = (tokens.count, tokens.count.saturating_sub(1) * tokens.x + d.k);
+    if count == 1 {
+        return tokens_product::<1>(k, d, (x, g), y, eps, [0, xs, ONE, ONE, 0, d.k], tokens, keep);
+    }
+    if tokens.x != d.k {
+        return Err(format!("a norm of {count} tokens {} floats apart, of {}", tokens.x, d.k).into());
+    }
+    k.products.norm(norms(count), x, g, xn, (d.k / 4) as u32, count as u32, eps)?;
+    tokens_product::<0>(k, d, (&*xn, &*xn), y, 0.0, [0, xs, ONE, ONE, 0, 0], tokens, keep)
 }
 
 /// The screen's buffers of [`screened_head`]: each token's input in two parts and their scales, the bounds of each
@@ -319,6 +375,7 @@ fn screened_head(
     d: &Dense,
     sketch: &Sketch,
     (x, g): (&impl Reads<f32>, &impl Reads<f32>),
+    xn: &mut impl Writes<f32>,
     (xq, xs, lo, hi, keep): Screen<impl Writes<u32>, impl Writes<f32>>,
     y: &mut impl Writes<f32>,
     (eps, cap, vocab): (f32, f32, usize),
@@ -326,7 +383,6 @@ fn screened_head(
     draw: Option<(&impl Reads<u32>, &mut impl Writes<f32>, f32, f32)>,
 ) -> Done {
     let (quads, tiles, count) = (d.k / 8, d.rows / 16, tokens.count);
-    let [tx, _, ty] = tokens.params();
     let (kd, rs) = (&k.dense, d.rows);
     let fits = d.rows >= MMA_ROWS && d.rows.is_multiple_of(16) && mma_warps(d.k) == 8 && d.k <= SKETCH_COLS;
     let fits = fits && d.k.is_multiple_of(SKETCH_STEP);
@@ -358,12 +414,7 @@ fn screened_head(
             k.dense.limit(one, &*lo, &*hi, &*xs, keep, tiles, count, cap)?
         }
     }
-    let b = Grid::of([tiles, count.div_ceil(8), 1], [4, 8, 8]);
-    let xs = (count - 1) * tx + quads;
-    kd.gemv_mma::<8, 1, 1>(
-        b, &d.w, x, x, g, y, rs, quads, eps, 0, 0, xs, 0, 1, ONE, ONE, 0, quads, tx, tx, ty, count, &*keep,
-    )?;
-    Ok(())
+    normed_product(k, d, (x, g), xn, y, eps, tokens, Some(&*keep))
 }
 
 /// `y = d x` of the three inputs of each of `tokens`, each normed by its rms, `eps` and its weights: rows `ends[0]..` of
@@ -383,9 +434,7 @@ fn gemv_three(
     eps: f32,
     tokens: Tokens,
 ) -> Done {
-    let [second, third, xs, gs] = [ends[0], ends[1], xs / 8, gs / 8];
-    let [zx, zg] = apart.map(|a| a / 8);
-    tokens_product::<1>(k, d, (x, x, g), y, eps, [zx, xs, 0, second, third, zg, gs], tokens)
+    tokens_product::<1>(k, d, (x, g), y, eps, [apart[0], xs, ends[0], ends[1], apart[1], gs], tokens, ALL)
 }
 
 /// The rows of a full-attention slot's caches for a sequence of `len` tokens, of `ctx` at most: the sequence's, and the
@@ -1354,12 +1403,11 @@ fn rows_product(
     gemm(k, &w, x, y, (at.len(), d.k), tokens)
 }
 
-/// `y`, the products of the `tokens` rows of `x` and `rows` of `w`, of `values` each. By `gemm_shared`, a block for
-/// each 128 rows and 128 tokens that stages both in shared memory, where the blocks are 5 for each 4 SMs at least: the
-/// q of a batch of 2048 took 789 us, the o 437 and the k and v 140, where `gemm` took 955, 520 and 196; of 512 tokens,
-/// 72 blocks of an o, 182 us, where `gemm` took 147. Else by `gemm`: a block for each 64 rows and 32 tokens, of 4
-/// warps that split each row's values where the blocks are fewer than 16 an SM, as of a controller's `down`, which
-/// took 135 us of a warp and 52 of 4; else of one, as the blocks of an SM then keep more of the tokens' tile in L1.
+/// `y`, the products of the `tokens` rows of `x` and `rows` of `w`, of `values` each, each sum one chain of `mma`s, as
+/// [`dense`](ik_gpu::dense) has it, the same bit for bit of any count of tokens. Of [`FEW`] tokens at most, of a
+/// matrix that `tokens` takes, by [`products_of`]; else by `gemm_shared`, a block for each 128 rows and 128 tokens that
+/// stages both in shared memory: the q of a batch of 2048 took 789 us, the o 437 and the k and v 140; of 512 tokens,
+/// 72 blocks of an o, 182 us.
 pub(crate) fn gemm(
     k: &Kernels,
     w: &impl Reads<u32>,
@@ -1368,18 +1416,17 @@ pub(crate) fn gemm(
     (rows, values): (usize, usize),
     tokens: usize,
 ) -> Done {
-    let (quads, runs) = (rows / 4, values / 8);
-    let staged = [rows.div_ceil(128), tokens.div_ceil(128), 1];
-    if 4 * staged[0] * staged[1] >= 5 * k.sms {
-        let grid = Grid::of(staged, [4, 8, 8]).with_shared(49728);
-        return Ok(k.dense.gemm_shared(grid, w, x, y, quads, runs, tokens)?);
+    let fits = rows.is_multiple_of(8) && values.is_multiple_of(64) && values <= TOKEN_VALUES[0];
+    if tokens <= FEW && fits {
+        let places = [0, tokens * values, ONE, ONE, 0, 0];
+        return products_of::<0>(k, w, (rows, values), (x, x), y, 0.0, places, Tokens::of(tokens, values, rows), ALL);
     }
-    let blocks = [rows.div_ceil(64), tokens.div_ceil(32), 1];
-    Ok(match blocks[0] * blocks[1] < 16 * k.sms {
-        true => k.dense.gemm::<4>(Grid::of(blocks, [4, 8, 4]), w, x, y, quads, runs, tokens),
-        false => k.dense.gemm::<1>(Grid::of(blocks, [4, 8, 1]), w, x, y, quads, runs, tokens),
-    }?)
+    let grid = Grid::of([rows.div_ceil(128), tokens.div_ceil(128), 1], [4, 8, 8]).with_shared(49728);
+    Ok(k.dense.gemm_shared(grid, w, x, y, rows / 4, values / 8, tokens)?)
 }
+
+/// The tokens of a product that [`gemm`] gives `tokens`, by blocks of 8.
+const FEW: usize = 32;
 
 /// The keys of a token at position `pos` of a cache of `cap` rows and a window of `window`: the runs of their rows, to
 /// the ring's end and past it, each its first row and count.
@@ -1685,7 +1732,7 @@ impl Memory {
             k.vision.raw_rows(Grid::of([t, 1, 1], [576, 1, 1]), &x, &mut y, (n / 4) as u32, 0, t32)
         });
         gpu.call(g, (m.a.part(..tn), m.stack.part_mut(..tn)), move |(x, mut y)| {
-            k.dense.rms_norm(norms(t), &x, &w.tok_norm, &mut y, n, t32, n, eps)
+            k.products.norm(norms(t), &x, &w.tok_norm, &mut y, (n / 4) as u32, t32, eps)
         });
         // A picture's rows go in as they are, not normed: of a step that has one.
         let access = (m.token.part(..t), m.a.part(..tn), m.stack.part_mut(..tn));
@@ -1791,9 +1838,8 @@ impl Memory {
             }
             let nin = if swa && !lp { 1 } else { 3 };
             let at_nodes = given.qkv.get(ip).ok_or("a layer past the projections")?;
-            if alone && at_nodes.is_empty() {
-                // A token's projections at once, each of its own input, which it norms: of tokens each alone, each
-                // token's one after another.
+            if alone && at_nodes.is_empty() && t == 1 {
+                // A token's projections at once, each of its own input, which it norms.
                 let (x, apart) = inputs_of(&m.stack, &m.ins_y, &m.ctl, tn, inputs)?;
                 let all = l.qkv.rows;
                 let (xs, norms) = (if apart == 0 { tn } else { 3 * tn }, if swa { 0 } else { n });
@@ -1809,14 +1855,25 @@ impl Memory {
                     let norm = if swa { 0..n } else { j * n..(j + 1) * n };
                     gpu.call(g, (src, m.normed.part_mut(j * tn..(j + 1) * tn)), move |(x, mut y)| -> Done {
                         let norm = w.layers[ip].in_norms.part(norm.clone())?;
-                        Ok(k.dense.rms_norm(norms(t), &x, &norm, &mut y, n, t32, n, eps)?)
+                        Ok(k.products.norm(norms(t), &x, &norm, &mut y, (n / 4) as u32, t32, eps)?)
                     });
                 }
                 if !at_nodes.is_empty() {
                     m.qkv_at_nodes(g, given, gpu, cpus, ip, nin, t)?;
                 }
+                // Of tokens each alone, their projections at once, as a token's are.
+                if alone && at_nodes.is_empty() {
+                    let (all, x) = (l.qkv.rows, m.normed.part(..nin * tn));
+                    gpu.call(g, (x, m.qproj_act.part_mut(..t * all)), move |(x, mut y)| {
+                        let l = &w.layers[ip];
+                        let (ends, zx) = ([l.k.at.start, l.v.at.start], if nin == 1 { 0 } else { tn });
+                        let places = [zx, nin * tn, ends[0], ends[1], 0, 0];
+                        tokens_product::<0>(k, &l.qkv, (&x, &x), &mut y, 0.0, places, Tokens::of(t, n, all), ALL)
+                    });
+                }
                 let projections = [(0, l.q.rows), (1.min(nin - 1), l.k.rows), (2.min(nin - 1), l.v.rows)];
-                for (which, (j, rows)) in projections.into_iter().enumerate().filter(|_| at_nodes.is_empty()) {
+                for (which, (j, rows)) in projections.into_iter().enumerate().filter(|_| at_nodes.is_empty() && !alone)
+                {
                     let y = match which {
                         0 => m.qproj_act.part_mut(..t * rows),
                         1 => m.kproj.part_mut(3 * rows..(3 + t) * rows),
@@ -1841,7 +1898,7 @@ impl Memory {
         });
         for (at, _) in m.tapped.iter().enumerate().filter(|&(_, &target)| target == count) {
             gpu.call(g, (m.out.part(..tn), m.taps.part_mut(at * tn..(at + 1) * tn)), move |(x, mut y)| {
-                k.dense.rms_norm(norms(t), &x, &w.out_norm, &mut y, n, t32, n, eps)
+                k.products.norm(norms(t), &x, &w.out_norm, &mut y, (n / 4) as u32, t32, eps)
             });
         }
         // A step of a prompt but its last makes no logits; of tokens each alone, each token's, `vocab` floats apart. The
@@ -1861,31 +1918,36 @@ impl Memory {
         let (screens, words) = (rows == vocab && given.weights.sketch.is_some(), hp.n_vocab);
         let (x, y) = (m.out.part(tn - heads * n..tn), m.logits.part_mut(..heads * rows.max(1)));
         let screen = (&mut m.screen_x, &mut m.screen_s, &mut m.screen_lo);
-        let access = ((&m.want, &m.draws, &mut m.screen_k), x, y, screen, &mut m.screen_hi, &mut m.keep);
-        gpu.call(g, access, move |((want, draws, mut bound), x, mut y, (mut xq, mut xs, mut lo), mut hi, mut keep)| {
-            if nothing(want) || w.unembed.rows == 0 {
-                return Ok(());
-            }
-            let tokens = Tokens::of(heads, n, rows);
-            let draw = drawn(want).map(|(scale, least)| (&draws, &mut bound, scale, least));
-            if let Some(sketch) = w.sketch.as_ref().filter(|_| screens && (best(want) || draw.is_some())) {
-                let screen = (&mut xq, &mut xs, &mut lo, &mut hi, &mut keep);
-                let numbers = (eps, cap, words);
-                let input = (&x, &w.out_norm);
-                return screened_head(k, &w.unembed, sketch, input, screen, &mut y, numbers, tokens, draw);
-            }
-            gemv_normed(k, &w.unembed, &x, &w.out_norm, &mut y, eps, tokens)?;
-            if rows < vocab {
-                return Ok(());
-            }
-            Ok(k.dense.softcap(each(heads * vocab, 1), &mut y, heads * vocab, cap)?)
-        });
+        let xn = m.normed.part_mut(..heads * n);
+        let access = ((&m.want, &m.draws, &mut m.screen_k), (x, xn), y, screen, &mut m.screen_hi, &mut m.keep);
+        gpu.call(
+            g,
+            access,
+            move |((want, draws, mut bound), (x, mut xn), mut y, (mut xq, mut xs, mut lo), mut hi, mut keep)| {
+                if nothing(want) || w.unembed.rows == 0 {
+                    return Ok(());
+                }
+                let tokens = Tokens::of(heads, n, rows);
+                let draw = drawn(want).map(|(scale, least)| (&draws, &mut bound, scale, least));
+                if let Some(sketch) = w.sketch.as_ref().filter(|_| screens && (best(want) || draw.is_some())) {
+                    let screen = (&mut xq, &mut xs, &mut lo, &mut hi, &mut keep);
+                    let numbers = (eps, cap, words);
+                    let input = (&x, &w.out_norm);
+                    return screened_head(k, &w.unembed, sketch, input, &mut xn, screen, &mut y, numbers, tokens, draw);
+                }
+                normed_product(k, &w.unembed, (&x, &w.out_norm), &mut xn, &mut y, eps, tokens, ALL)?;
+                if rows < vocab {
+                    return Ok(());
+                }
+                Ok(k.dense.softcap(each(heads * vocab, 1), &mut y, heads * vocab, cap)?)
+            },
+        );
         if rows < vocab {
             gpu.call(g, (&m.want, m.out.part(tn - n..tn), &mut m.head_x), move |(want, x, mut y)| -> Done {
                 if nothing(want) {
                     return Ok(());
                 }
-                Ok(k.dense.rms_norm(norms(1), &x, &w.out_norm, &mut y, n, 1, n, eps)?)
+                Ok(k.products.norm(norms(1), &x, &w.out_norm, &mut y, (n / 4) as u32, 1, eps)?)
             });
             for (p, &(place, threads)) in cpus.iter().enumerate() {
                 let head = given.head.get(p).ok_or("a node of no rows of the vocabulary head")?.clone();
@@ -2476,16 +2538,17 @@ impl Memory {
                     (outs, (&w.layers[ip], host, cached[ip].borrow()));
                 let (norm, bias, table) = (&l.ffn_norm, &l.router_bias, &c.table);
                 let (g, quads, blocks) = (Grid::of([1, t, 1], [128, 1, 1]), n / 4, n / 16);
-                let lays = match alone {
-                    true => {
+                let lays = match (alone, t) {
+                    (true, 1) => {
                         gemv_normed(k, &l.router, &x, norm, &mut logits, eps, Tokens::of(t, n, e))?;
                         1
                     }
-                    // A batch's input normed into `xn`, of which the route reads none.
-                    false => {
-                        k.dense.rms_norm(norms(t), &x, norm, &mut xn, n, t, n, eps)?;
+                    // A batch's input normed into `xn`, of which the route reads none; of tokens each alone, the route
+                    // norms it again, for the experts.
+                    _ => {
+                        k.products.norm(norms(t), &x, norm, &mut xn, (n / 4) as u32, t, eps)?;
                         product(k, &l.router, &xn, &mut logits, t)?;
-                        0
+                        u32::from(alone)
                     }
                 };
                 let (ids, wts, xn) = (&mut ids, &mut wts, &mut xn);
@@ -3185,7 +3248,8 @@ mod tests {
             let (x, g) = (cuda.upload(&x).unwrap(), cuda.upload(&g).unwrap());
             let tokens = Tokens::of(count, n, rows);
             let (mut y, mut most) = (cuda.alloc::<f32>(count * rows).unwrap(), cuda.alloc::<u32>(count).unwrap());
-            gemv_normed(&k, &head, &x, &g, &mut y, eps, tokens).unwrap();
+            let mut xn = cuda.alloc::<f32>(count * n).unwrap();
+            normed_product(&k, &head, (&x, &g), &mut xn, &mut y, eps, tokens, ALL).unwrap();
             let logits = y.read().unwrap();
             k.dense.softcap(each(count * rows, 1), &mut y, count * rows, cap).unwrap();
             let block = Grid::of([count, 1, 1], [1024, 1, 1]);
@@ -3197,7 +3261,8 @@ mod tests {
             let (mut keep, mut y) = (cuda.alloc::<u32>(tiles).unwrap(), cuda.alloc::<f32>(count * rows).unwrap());
             let screen = (&mut xq, &mut xs, &mut lo, &mut hi, &mut keep);
             let draw = None::<(&Buffer<u32>, &mut Buffer<f32>, f32, f32)>;
-            screened_head(&k, &head, &sketch, (&x, &g), screen, &mut y, (eps, cap, vocab), tokens, draw).unwrap();
+            let numbers = (eps, cap, vocab);
+            screened_head(&k, &head, &sketch, (&x, &g), &mut xn, screen, &mut y, numbers, tokens, draw).unwrap();
             let q32 = rows / 4;
             k.dense.best(block, &y, &keep, &mut most, tiles, q32, vocab, cap).unwrap();
             assert_eq!(most.read().unwrap(), want, "{count} tokens, the norm's weights {times} times");

@@ -19,6 +19,7 @@ kernite-cuda.workspace = true
 [dev-dependencies]
 ik-cpu = { path = "../cpu" }
 ik-model = { path = "../model" }
+kernite-dense.workspace = true
 
 [lints]
 workspace = true
