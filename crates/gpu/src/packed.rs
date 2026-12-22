@@ -215,7 +215,7 @@ pub mod kernels {
     /// normed and rounded, in shared memory, pair `32 u + 8 i + 4 h + c` at word `32 u + 8 c + 2 i + h`; and at each step
     /// a lane decodes its codes, loads those of the step `S` on into their registers, and multiplies, 8 `mma`s in a
     /// chain. The first row of lanes writes the sums.
-    #[instances((0, 4), (1, 4))]
+    #[instances((0, 2), (1, 2))]
     pub extern "ptx-kernel" fn token<const P: usize, const S: usize>(
         codes: *const u32,
         marks: *const u32,
@@ -837,7 +837,7 @@ mod tests {
                         grid, &wb, &xb, &gb, &mut want, r, steps, 1e-6, r2, r3, zx, xs, zx, gs, tx, ty, ys, n, &wb, 0,
                     )
                     .unwrap();
-                    k.token::<1, 4>(
+                    k.token::<1, 2>(
                         grid, c, m, s, &xb, &gb, &mut got, tiles, steps, p.base, p.count, 1e-6, s2, s3, zx, xs, zx, gs,
                         tx, ty, ys, n,
                     )
@@ -847,7 +847,7 @@ mod tests {
                         grid, &wb, &xb, &gb, &mut want, r, steps, 1e-6, r2, r3, zx, xs, zx, gs, tx, ty, ys, n, &wb, 0,
                     )
                     .unwrap();
-                    k.token::<0, 4>(
+                    k.token::<0, 2>(
                         grid, c, m, s, &xb, &gb, &mut got, tiles, steps, p.base, p.count, 1e-6, s2, s3, zx, xs, zx, gs,
                         tx, ty, ys, n,
                     )
@@ -939,11 +939,11 @@ mod tests {
                             (false, false) => d.token::<0, 4, 0>(
                                 grid, w, &xb, &xb, &mut y, r, steps, 1e-6, one, one, 0, xs, 0, xs, 0, ys, ys, 1, w, 0,
                             ),
-                            (true, true) => k.token::<1, 4>(
+                            (true, true) => k.token::<1, 2>(
                                 grid, c, m, s, &xb, &xb, &mut y, tiles, steps, p.base, p.count, 1e-6, one, one, 0, xs,
                                 0, xs, 0, ys, ys, 1,
                             ),
-                            (true, false) => k.token::<0, 4>(
+                            (true, false) => k.token::<0, 2>(
                                 grid, c, m, s, &xb, &xb, &mut y, tiles, steps, p.base, p.count, 1e-6, one, one, 0, xs,
                                 0, xs, 0, ys, ys, 1,
                             ),

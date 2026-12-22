@@ -471,9 +471,9 @@ fn packed_product<const P: usize>(
     let grid = Grid::of(if count == 1 { one } else { many }, [4, 2, 4]);
     match (P, count) {
         (0, 1) => kp
-            .token::<0, 4>(grid, c, m, s, x, g, y, nt, ns, b, sides, eps, second, third, zx, xs, zg, gs, tx, ty, ys, n),
+            .token::<0, 2>(grid, c, m, s, x, g, y, nt, ns, b, sides, eps, second, third, zx, xs, zg, gs, tx, ty, ys, n),
         (_, 1) => kp
-            .token::<1, 4>(grid, c, m, s, x, g, y, nt, ns, b, sides, eps, second, third, zx, xs, zg, gs, tx, ty, ys, n),
+            .token::<1, 2>(grid, c, m, s, x, g, y, nt, ns, b, sides, eps, second, third, zx, xs, zg, gs, tx, ty, ys, n),
         _ => kp.tokens::<4>(grid, c, m, s, x, y, nt, ns, b, sides, second, third, zx, xs, tx, ty, ys, n),
     }?;
     Ok(())
