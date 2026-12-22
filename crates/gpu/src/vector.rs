@@ -349,17 +349,18 @@ pub mod kernels {
         label(done);
     }
 
-    /// `y[t][r]`, row `r` of `w` times token `t`'s two inputs, each normed, `x[t] rs[t]` and `x2[t] rs2[t]`, for `r <
-    /// rows = 4 quads` and `t < tokens`, as kernite-dense's `gemm` multiplies one input: of a batch's controller, its
-    /// gates. `w` is BF16 `[rows][2 runs]` runs of 8, as words of two values, those of `x` and then those of `x2`, as
-    /// `gemv` of two halves takes them; `x` and `x2` f32 `[tokens][runs]` runs of 8, and `rs` and `rs2` `[tokens]` the
-    /// inverses of their rms, which [`mix`] and [`rms`] write. `mma` takes each value times its token's inverse,
-    /// rounded to the nearest BF16, as of the input normed, and sums in f32. A block is `gemm`'s, of `W` warps along z,
-    /// and so is the order of its sums. Of 2048 tokens, where two `rms_norm`s wrote the inputs normed, side by side,
-    /// in 28 and 47 us, for `gemm` to read in 52, it takes 56 of 8 warps, 72 of 4; and `control_batch` after it, of
-    /// the inputs in L2 then, took 54 us where it took 77.
-    #[instances(8)]
-    pub extern "ptx-kernel" fn gates<const W: usize>(
+    /// The gates of controllers `k = ctaid.z`, as many as the grid is deep: `y[k][t][r]`, row `r` of the controller's
+    /// `w[k]` times token `t`'s two inputs, each normed, `x[t] rs[t]` and `x2[k][t] rs2[k][t]`, for `r < rows = 4 quads`
+    /// and `t < tokens`; and `x[k][t] rs[k][t]`, where `x` has more than
+    /// `tokens` rows, `held` of them. `w` is BF16 `[rows][2 runs]` runs of 8 of each,
+    /// as words of two values, those of `x` and then those of `x2`; `x` and `x2` are f32 `[tokens][runs]` runs of 8, and
+    /// `rs` and `rs2` `[tokens]` the inverses of their rms, which [`mix`] writes. `mma` takes each value times its
+    /// token's inverse, rounded to the nearest BF16, as of the input normed, and sums in f32: warp z of the 8 along z of
+    /// a block sums runs `4 z` to `4 z + 3` of each 32, of `x` and then of `x2`, and the warps' sums are added in order.
+    /// [`gates_alone`] takes them so too. Of 2048 tokens, where two `rms_norm`s wrote the inputs normed, side by side,
+    /// in 28 and 47 us, for `gemm` to read in 52, it takes 56 of 8 warps, 72 of 4; and `control` after it, of the
+    /// inputs in L2 then, took 54 us where it took 77.
+    pub extern "ptx-kernel" fn gates(
         w: *const u32,
         x: *const f32,
         x2: *const f32,
@@ -369,6 +370,7 @@ pub mod kernels {
         quads: u32,
         runs: u32,
         tokens: u32,
+        held: u32,
     ) {
         let (c, g, e, row, t, total, rows, nbx, nby): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
         let (tile, past, inside, z, nz): (u32, pred, pred, u32, u32);
@@ -376,13 +378,8 @@ pub mod kernels {
         shl.b32(rows, quads, 2);
         mov.u32(c, tid.x);
         mov.u32(g, tid.y);
-        if W > 1 {
-            mov.u32(z, tid.z);
-            mov.u32(nz, ntid.z);
-        } else {
-            mov.u32(z, 0);
-            mov.u32(nz, 1);
-        }
+        mov.u32(z, tid.z);
+        mov.u32(nz, ntid.z);
         mov.u32(nbx, nctaid.x);
         mov.u32(nby, nctaid.y);
         let acc: [f32; 64];
@@ -394,14 +391,25 @@ pub mod kernels {
         // 4 of a run of 8, the first two and then the last two: as both terms take each word of a lane alike, each
         // product is of one value of the row and the same of the token. Where the rows' and tokens' runs start, and
         // the tokens' inverses, are worked out once. A row is `all` runs, those of x, then those of x2.
-        let (xruns, total_x, cr, all): (u32, u32, u32, u32);
+        let (xruns, total_x, total_x2, cr, all): (u32, u32, u32, u32, u32);
         let starts: [u32; 8];
-        let xstarts: [u32; 4];
+        let (xstarts, x2starts): ([u32; 4], [u32; 4]);
         let (scale, scale2): ([f32; 4], [f32; 4]);
         shl.b32(xruns, runs, 1);
         shl.b32(all, runs, 1);
+        // The controller, and the first of its tokens in `x`, and in all else.
+        let (k, count, kx, kt): (u32, u32, u32, u32);
+        let each: pred;
+        mov.u32(k, ctaid.z);
+        mov.u32(count, nctaid.z);
+        mul.lo.u32(kt, k, tokens);
+        setp.gt.u32(each, held, tokens);
+        selp.u32(kx, kt, 0, each);
         mul.lo.u32(total, rows, all);
-        mul.lo.u32(total_x, tokens, xruns);
+        mul.lo.u32(total, total, count);
+        mul.lo.u32(total_x, held, xruns);
+        mul.lo.u32(total_x2, tokens, xruns);
+        mul.lo.u32(total_x2, total_x2, count);
         // Warp z's first run is 4 z of every 4 nz.
         let cz: u32;
         mad.lo.u32(cz, z, 4, c);
@@ -412,6 +420,7 @@ pub mod kernels {
             for h in 0..2 {
                 mad.lo.u32(row, tile, 16, g);
                 add.u32(row, row, 8 * h as u32);
+                mad.lo.u32(row, k, rows, row);
                 mad.lo.u32(starts[2 * m + h], row, all, cz);
             }
         }
@@ -419,15 +428,19 @@ pub mod kernels {
             mov.u32(tile, ctaid.y);
             mad.lo.u32(tile, nby, n as u32, tile);
             mad.lo.u32(t, tile, 8, g);
-            mad.lo.u32(xstarts[n], t, xruns, cr);
+            // A token past the batch takes no terms of the next controller's: its inverse is 0.
+            setp.lt.u32(inside, t, tokens);
+            add.u32(e, kx, t);
+            mad.lo.u32(xstarts[n], e, xruns, cr);
             mov.f32(scale[n], 0.0);
             mov.f32(scale2[n], 0.0);
-            setp.lt.u32(inside, t, tokens);
-            mad.wide.u32(at, t, 4, rs);
+            mad.wide.u32(at, e, 4, rs);
             if inside {
                 ld.global.nc.f32(scale[n], [at]);
             }
-            mad.wide.u32(at, t, 4, rs2);
+            add.u32(e, kt, t);
+            mad.lo.u32(x2starts[n], e, xruns, cr);
+            mad.wide.u32(at, e, 4, rs2);
             if inside {
                 ld.global.nc.f32(scale2[n], [at]);
             }
@@ -445,39 +458,37 @@ pub mod kernels {
         let none: u32;
         mov.u32(none, 0);
         half(w, x, starts, xstarts, scale, none, runs, total, total_x, cz, nz, acc, a, b, v);
-        half(w, x2, starts, xstarts, scale2, runs, runs, total, total_x, cz, nz, acc, a, b, v);
-        // Of more warps, each lane's sums 4 at a time to shared memory, `[W warps][32 lanes][4]`, and the first warp's
-        // lane adds the others' to its own, in order.
-        if W > 1 {
-            let sums: shared<[f32; 128 * W], 16>;
-            let (base, lane, slot, more, lim): (u32, u32, u32, u32, u32);
-            let (first, has): (pred, pred);
-            let got: [f32; 4];
-            mov.u32(base, sums);
-            mad.lo.u32(lane, g, 64, base);
-            mad.lo.u32(lane, c, 16, lane);
-            mad.lo.u32(slot, z, 512, lane);
-            // The warps whose sums the lane adds: none but of the first.
-            setp.eq.u32(first, z, 0);
-            selp.u32(lim, nz, 0, first);
-            for h in 0..16 {
-                let k = 4 * h;
-                st.shared.v4.f32([slot], (acc[k], acc[k + 1], acc[k + 2], acc[k + 3]));
-                bar.sync(0);
-                for w in 1..W {
-                    mov.u32(more, w as u32);
-                    setp.lt.u32(has, more, lim);
+        half(w, x2, starts, x2starts, scale2, runs, runs, total, total_x2, cz, nz, acc, a, b, v);
+        // Each lane's sums 4 at a time to shared memory, `[8 warps][32 lanes][4]`, and the first warp's lane adds the
+        // others' to its own, in order.
+        let sums: shared<[f32; 1024], 16>;
+        let (base, lane, slot, more, lim): (u32, u32, u32, u32, u32);
+        let (first, has): (pred, pred);
+        let got: [f32; 4];
+        mov.u32(base, sums);
+        mad.lo.u32(lane, g, 64, base);
+        mad.lo.u32(lane, c, 16, lane);
+        mad.lo.u32(slot, z, 512, lane);
+        // The warps whose sums the lane adds: none but of the first.
+        setp.eq.u32(first, z, 0);
+        selp.u32(lim, nz, 0, first);
+        for h in 0..16 {
+            let k = 4 * h;
+            st.shared.v4.f32([slot], (acc[k], acc[k + 1], acc[k + 2], acc[k + 3]));
+            bar.sync(0);
+            for w in 1..8 {
+                mov.u32(more, w as u32);
+                setp.lt.u32(has, more, lim);
+                if has {
+                    ld.shared.v4.f32((got[0], got[1], got[2], got[3]), [lane + 512 * w as u32]);
+                }
+                for i in 0..4 {
                     if has {
-                        ld.shared.v4.f32((got[0], got[1], got[2], got[3]), [lane + 512 * w as u32]);
-                    }
-                    for i in 0..4 {
-                        if has {
-                            add.rn.f32(acc[k + i], acc[k + i], got[i]);
-                        }
+                        add.rn.f32(acc[k + i], acc[k + i], got[i]);
                     }
                 }
-                bar.sync(0);
             }
+            bar.sync(0);
         }
         // Lane `c + 4 g` has rows g and g + 8 of a tile, `acc[2 h + p]`, of tokens 2c + p. It takes rows 4c + i of
         // token g, of lane `g / 2 + 4 ((4c + i) % 8)`, its `acc[2 h + g % 2]` with h = 1 where c >= 2.
@@ -516,11 +527,9 @@ pub mod kernels {
         mad.lo.u32(t, t, e, g);
         mul.lo.u32(wy, e, nby);
         mov.u32(nr, 0);
-        if W > 1 {
-            setp.ge.u32(past, z, 1);
-            if past {
-                bra(stored);
-            }
+        setp.ge.u32(past, z, 1);
+        if past {
+            bra(stored);
         }
         label(each_token);
         setp.ge.u32(past, nr, 4);
@@ -542,7 +551,8 @@ pub mod kernels {
         if past {
             bra(quads_stored);
         }
-        mad.lo.u32(e, t, quads, col);
+        add.u32(e, kt, t);
+        mad.lo.u32(e, e, quads, col);
         mad.wide.u32(at, e, 16, y);
         st.global.v4.f32([at], (out[0], out[1], out[2], out[3]));
         for i in 0..12 {
@@ -561,72 +571,217 @@ pub mod kernels {
         label(stored);
     }
 
-    /// The inverse of the rms of each of `tokens` rows of `x`, `1 / sqrt(mean(x²) + eps)` of its `quads` runs of 4
-    /// floats, into `rs` `[tokens]`, as [`mix`] writes those of its rows: of a row of a batch's controller that no mix
-    /// wrote, for [`gates`]. A block of whole warps, 256 threads at most, a row, `ctaid.z`, whose thread `tid.x` adds
-    /// up the squares of runs `tid.x` and every `ntid.x` after.
-    pub extern "ptx-kernel" fn rms(x: *const f32, rs: *mut f32, quads: u32, tokens: u32, eps: f32) {
-        let sums: shared<[f32; 256]>;
-        let (t, s, i, e, token, base, mine): (u32, u32, u32, u32, u32, u32, u32);
-        let (ss, f, got): (f32, f32, f32);
-        let v: [f32; 4];
+    /// [`gates`] of tokens each alone, 8 at most, before the warps' sums are added: `y[k][t][z][r]`, the sum of warp z of
+    /// 8, bit for bit, which [`control`] adds in order. Inputs of 2304 floats at most: of more, none. A block is of a
+    /// tile of 16 rows, `ctaid.x`, a sum, `ctaid.y`, and a controller, `ctaid.z`, and two warps, one for `x` and one for
+    /// `x2`, which goes on from the first's sums. Each loads all its terms at once, 9 runs of 8 of each of its lanes' two
+    /// rows, and so waits for memory once, where a warp of [`gates`], of a few tokens, waits for each round.
+    pub extern "ptx-kernel" fn gates_alone(
+        w: *const u32,
+        x: *const f32,
+        x2: *const f32,
+        rs: *const f32,
+        rs2: *const f32,
+        y: *mut f32,
+        quads: u32,
+        runs: u32,
+        tokens: u32,
+        held: u32,
+    ) {
+        let hand: shared<[f32; 128], 16>;
+        let (c, g, u, tile, z, k, count, e, run, kx, kt, total, total_x, total_x2, all, slot): (
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+        );
+        let (past, inside, second, kin, each): (pred, pred, pred, pred, pred);
         let at: u64;
-        let past: pred;
-        mov.u32(t, tid.x);
-        mov.u32(s, ntid.x);
-        mov.u32(token, ctaid.z);
-        setp.ge.u32(past, token, tokens);
+        mov.u32(c, tid.x);
+        mov.u32(g, tid.y);
+        mov.u32(u, tid.z);
+        mov.u32(tile, ctaid.x);
+        mov.u32(z, ctaid.y);
+        mov.u32(k, ctaid.z);
+        mov.u32(count, nctaid.z);
+        setp.ge.u32(past, z, 8);
         if past {
             ret();
         }
-        mov.f32(ss, 0.0);
-        mov.u32(i, t);
-        label(squaring);
-        setp.ge.u32(past, i, quads);
-        if past {
-            bra(squared);
-        }
-        mad.lo.u32(e, token, quads, i);
-        mad.wide.u32(at, e, 16, x);
-        ld.global.nc.v4.f32((v[0], v[1], v[2], v[3]), [at]);
-        for u in 0..4 {
-            fma.rn.f32(ss, v[u], v[u], ss);
-        }
-        add.u32(i, i, s);
-        bra(squaring);
-        label(squared);
-        // Each thread's warp's sum in a word of its own; the first thread adds up the first lane's of each warp.
-        warp_sum(ss);
-        mov.u32(base, sums);
-        setp.ge.u32(past, t, 256);
-        if past {
-            bra(stored);
-        }
-        mad.lo.u32(mine, t, 4, base);
-        st.shared.f32([mine], ss);
-        label(stored);
-        bar.sync(0);
-        setp.ge.u32(past, t, 1);
+        setp.gt.u32(past, tokens, 8);
         if past {
             ret();
         }
-        mov.f32(ss, 0.0);
-        for k in 0..8 {
-            let has: pred;
-            setp.lt.u32(has, 32 * k as u32, s);
-            if has {
-                ld.shared.f32(got, [base + 128 * k as u32]);
-                add.rn.f32(ss, ss, got);
+        setp.gt.u32(past, runs, 288);
+        if past {
+            ret();
+        }
+        setp.ne.u32(second, u, 0);
+        mul.lo.u32(kt, k, tokens);
+        setp.gt.u32(each, held, tokens);
+        selp.u32(kx, kt, 0, each);
+        shl.b32(all, runs, 1);
+        mul.lo.u32(total, quads, 4);
+        mul.lo.u32(total, total, all);
+        mul.lo.u32(total, total, count);
+        mul.lo.u32(total_x, held, all);
+        mul.lo.u32(total_x2, tokens, all);
+        mul.lo.u32(total_x2, total_x2, count);
+        // The warp's terms, of round r: words 0 and 1, of rows g and g + 8, of its lanes' runs of `w`, then words 2 and
+        // 3, and so of the token's, times its inverse.
+        let (a, v): ([bf16x2; 72], [f32; 72]);
+        let scale: f32;
+        mov.f32(scale, 0.0);
+        for i in 0..72 {
+            cvt.rn.bf16x2.f32(a[i], 0.0, 0.0);
+            mov.f32(v[i], 0.0);
+        }
+        setp.lt.u32(inside, g, tokens);
+        setp.eq.and.u32(kin, u, 0, inside);
+        add.u32(e, kx, g);
+        mad.wide.u32(at, e, 4, rs);
+        if kin {
+            ld.global.nc.f32(scale, [at]);
+        }
+        setp.eq.and.u32(kin, u, 1, inside);
+        add.u32(e, kt, g);
+        mad.wide.u32(at, e, 4, rs2);
+        if kin {
+            ld.global.nc.f32(scale, [at]);
+        }
+        let col: u32;
+        selp.u32(col, runs, 0, second);
+        for r in 0..9 {
+            // The lane's run of the round, of each of the two halves of a row.
+            mad.lo.u32(run, z, 4, c);
+            add.u32(run, run, (32 * r) as u32);
+            for h in 0..2 {
+                setp.lt.u32(kin, run, runs);
+                mul.lo.u32(e, quads, 4);
+                mul.lo.u32(e, e, k);
+                mad.lo.u32(e, tile, 16, e);
+                add.u32(e, e, g);
+                add.u32(e, e, (8 * h) as u32);
+                mad.lo.u32(e, e, all, col);
+                add.u32(e, e, run);
+                setp.lt.and.u32(kin, e, total, kin);
+                mad.wide.u32(at, e, 16, w);
+                if kin {
+                    ld.global.nc.v4.b32((a[8 * r + h], a[8 * r + 2 + h], a[8 * r + 4 + h], a[8 * r + 6 + h]), [at]);
+                }
+            }
+            for p in 0..2 {
+                let o = 8 * r + 4 * p;
+                let own: pred;
+                setp.lt.and.u32(own, run, runs, inside);
+                setp.eq.and.u32(kin, u, 0, own);
+                add.u32(e, kx, g);
+                mad.lo.u32(e, e, runs, run);
+                mad.lo.u32(e, e, 2, p as u32);
+                setp.lt.and.u32(kin, e, total_x, kin);
+                mad.wide.u32(at, e, 16, x);
+                if kin {
+                    ld.global.nc.v4.f32((v[o], v[o + 1], v[o + 2], v[o + 3]), [at]);
+                }
+                setp.eq.and.u32(kin, u, 1, own);
+                add.u32(e, kt, g);
+                mad.lo.u32(e, e, runs, run);
+                mad.lo.u32(e, e, 2, p as u32);
+                setp.lt.and.u32(kin, e, total_x2, kin);
+                mad.wide.u32(at, e, 16, x2);
+                if kin {
+                    ld.global.nc.v4.f32((v[o], v[o + 1], v[o + 2], v[o + 3]), [at]);
+                }
             }
         }
-        shl.b32(e, quads, 2);
-        cvt.rn.f32.u32(f, e);
-        div.rn.f32(ss, ss, f);
-        add.rn.f32(ss, ss, eps);
-        sqrt.rn.f32(ss, ss);
-        rcp.rn.f32(ss, ss);
-        mad.wide.u32(at, token, 4, rs);
-        st.global.f32([at], ss);
+        let b: [bf16x2; 36];
+        for i in 0..36 {
+            mul.rn.f32(v[2 * i], v[2 * i], scale);
+            mul.rn.f32(v[2 * i + 1], v[2 * i + 1], scale);
+            cvt.rn.bf16x2.f32(b[i], v[2 * i + 1], v[2 * i]);
+        }
+        let acc: [f32; 4];
+        for i in 0..4 {
+            mov.f32(acc[i], 0.0);
+        }
+        mov.u32(slot, hand);
+        mad.lo.u32(slot, g, 64, slot);
+        mad.lo.u32(slot, c, 16, slot);
+        if second {
+            bra(handed);
+        }
+        chain(acc, a, b);
+        st.shared.v4.f32([slot], (acc[0], acc[1], acc[2], acc[3]));
+        label(handed);
+        bar.sync(0);
+        if !second {
+            bra(done);
+        }
+        ld.shared.v4.f32((acc[0], acc[1], acc[2], acc[3]), [slot]);
+        chain(acc, a, b);
+        // Lane `c + 4 g` has rows g and g + 8 of the tile, `acc[2 h + p]`, of tokens 2c + p. It takes rows 4c + i of
+        // token g, of lane `g / 2 + 4 ((4c + i) % 8)`, its `acc[2 h + g % 2]` with h = 1 where c >= 2.
+        let out: [f32; 4];
+        let (upper, odd): (pred, pred);
+        setp.ge.u32(upper, c, 2);
+        and.b32(e, g, 1);
+        setp.ne.u32(odd, e, 0);
+        for i in 0..4 {
+            let (src, half): (u32, u32);
+            let parts: [f32; 4];
+            let (lo, hi): (f32, f32);
+            shl.b32(src, c, 2);
+            add.u32(src, src, i as u32);
+            and.b32(src, src, 7);
+            shl.b32(src, src, 2);
+            shr.u32(half, g, 1);
+            add.u32(src, src, half);
+            for r in 0..4 {
+                shfl.sync.idx.b32(parts[r], acc[r], src, 31, 0xffffffff);
+            }
+            selp.f32(lo, parts[1], parts[0], odd);
+            selp.f32(hi, parts[3], parts[2], odd);
+            selp.f32(out[i], hi, lo, upper);
+        }
+        mad.lo.u32(run, tile, 4, c);
+        setp.ge.u32(past, run, quads);
+        if past {
+            bra(done);
+        }
+        setp.ge.u32(past, g, tokens);
+        if past {
+            bra(done);
+        }
+        add.u32(e, kt, g);
+        mad.lo.u32(e, e, 8, z);
+        mad.lo.u32(e, e, quads, run);
+        mad.wide.u32(at, e, 16, y);
+        st.global.v4.f32([at], (out[0], out[1], out[2], out[3]));
+        label(done);
+    }
+
+    /// The products of [`gates_alone`]'s 9 rounds, in turn, onto `acc`.
+    fn chain(acc: [f32; 4], a: [bf16x2; 72], b: [bf16x2; 36]) {
+        for i in 0..18 {
+            mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
+                (acc[0], acc[1], acc[2], acc[3]),
+                (a[4 * i], a[4 * i + 1], a[4 * i + 2], a[4 * i + 3]),
+                (b[2 * i], b[2 * i + 1]),
+                (acc[0], acc[1], acc[2], acc[3]),
+            );
+        }
     }
 
     /// The `n0`, `n1` and `n2` words of `x0`, `x1` and `x2` into `y0`, `y1` and `y2`, a thread a word, `ctaid.x ntid.x
@@ -758,117 +913,24 @@ pub mod kernels {
         copysign.f32(v, v, d);
     }
 
-    /// The `count` controllers of the loop, each of the `tokens`: `out = cur - tanh(f) cur + tanh(g) msg` of each of
-    /// the `n` channels, where `f` and `g` are the channel's rows of the controller's `fg`, BF16 `[2][n][64]`, forget's
-    /// then gain's, times the token's 64 floats of `gate` for it, summed in order. `msg` and `out` are
-    /// `[count][tokens][n]`, `gate` `[tokens][count][64]`; a token's `cur` is `n` floats on from the one before, a
-    /// controller's `cs` on, and its `fg` `fgs` runs of 4 words on. A thread a channel of a token, the token along y
-    /// and the controller along z; it makes all its loads before it sums, so that it waits for them at once.
+    /// Controllers `k = ctaid.z`, as many as the grid is deep, of each of `tokens`: `out = cur - tanh(f) cur + tanh(m)
+    /// msg` of each of the `n = 4 quads` channels, where `f` and `m` are the channel's rows of the controller's `fg`,
+    /// BF16 `[2][n][64]`, forget's then gain's, times the token's 64 gates, as BF16, on the tensor cores. A gate is the
+    /// sum of the `C` of `gates` in order, `[k][tokens][C][64]`: one of [`gates`], 8 of [`gates_alone`]. `msg` and `out`
+    /// are `[k][tokens][n]`, and `cur` `[tokens][n]`, or as they are where it has more than `tokens` rows, `held` of
+    /// them. A block is a warp, `[4][8]`, lane `q + 4 g` of `tid.x = q` and `tid.y = g`, whose 16 tokens, `16 ctaid.y`
+    /// on, are the rows of `mma`'s tiles, and whose `N` tiles of 8 channels each, the columns, are tiles `ctaid.x` and
+    /// each a grid's width of them after: of each, `mma`'s products of forget's and of gain's rows, then the controller
+    /// of each of its lane's pairs of a token and 2 channels. The products take the 64 gates in an order of their own,
+    /// alike of the gates and of the rows: of lane `q + 4 g`, gates `16 q` to `16 q + 15` in turn, 4 of each of the 4
+    /// runs of 16, so that it reads 16 of a token's gates and 8 words of a row at once. A tile's loads wait for those
+    /// of the tile before, so that tokens each alone, whose tiles fill no GPU, have a block each. Of 2048 tokens, where
+    /// `gemm` made the sums of a controller's rows, `[tokens][2][n]`, in 39 us, and this kernel read them, in 83 us, it
+    /// takes 72 us: the tiles' controllers in turn keep 88 registers, where all after the products kept 98, and 20
+    /// warps of an SM, where 16 took 95 us.
+    #[instances((1, 8), (8, 1))]
     #[allow(clippy::too_many_arguments)]
-    pub extern "ptx-kernel" fn control(
-        cur: *const f32,
-        msg: *const f32,
-        gate: *const f32,
-        fg: *const u32,
-        out: *mut f32,
-        n: u32,
-        tokens: u32,
-        count: u32,
-        cs: u32,
-        fgs: u32,
-    ) {
-        let (block, size, t, i, e, k, tok, c, row): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
-        mov.u32(block, ctaid.x);
-        mov.u32(size, ntid.x);
-        mov.u32(t, tid.x);
-        mad.lo.u32(i, block, size, t);
-        mov.u32(block, ctaid.y);
-        mov.u32(size, ntid.y);
-        mov.u32(t, tid.y);
-        mad.lo.u32(tok, block, size, t);
-        mov.u32(c, ctaid.z);
-        let past: pred;
-        setp.ge.u32(past, i, n);
-        if past {
-            ret();
-        }
-        setp.ge.u32(past, tok, tokens);
-        if past {
-            ret();
-        }
-        setp.ge.u32(past, c, count);
-        if past {
-            ret();
-        }
-        // All its loads first, so that it waits for them at once: its rows of `fg`, its input and message, and the
-        // token's gates, which the two rows share.
-        let (at, at_g): (u64, u64);
-        let (w, g): ([u32; 64], [f32; 64]);
-        for m in 0..2 {
-            for q in 0..8 {
-                let r = 32 * m + 4 * q;
-                mad.lo.u32(e, n, m as u32, i);
-                mad.lo.u32(e, e, 8, q as u32);
-                mad.lo.u32(e, c, fgs, e);
-                mad.wide.u32(at, e, 16, fg);
-                ld.global.nc.v4.u32((w[r], w[r + 1], w[r + 2], w[r + 3]), [at]);
-            }
-        }
-        let (x, v, y): (f32, f32, f32);
-        mad.lo.u32(row, tok, n, i);
-        mad.lo.u32(row, c, cs, row);
-        mad.wide.u32(at, row, 4, cur);
-        ld.global.nc.f32(x, [at]);
-        mad.lo.u32(row, c, tokens, tok);
-        mad.lo.u32(row, row, n, i);
-        mad.wide.u32(at, row, 4, msg);
-        ld.global.nc.f32(v, [at]);
-        for q in 0..8 {
-            let r = 8 * q;
-            mad.lo.u32(k, tok, count, c);
-            mad.lo.u32(k, k, 8, q as u32);
-            mad.wide.u32(at_g, k, 32, gate);
-            ld.global.nc.v4.f32((g[r], g[r + 1], g[r + 2], g[r + 3]), [at_g]);
-            ld.global.nc.v4.f32((g[r + 4], g[r + 5], g[r + 6], g[r + 7]), [at_g + 16]);
-        }
-        let sum: [f32; 2];
-        for m in 0..2 {
-            mov.f32(sum[m], 0.0);
-            for q in 0..8 {
-                for j in 0..4 {
-                    let (bits, f): (u32, f32);
-                    let word = w[32 * m + 4 * q + j];
-                    shl.b32(bits, word, 16);
-                    mov.b32(f, bits);
-                    fma.rn.f32(sum[m], f, g[8 * q + 2 * j], sum[m]);
-                    and.b32(bits, word, 0xffff_0000);
-                    mov.b32(f, bits);
-                    fma.rn.f32(sum[m], f, g[8 * q + 2 * j + 1], sum[m]);
-                }
-            }
-            tanh(sum[m]);
-        }
-        neg.f32(sum[0], sum[0]);
-        fma.rn.f32(y, sum[0], x, x);
-        fma.rn.f32(y, sum[1], v, y);
-        mad.wide.u32(at, row, 4, out);
-        st.global.f32([at], y);
-    }
-
-    /// A controller of a batch's `tokens`: `out = cur - tanh(f) cur + tanh(g) msg` of each of the `n = 4 quads`
-    /// channels, as [`control`] makes it, where `f` and `g` are the channel's rows of `fg`, BF16 `[2][n][64]`, forget's
-    /// then gain's, times the token's 64 `gates`, as BF16, on the tensor cores. `cur`, `msg` and `out` are
-    /// `[tokens][n]`, `gates` `[tokens][64]`. A block is a warp, `[4][8]`, lane `q + 4 g` of `tid.x = q` and `tid.y =
-    /// g`, whose 16 tokens, `16 ctaid.y` on, are the rows of `mma`'s tiles, and whose 8 tiles of 8 channels each, the
-    /// columns, are tiles `ctaid.x` and each a grid's width of them after: of each, `mma`'s products of forget's and of
-    /// gain's rows, then the controller of each of its lane's pairs of a token and 2 channels. The products take the 64
-    /// gates in an order of their own, alike of the gates and of the rows: of lane `q + 4 g`, gates `16 q` to `16 q +
-    /// 15` in turn, 4 of each of the 4 runs of 16, so that it reads 16 of a token's gates and 8 words of a row at once.
-    /// Of 2048 tokens, where `gemm` made the sums of a controller's rows, `[tokens][2][n]`, in 39 us, and this kernel
-    /// read them, in 83 us, it takes 72 us: the tiles' controllers in turn keep 88 registers, where all after the
-    /// products kept 98, and 20 warps of an SM, where 16 took 95 us.
-    #[allow(clippy::too_many_arguments)]
-    pub extern "ptx-kernel" fn control_batch(
+    pub extern "ptx-kernel" fn control<const C: usize, const N: usize>(
         cur: *const f32,
         msg: *const f32,
         gates: *const f32,
@@ -876,6 +938,7 @@ pub mod kernels {
         out: *mut f32,
         quads: u32,
         tokens: u32,
+        held: u32,
     ) {
         let (g, q, ch, e, end, tile, size, n, pairs, bx, nbx): (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
         let at: u64;
@@ -886,6 +949,16 @@ pub mod kernels {
         mov.u32(g, tid.y);
         mov.u32(bx, ctaid.x);
         mov.u32(nbx, nctaid.x);
+        // The controller; the first of its tokens in `cur`, and in all else; and the rows of `fg` before its own.
+        let (k, count, kx, kt, kf): (u32, u32, u32, u32, u32);
+        let each: pred;
+        mov.u32(k, ctaid.z);
+        mov.u32(count, nctaid.z);
+        mul.lo.u32(kt, k, tokens);
+        setp.gt.u32(each, held, tokens);
+        selp.u32(kx, kt, 0, each);
+        mul.lo.u32(kf, k, n);
+        shl.b32(kf, kf, 1);
         // Tokens `16 ctaid.y + g` and 8 after, of a block of [4][8]: rows g and g + 8, and whether each is of the
         // batch.
         let (rows, inside): ([u32; 2], [pred; 2]);
@@ -902,17 +975,25 @@ pub mod kernels {
         // and `a[4 ks + 2 + w]` the two after them; none of a token past the batch.
         let a: [bf16x2; 16];
         for w in 0..2 {
-            let v: [f32; 16];
-            for i in 0..16 {
+            let v: [f32; 16 * C];
+            for i in 0..16 * C {
                 mov.f32(v[i], 0.0);
             }
-            for s in 0..4 {
-                mad.lo.u32(e, rows[w], 16, s as u32);
-                mad.lo.u32(e, q, 4, e);
-                mad.wide.u32(at, e, 16, gates);
-                if inside[w] {
-                    ld.global.nc.v4.f32((v[4 * s], v[4 * s + 1], v[4 * s + 2], v[4 * s + 3]), [at]);
+            for p in 0..C {
+                for s in 0..4 {
+                    let i = 16 * p + 4 * s;
+                    add.u32(e, kt, rows[w]);
+                    mad.lo.u32(e, e, C as u32, p as u32);
+                    mad.lo.u32(e, e, 16, s as u32);
+                    mad.lo.u32(e, q, 4, e);
+                    mad.wide.u32(at, e, 16, gates);
+                    if inside[w] {
+                        ld.global.nc.v4.f32((v[i], v[i + 1], v[i + 2], v[i + 3]), [at]);
+                    }
                 }
+            }
+            for i in 16..16 * C {
+                add.rn.f32(v[i % 16], v[i % 16], v[i]);
             }
             for ks in 0..4 {
                 cvt.rn.bf16x2.f32(a[4 * ks + w], v[4 * ks + 1], v[4 * ks]);
@@ -924,11 +1005,14 @@ pub mod kernels {
         // each tile, as the stores take them. A tile's loads are under guards, not past a jump, so that those of the
         // tiles after it start before its products: of the rows of `fg`, none past the channels, and of `cur` and
         // `msg`, none past the batch's `tokens * pairs` pairs.
-        let (ys, total, col, first, wx): ([f32; 32], u32, u32, u32, u32);
+        let (ys, total, col, first, wx): ([f32; 4 * N], u32, u32, u32, u32);
+        let total_x: u32;
         mul.lo.u32(total, tokens, pairs);
+        mul.lo.u32(total, total, count);
+        mul.lo.u32(total_x, held, pairs);
         mad.lo.u32(first, bx, 4, q);
         shl.b32(wx, nbx, 2);
-        for nt in 0..8 {
+        for nt in 0..N {
             // The second operands, column g of forget's and gain's rows of the tile's channels, the lane's 8 words of
             // each, of run `ks` words `2 ks` and `2 ks + 1`.
             let whole: pred;
@@ -943,10 +1027,12 @@ pub mod kernels {
             }
             for s in 0..2 {
                 let (af, ag): (u64, u64);
-                mad.lo.u32(e, ch, 8, s as u32);
+                add.u32(e, ch, kf);
+                mad.lo.u32(e, e, 8, s as u32);
                 mad.lo.u32(e, q, 2, e);
                 mad.wide.u32(af, e, 16, fg);
-                add.u32(e, ch, n);
+                add.u32(e, ch, kf);
+                add.u32(e, e, n);
                 mad.lo.u32(e, e, 8, s as u32);
                 mad.lo.u32(e, q, 2, e);
                 mad.wide.u32(ag, e, 16, fg);
@@ -964,13 +1050,21 @@ pub mod kernels {
             mad.lo.u32(col, wx, nt as u32, first);
             for w in 0..2 {
                 let (ac, am): (u64, u64);
-                let held: pred;
-                mad.lo.u32(e, rows[w], pairs, col);
-                setp.lt.u32(held, e, total);
+                // Of a token of the batch, not of the next controller's.
+                let (has, own): (pred, pred);
+                setp.lt.and.u32(own, col, pairs, inside[w]);
+                add.u32(e, kx, rows[w]);
+                mad.lo.u32(e, e, pairs, col);
+                setp.lt.and.u32(has, e, total_x, own);
                 mad.wide.u32(ac, e, 8, cur);
-                mad.wide.u32(am, e, 8, msg);
-                if held {
+                if has {
                     ld.global.nc.v2.f32((x[2 * w], x[2 * w + 1]), [ac]);
+                }
+                add.u32(e, kt, rows[w]);
+                mad.lo.u32(e, e, pairs, col);
+                setp.lt.and.u32(has, e, total, own);
+                mad.wide.u32(am, e, 8, msg);
+                if has {
                     ld.global.nc.v2.f32((v[2 * w], v[2 * w + 1]), [am]);
                 }
             }
@@ -1005,7 +1099,7 @@ pub mod kernels {
                 tanh(gn[i]);
                 neg.f32(f[i], f[i]);
                 fma.rn.f32(y, f[i], x[i], x[i]);
-                fma.rn.f32(ys[16 * (i / 2) + 2 * nt + i % 2], gn[i], v[i], y);
+                fma.rn.f32(ys[2 * N * (i / 2) + 2 * nt + i % 2], gn[i], v[i], y);
             }
         }
         // The two rows, a block's height of tokens apart, and the 8 tiles of each row, a grid's width of pairs of
@@ -1029,7 +1123,7 @@ pub mod kernels {
         mov.u32(col, first);
         mov.u32(mr, 0);
         label(each_tile);
-        setp.ge.u32(past, mr, 8);
+        setp.ge.u32(past, mr, N as u32);
         if past {
             bra(tiles_stored);
         }
@@ -1037,10 +1131,11 @@ pub mod kernels {
         if past {
             bra(tiles_stored);
         }
-        mad.lo.u32(e, tok, pairs, col);
+        add.u32(e, kt, tok);
+        mad.lo.u32(e, e, pairs, col);
         mad.wide.u32(at, e, 8, out);
         st.global.v2.f32([at], (ys[0], ys[1]));
-        for i in 0..14 {
+        for i in 0..4 * N - 2 {
             mov.f32(ys[i], ys[i + 2]);
         }
         add.u32(col, col, wx);
