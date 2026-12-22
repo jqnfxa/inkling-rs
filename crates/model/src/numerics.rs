@@ -56,7 +56,8 @@ pub fn e2m1_code(v: f32) -> u8 {
     if m > 0 && v < 0.0 { m | 8 } else { m }
 }
 
-/// The value of E4M3 `s`: `(1 + m / 8) 2^(e - 7)`, or `m 2^-9` where `e` is 0, with the sign of bit 7.
+/// The value of E4M3 `s`: `(1 + m / 8) 2^(e - 7)`, or `m 2^-9` where `e` is 0, with the sign of bit 7. 0x7F and 0xFF,
+/// NaNs to a tensor core, are no code of a checkpoint's or of [`mxfp8`]'s.
 pub fn e4m3(s: u8) -> f32 {
     let (e, m) = (i32::from(s >> 3 & 15), f32::from(s & 7));
     let v = if e == 0 { m * 2f32.powi(-9) } else { (8.0 + m) * 2f32.powi(e - 10) };
