@@ -8,14 +8,15 @@
 //! six", MAE); or to MXFP8, of a UE8M0 scale for each 32, the least that keeps the block within E4M3's 448. So are its
 //! activations, of all its pairs at once.
 //!
-//! A product of a row and a token is then a sum of terms of a block each, the products of its codes times its two
-//! scales. Of NVFP4, a term is a whole number of 2^-20s below 2^47, as the doubled values of E2M1 codes are whole and
-//! E4M3s whole numbers of 2^-9: the product is the terms' sum, exactly, in an i64, rounded to f32 once, times the
-//! factor and `g`, so that the terms add in any order and of any split, the tensor cores' columns' or the CPU's and
-//! the GPU's integers. Of MXFP8, a term is its 32 products, exact in f64, times its scales, rounded to f32 once, and
-//! the terms add in an order of their own: block `b` to chain `b / 2 mod 2`, each chain in the blocks' order from +0,
-//! and the product is the first chain's plus the second's, times its factor. Every other operation rounds to the
-//! nearest f32.
+//! A product of a row and a token is what the tensor cores of `sm_120`'s family give in the format, of 64 values an
+//! `mma` of NVFP4 and 32 of MXFP8, each `mma` of an accumulator of 0 and its sum added after, in f32, in the values'
+//! order from +0; measured of an RTX 5070 Ti, on millions of sums of every scale. An `mma` of NVFP4 gives the exact sum
+//! of its products times their scales, rounded toward 0 to an f32: a block's term is a whole number of 2^-20s below
+//! 2^47, as the doubled values of E2M1 codes are whole and E4M3s whole numbers of 2^-9. (It drops the last 2^-20 where
+//! two scales of 256 or more meet in one block; [`weighs`] says that no other block beside it has that bit.) One of
+//! MXFP8 first cuts each product toward 0 to a whole number of 2^(E - 37), `E` the greatest sum of the exponents of a
+//! product's two codes; then the sum is rounded toward 0 as well. So the GPU's experts of a token and of a batch are
+//! `mma`s, and the CPU does the same in whole numbers and doubles. Every other operation rounds to the nearest f32.
 
 /// E2M1's magnitudes, of the low 3 bits of a code.
 pub const E2M1: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
@@ -170,13 +171,9 @@ pub fn mxfp8(x: &[f32]) -> Mxfp8 {
     q
 }
 
-/// The sum of the terms `term(b)` of `blocks` blocks, as the chains add them.
-fn chained(blocks: usize, term: impl Fn(usize) -> f32) -> f32 {
-    let mut chains = [0f32; 2];
-    for b in 0..blocks {
-        chains[b / 2 % 2] += term(b);
-    }
-    chains[0] + chains[1]
+/// `v`, of an f32's exponents, rounded toward 0 to an f32.
+fn toward_0(v: f64) -> f32 {
+    f64::from_bits(v.to_bits() & !((1 << 29) - 1)) as f32
 }
 
 /// The doubled value of E2M1 code `c`, whole.
@@ -184,32 +181,52 @@ fn doubled(c: u8) -> i32 {
     (2.0 * e2m1(c)) as i32
 }
 
-/// The product of a row of NVFP4, `codes` a code a value and `scales` an E4M3 of each 16, and a token's row: the sum
-/// of the products of their values, exactly, rounded to f32 once, times `factor · g`. Of a block, the codes' doubled
-/// products are 4 times its sum and its two scales whole numbers of 2^-9, so that the block's term is a whole number
-/// of 2^-20, below 2^47, and a row's sum of 2^24 blocks at most fits an i64.
+/// Whether [`dot_nvfp4`] is what the tensor cores give of a matrix of NVFP4 of these `scales`: each 2^-5 or more, or 0
+/// of a block of zeros, so that no block's term has the last 2^-20.
+pub fn weighs(scales: &[u8]) -> bool {
+    scales.iter().all(|s| s & 0x7f == 0 || s >> 3 & 15 >= 2)
+}
+
+/// The product of a row of NVFP4, `codes` a code a value and `scales` an E4M3 of each 16, and a token's row: of each
+/// 64 values, and of those past the last 64, the exact sum of their products, rounded toward 0 to an f32; the sum of
+/// these from +0, in order, times `factor · g`. Of a block, the codes' doubled products are 4 times its sum and
+/// its two scales whole numbers of 2^-9, so that the block's term is a whole number of 2^-20, below 2^47, and 4 of them
+/// are exact in an f64.
 pub fn dot_nvfp4(codes: &[u8], scales: &[u8], x: &Nvfp4, factor: f32) -> f32 {
     assert!(codes.len() == x.codes.len() && scales.len() == x.scales.len(), "a row and a token of other lengths");
     let term = |b: usize| {
         let s: i32 = (16 * b..16 * b + 16).map(|i| doubled(codes[i]) * doubled(x.codes[i])).sum();
-        let t = f64::from(s) * f64::from(e4m3(scales[b] & 0x7f)) * f64::from(e4m3(x.scales[b])) * 2f64.powi(18);
-        debug_assert_eq!(t.trunc(), t, "a term is a whole number of 2^-20");
-        t as i64
+        f64::from(s) * f64::from(e4m3(scales[b] & 0x7f)) * f64::from(e4m3(x.scales[b])) / 4.0
     };
-    let sum: i64 = (0..scales.len()).map(term).sum();
-    sum as f32 * 2f32.powi(-20) * (factor * x.g)
+    let blocks = scales.len();
+    let of = |first: usize| toward_0((first..blocks.min(first + 4)).map(term).sum());
+    (0..blocks).step_by(4).map(of).fold(0f32, |sum, t| sum + t) * (factor * x.g)
 }
 
-/// The product of a row of MXFP8, `codes` an E4M3 a value and `scales` a UE8M0 of each 32, and a token's row: the
-/// chains' sum of the terms, times `factor`.
+/// The product of a row of MXFP8, `codes` an E4M3 a value and `scales` a UE8M0 of each 32, and a token's row: of each
+/// block, its products, each cut toward 0 to a whole number of 2^(E - 37), `E` the greatest of the block's products'
+/// two exponents' sum, each exponent from 0 of the codes below 2^-5 on, and their sum rounded toward 0 to an f32, times
+/// the block's two scales; the sum of these from +0, in order, times `factor`.
 pub fn dot_mxfp8(codes: &[u8], scales: &[u8], x: &Mxfp8, factor: f32) -> f32 {
     assert!(codes.len() == x.codes.len() && scales.len() == x.scales.len(), "a row and a token of other lengths");
-    let value = |c: u8| f64::from(e4m3(c));
-    let term = |b: usize| {
-        let s: f64 = (32 * b..32 * b + 32).map(|i| value(codes[i]) * value(x.codes[i])).sum();
-        (s * ue8m0(scales[b]) * ue8m0(x.scales[b])) as f32
+    // Of a code, its whole mantissa and its exponent: `m 2^(e - 9)`.
+    let parts = |c: u8| {
+        let (e, m) = (i64::from(c >> 3 & 15), i64::from(c & 7));
+        if e == 0 { (m, 0) } else { (m + 8, e - 1) }
     };
-    chained(scales.len(), term) * factor
+    let term = |b: usize| {
+        let pairs = (32 * b..32 * b + 32).map(|i| (codes[i], x.codes[i]));
+        let most = pairs.clone().map(|(w, x)| parts(w).1 + parts(x).1).max().unwrap_or(0);
+        let cut = (most - 19).max(0);
+        let whole = |(w, x): (u8, u8)| {
+            let ((mw, ew), (mx, ex)) = (parts(w), parts(x));
+            let p = (mw * mx) << (ew + ex) >> cut << cut;
+            if (w ^ x) & 0x80 == 0 { p } else { -p }
+        };
+        let sum: i64 = pairs.map(whole).sum();
+        toward_0(sum as f64 * 2f64.powi(-18) * ue8m0(scales[b]) * ue8m0(x.scales[b]))
+    };
+    (0..scales.len()).map(term).fold(0f32, |sum, t| sum + t) * factor
 }
 
 /// `e^x - 1` of `x` in -88 to 88, as the CPU's kernel works it out, Cephes' expf: `x = n ln 2 + r`, `e^r - 1 = r +
@@ -335,9 +352,9 @@ mod tests {
         }
     }
 
-    /// The NVFP4 product is the sum of the products of the values, worked out exactly here value by value, rounded to
-    /// f32 once, times the factor and `g`, of scales in all of E4M3's range, the largest blocks among the least; the
-    /// MXFP8 product is the sum to a few parts in a million of the sum of magnitudes.
+    /// The products are the sums of the values' products to a few parts in a million of the sum of magnitudes, of scales
+    /// in all of E4M3's range, the largest blocks among the least; and an NVFP4 product of 64 values is their exact sum
+    /// rounded toward 0.
     #[test]
     fn products_are_the_sums_of_the_values() {
         let mut r = Numbers::new(9);
@@ -349,18 +366,22 @@ mod tests {
         {
             let codes: Vec<u8> = (0..k).map(|_| (r.word() & 15) as u8).collect();
             let scales: Vec<u8> = (0..k / 16).map(|_| scales(r.word())).collect();
-            let got = dot_nvfp4(&codes, &scales, &q, 0.5);
-            let exact: i128 = (0..k)
-                .map(|i| {
-                    let t = f64::from(e2m1(codes[i]))
-                        * f64::from(e4m3(scales[i / 16]))
-                        * f64::from(e2m1(q.codes[i]))
-                        * f64::from(e4m3(q.scales[i / 16]));
-                    (t * 2f64.powi(20)) as i128
-                })
-                .sum();
-            let want = exact as f32 * 2f32.powi(-20) * (0.5 * q.g);
-            assert_eq!(got.to_bits(), want.to_bits(), "{got} {want}");
+            let term = |i: usize| {
+                f64::from(e2m1(codes[i]))
+                    * f64::from(e4m3(scales[i / 16]))
+                    * f64::from(e2m1(q.codes[i]))
+                    * f64::from(e4m3(q.scales[i / 16]))
+            };
+            let (want, size) = (0..k).map(term).fold((0.0, 0.0), |(s, a), t| (s + t, a + t.abs()));
+            let got = f64::from(dot_nvfp4(&codes, &scales, &q, 1.0 / q.g));
+            assert!((got - want).abs() <= 1e-6 * size, "{got} {want}");
+            for at in (0..k).step_by(64) {
+                let part = |x: &[u8], of: usize| x[at / of..(at + 64) / of].to_vec();
+                let x = Nvfp4 { codes: part(&q.codes, 1), scales: part(&q.scales, 16), g: 1.0 };
+                let (got, want) = (dot_nvfp4(&part(&codes, 1), &part(&scales, 16), &x, 1.0), (at..at + 64).map(term));
+                let (got, want) = (f64::from(got), want.sum::<f64>());
+                assert!(got.abs() <= want.abs() && (got - want).abs() < want.abs() * 2f64.powi(-23), "{got} {want}");
+            }
         }
         let e4: Vec<u8> = (0..k).map(|_| (r.word() % 0xff) as u8 & 0xfe).collect();
         let ue: Vec<u8> = (0..k / 32).map(|_| 120 + (r.word() % 8) as u8).collect();

@@ -23,7 +23,7 @@ pub fn nvfp4(x: &[f32], g: f32, out: &mut [u8]) {
 }
 
 /// `x`, a token's row of a multiple of 32 values, quantized to MXFP8 as `ik_model::numerics::mxfp8` quantizes it, in
-/// the exact layout, into `out` `[x.len() / 32][256]`: of each block, its scale the least power of 2 over which its
+/// the exact layout, into `out` `[x.len() / 32][168]`: of each block, its scale the least power of 2 over which its
 /// largest magnitude is 448 at most, `2^-127` at least, and the E4M3s nearest the values over it.
 pub fn mxfp8(x: &[f32], out: &mut [u8]) {
     assert!(x.len().is_multiple_of(32) && out.len() == x.len() / 32 * crate::mxfp8::INPUT, "{} values", x.len());
@@ -200,20 +200,21 @@ mod kernels {
         label(done);
     }
 
-    /// The blocks of 32 values of `x` quantized to MXFP8, as [`super::mxfp8`] says, into `out` `[blocks][256]`: as many
+    /// The blocks of 32 values of `x` quantized to MXFP8, as [`super::mxfp8`] says, into `out` `[blocks][168]`: as many
     /// blocks as both have room for. A block's scale is of the octave of its largest magnitude `a`: `e - 8`, one more
     /// where `a`'s mantissa is past 1.75, as 448 is `1.75 2^8`, at least 0. A value times `2^(127 - s)`, a float, is
-    /// rounded once, as it is over the scale in doubles, and its E4M3 times `2^(s - 127)` is a double exactly.
+    /// rounded once, as it is over the scale in doubles.
     pub extern "sysv64" fn mxfp8(x: &[f32], out: &mut [u8]) {
         let (i, o, end): (gpr, gpr, gpr);
         let (ab, s, mult, scale, v, q, value, parts, t, u): (ymm, ymm, ymm, ymm, ymm, ymm, ymm, ymm, ymm, ymm);
+        let exponents: [ymm; 2];
         zero(i);
         zero(o);
         label(block);
         lea(end, [i + 32]);
         cmp(end, x.len);
         ja(done);
-        lea(end, [o + 256]);
+        lea(end, [o + 168]);
         cmp(end, out.len);
         ja(done);
         vmovups(ab, [x + i * 4]);
@@ -245,16 +246,22 @@ mod kernels {
             vcmpps(t, v, [[0.0f32; 8]], 1);
             vandps(t, t, [[0x8000_0000u32; 8]]);
             vorps(value, value, t);
-            vcvtps2pd(u, value.xmm);
-            vmulpd(u, u, scale);
-            vmovupd([out + o + 64 * c], u);
-            vextractf128(t.xmm, value, 1);
-            vcvtps2pd(t, t.xmm);
-            vmulpd(t, t, scale);
-            vmovupd([out + o + 64 * c + 32], t);
+            vmovups([out + o + 32 * c], value);
+            vpsrld(parts, parts, 8);
+            if c % 2 == 0 {
+                vmovdqa(exponents[c / 2], parts);
+            } else {
+                vpackusdw(exponents[c / 2], exponents[c / 2], parts);
+            }
         }
+        note("the exponents, bytes in the values' order, and the scale");
+        vpackuswb(t, exponents[0], exponents[1]);
+        vmovdqu(u, [[0u32, 4, 1, 5, 2, 6, 3, 7]]);
+        vpermd(t, u, t);
+        vmovdqu([out + o + 128], t);
+        vmovq([out + o + 160], scale.xmm);
         add(i, 32);
-        add(o, 256);
+        add(o, 168);
         jmp(block);
         label(done);
     }
@@ -306,7 +313,7 @@ pub(crate) mod tests {
             let (mut got, mut want) = (vec![0; k / 32 * mx::INPUT], vec![0; k / 32 * mx::INPUT]);
             mxfp8(x, &mut got);
             mx::input(&q.codes, &q.scales, &mut want);
-            if let Some(b) = (0..k / 32).find(|&b| got[b * 256..][..256] != want[b * 256..][..256]) {
+            if let Some(b) = (0..k / 32).find(|&b| got[b * 168..][..168] != want[b * 168..][..168]) {
                 panic!("MXFP8 token {t} block {b}");
             }
         }

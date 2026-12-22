@@ -2,8 +2,9 @@
 //! each block of 32.
 //!
 //! The layout keeps 8 rows together, a block of 32 values of each in 264 bytes, as [`lay`] says, and a token's
-//! activations, quantized, as doubles, each value times its block's scale, as [`input`] says. [`rows`] adds the
-//! products of a block exactly, in doubles, and the blocks' terms, each rounded to f32 once, in two chains.
+//! activations, quantized, as floats with their exponents beside them, as [`input`] says. [`rows`] adds the products of
+//! a block as whole numbers, each cut as the tensor cores cut it, and the blocks' sums, each rounded toward 0 to an f32,
+//! in one chain.
 
 /// The value of E4M3 code `c`: the sign `c & 0x80`, and the magnitude `2^(e - 7) (1 + m / 8)`, or `m 2^-9` where `e` is
 /// 0.
@@ -16,9 +17,9 @@ pub fn e4m3(c: u8) -> f32 {
 /// The bytes of a block of 32 values of 8 rows in the layout: 256 of codes and the rows' 8 scales.
 pub const LAID: usize = 264;
 
-/// The bytes of a block of 32 values of a token's activations in the layout: each value times its block's
-/// scale, an f64, exactly.
-pub const INPUT: usize = 256;
+/// The bytes of a block of 32 values of a token's activations in the layout: the values, floats; a byte of each, the
+/// exponent `e` of its code's value `m 2^(e - 9)`, `m` whole, 0 of the codes below 2^-5; and the block's scale, a double.
+pub const INPUT: usize = 168;
 
 /// Rows of `k` values, a multiple of 128, 8 rows at a time, in the layout, into `out` `[rows / 8][k / 32][264]`,
 /// from the checkpoint's `codes` and `scales` of them: of each block of 8 rows, its 256 bytes of codes in chunks of 4
@@ -40,21 +41,22 @@ pub(crate) fn lay(codes: &[u8], scales: &[u8], k: usize, out: &mut [u8]) {
 }
 
 /// A token's activations of MXFP8, an E4M3 a value and a UE8M0 scale of each 32, in the layout, into `out`
-/// `[codes.len() / 32][256]`.
+/// `[codes.len() / 32][168]`.
 pub fn input(codes: &[u8], scales: &[u8], out: &mut [u8]) {
     assert!(codes.len() == 32 * scales.len() && out.len() == INPUT * scales.len(), "{} codes", codes.len());
     for ((c, &s), o) in codes.as_chunks::<32>().0.iter().zip(scales).zip(out.as_chunks_mut::<INPUT>().0) {
-        for (&c, o) in c.iter().zip(o.as_chunks_mut::<8>().0) {
-            *o = (f64::from(e4m3(c)) * 2f64.powi(i32::from(s) - 127)).to_le_bytes();
+        for (v, &c) in c.iter().enumerate() {
+            o[4 * v..][..4].copy_from_slice(&e4m3(c).to_le_bytes());
+            o[128 + v] = (c >> 3 & 15).saturating_sub(1);
         }
+        o[160..].copy_from_slice(&2f64.powi(i32::from(s) - 127).to_le_bytes());
     }
 }
 
 /// The sums of the products of rows in the layout, `w` from [`lay`], and `np` tokens, 1, 2 or 4, of
 /// [`input`] or [`quantize::mxfp8`](crate::quantize::mxfp8) each, as [`interleave`](crate::interleave) puts them in
-/// `x`, into `y` `[rows / 8][np][8]`, as `ik_model::numerics` adds them: each block's term exactly, rounded to f32
-/// once, to the first of two chains of blocks 0 and 1 of each 4, to the second of 2 and 3, and the second added to the
-/// first; as many rows as `y` has room for, of as many blocks as `x` holds, while `w` has them.
+/// `x`, into `y` `[rows / 8][np][8]`, as `ik_model::numerics` adds them: as many rows as `y` has room for, of as many
+/// blocks as `x` holds, while `w` has them.
 pub(crate) fn rows(w: &[u8], x: &[u8], y: &mut [f32], np: usize) {
     match np {
         1 => kernels::rows::<1>(w, x, y),
@@ -67,22 +69,26 @@ pub(crate) fn rows(w: &[u8], x: &[u8], y: &mut [f32], np: usize) {
 #[kernite_macros::kernels]
 mod kernels {
     /// The rows of a matrix in the layout, `w` `[rows / 8][blocks][264]`, times the activations of `NP` tokens in
-    /// theirs, `x` `[blocks][NP][256]`, into `y` `[rows / 8][NP][8]`, as `ik_model::numerics` adds them: as many rows
+    /// theirs, `x` `[blocks][NP][168]`, into `y` `[rows / 8][NP][8]`, as `ik_model::numerics` adds them: as many rows
     /// as `y` has room for, each of as many blocks as `x` holds, while `w` has them, in steps of 4 blocks.
     ///
-    /// A chunk of 32 bytes of codes is 4 values of the 8 rows: each, as the high byte of an f16 shifted right by one
-    /// with its sign and its second bit cleared, its value times 2^-8, which `vcvtph2ps` and `vcvtps2pd` make doubles,
-    /// exactly. Of each token, the products of a block's 32 values add in doubles, of 8 significant bits each over 41
-    /// bits in all, exactly, in any order: of 1 token in two sets, the even values' and the odd's, so that 4 chains of
-    /// FMAs run at once. The block's sum times the rows' scales and 2^8 is its term, exactly, which `vcvtpd2ps` rounds
-    /// to f32 once and the stack's chains add.
+    /// A chunk of 32 bytes of codes is 4 values of the 8 rows, value `v`'s in bytes `8 v` on. Of each token, the
+    /// greatest sum `E` of the exponents of a row's code and the token's, over the block, says where its products are
+    /// cut, at `2^c` of 2^-18, `c = E - 19`, or 0 where that is less. Then each value of the 8 rows, as the high byte
+    /// of an f16 shifted right by one with its sign and its second bit cleared, its value times 2^-8, which
+    /// `vcvtph2ps` makes floats, times the token's, 8 significant bits, times `2^(26 - c)`, is the product in the
+    /// cut's units, which `vcvttps2dq` cuts toward 0. They are below 2^27, and add as dwords, 16 at a time. The
+    /// block's sum times `2^(c - 18)` and the two scales, exact as a double, its bits past an f32's cut, adds to the
+    /// row's sum.
     #[instances(1, 2, 4)]
     pub extern "sysv64" fn rows<const NP: usize>(w: &[u8], x: &[u8], y: &mut [f32]) {
-        const SETS: usize = 2 - (NP + 2) / 4;
         let (i, k, r, end): (gpr, gpr, gpr, gpr);
-        let (m, lo, hi, f, dlo, dhi, xb): (ymm, ymm, ymm, ymm, ymm, ymm, ymm);
-        let acc: [ymm; 2 * SETS * NP];
-        let chains: local<[f32; 64], 32>;
+        let (m, lo, hi, f, t, dlo, dhi): (ymm, ymm, ymm, ymm, ymm, ymm, ymm);
+        let acc: [ymm; NP];
+        let cuts: local<[u32; 32], 32>;
+        let units: local<[f32; 32], 32>;
+        let half: local<[u32; 32], 32>;
+        let sums: local<[f32; 32], 32>;
         zero(i);
         zero(r);
         label(group);
@@ -90,86 +96,137 @@ mod kernels {
         cmp(end, y.len);
         ja(done);
         vxorps(m, m, m);
-        for c in 0..2 * NP {
-            vmovaps([chains + 32 * c], m);
+        for p in 0..NP {
+            vmovaps([sums + 32 * p], m);
         }
         zero(k);
         label(step);
-        lea(end, [k + 1024 * NP]);
+        lea(end, [k + 672 * NP]);
         cmp(end, x.len);
         ja(stored);
         lea(end, [i + 1056]);
         cmp(end, w.len);
         ja(done);
         for u in 0..4 {
-            for a in 0..2 * SETS * NP {
-                vxorpd(acc[a], acc[a], acc[a]);
+            note("the greatest exponent of a product of each row, and the cut");
+            for p in 0..NP {
+                vpxor(acc[p], acc[p], acc[p]);
             }
             for c in 0..8 {
-                note("a chunk of 4 values of the 8 rows, as f16s: the low bytes of each lane, then the high ones");
                 vmovdqu(m, [w + i + 264 * u + 32 * c]);
                 prefetcht0([w + i + 264 * u + 32 * c + 1024]);
-                vpunpcklbw(lo, m, m);
-                vpunpckhbw(hi, m, m);
-                vpsraw(lo, lo, 1);
-                vpand(lo, lo, [[0xbf80u16; 16]]);
-                vpsraw(hi, hi, 1);
-                vpand(hi, hi, [[0xbf80u16; 16]]);
-                for v in 0..4 {
-                    // Value `v` of the 4: the low lane of `lo`, of `hi`, then their high lanes.
-                    if v == 0 {
-                        vcvtph2ps(f, lo.xmm);
-                    } else if v == 1 {
-                        vcvtph2ps(f, hi.xmm);
-                    } else if v == 2 {
-                        vextracti128(dlo.xmm, lo, 1);
-                        vcvtph2ps(f, dlo.xmm);
-                    } else {
-                        vextracti128(dlo.xmm, hi, 1);
-                        vcvtph2ps(f, dlo.xmm);
+                vpsrlw(m, m, 3);
+                vpand(m, m, [[0x0fu8; 32]]);
+                vpsubusb(m, m, [[1u8; 32]]);
+                for p in 0..NP {
+                    vpbroadcastd(t, [x + k + 168 * (NP * u + p) + 128 + 4 * c]);
+                    vpshufb(
+                        t,
+                        t,
+                        [[
+                            0u8, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
+                            3, 3,
+                        ]],
+                    );
+                    vpaddb(t, t, m);
+                    vpmaxub(acc[p], acc[p], t);
+                }
+            }
+            for p in 0..NP {
+                vextracti128(t.xmm, acc[p], 1);
+                vpmaxub(t.xmm, t.xmm, acc[p].xmm);
+                vpsrldq(m.xmm, t.xmm, 8);
+                vpmaxub(t.xmm, t.xmm, m.xmm);
+                vpmovzxbd(t, t.xmm);
+                vpsubd(t, t, [[19u32; 8]]);
+                vpxor(m, m, m);
+                vpmaxsd(t, t, m);
+                vmovdqa([cuts + 32 * p], t);
+                vmovdqu(m, [[127u32 + 26; 8]]);
+                vpsubd(m, m, t);
+                vpslld(m, m, 23);
+                vmovdqa([units + 32 * p], m);
+            }
+            for h in 0..2 {
+                for p in 0..NP {
+                    vpxor(acc[p], acc[p], acc[p]);
+                }
+                for c in 4 * h..4 * h + 4 {
+                    note("a chunk of 4 values of the 8 rows, as f16s: the low bytes of each lane, then the high ones");
+                    vmovdqu(m, [w + i + 264 * u + 32 * c]);
+                    vpunpcklbw(lo, m, m);
+                    vpunpckhbw(hi, m, m);
+                    vpsraw(lo, lo, 1);
+                    vpand(lo, lo, [[0xbf80u16; 16]]);
+                    vpsraw(hi, hi, 1);
+                    vpand(hi, hi, [[0xbf80u16; 16]]);
+                    for v in 0..4 {
+                        // Value `v` of the 4: the low lane of `lo`, of `hi`, then their high lanes.
+                        if v == 0 {
+                            vcvtph2ps(f, lo.xmm);
+                        } else if v == 1 {
+                            vcvtph2ps(f, hi.xmm);
+                        } else if v == 2 {
+                            vextracti128(t.xmm, lo, 1);
+                            vcvtph2ps(f, t.xmm);
+                        } else {
+                            vextracti128(t.xmm, hi, 1);
+                            vcvtph2ps(f, t.xmm);
+                        }
+                        for p in 0..NP {
+                            vbroadcastss(t, [x + k + 168 * (NP * u + p) + 4 * (4 * c + v)]);
+                            vmulps(t, t, f);
+                            vmulps(t, t, [units + 32 * p]);
+                            vcvttps2dq(t, t);
+                            vpaddd(acc[p], acc[p], t);
+                        }
                     }
-                    vcvtps2pd(dlo, f.xmm);
-                    vextractf128(dhi.xmm, f, 1);
-                    vcvtps2pd(dhi, dhi.xmm);
-                    let value = 4 * c + v;
+                }
+                if h == 0 {
                     for p in 0..NP {
-                        let a = 2 * (p * SETS + value % SETS);
-                        vbroadcastsd(xb, [x + k + 256 * (NP * u + p) + 8 * value]);
-                        vfmadd231pd(acc[a], dlo, xb);
-                        vfmadd231pd(acc[a + 1], dhi, xb);
+                        vmovdqa([half + 32 * p], acc[p]);
                     }
                 }
             }
-            note("the rows' scales times 2^8, doubles, and each token's term, rounded once, onto its chain");
+            note("each token's sum of the block, a double, times 2^(c - 18) and the scales, cut to an f32");
             vpmovzxbq(lo, [w + i + 264 * u + 256]);
             vpmovzxbq(hi, [w + i + 264 * u + 260]);
-            vpaddq(lo, lo, [[1023u64 - 127 + 8; 4]]);
-            vpaddq(hi, hi, [[1023u64 - 127 + 8; 4]]);
-            vpsllq(lo, lo, 52);
-            vpsllq(hi, hi, 52);
+            vpaddq(lo, lo, [[1023u64 - 127 - 18; 4]]);
+            vpaddq(hi, hi, [[1023u64 - 127 - 18; 4]]);
             for p in 0..NP {
-                let a = 2 * p * SETS;
-                if SETS == 2 {
-                    vaddpd(acc[a], acc[a], acc[a + 2]);
-                    vaddpd(acc[a + 1], acc[a + 1], acc[a + 3]);
-                }
-                vmulpd(acc[a], acc[a], lo);
-                vmulpd(acc[a + 1], acc[a + 1], hi);
-                vcvtpd2ps(f.xmm, acc[a]);
-                vcvtpd2ps(dlo.xmm, acc[a + 1]);
-                vinsertf128(f, f, dlo.xmm, 1);
-                let chain = 32 * (2 * p + u / 2);
-                vaddps(f, f, [chains + chain]);
-                vmovaps([chains + chain], f);
+                vcvtdq2pd(dlo, acc[p].xmm);
+                vcvtdq2pd(t, [half + 32 * p]);
+                vaddpd(dlo, dlo, t);
+                vextracti128(t.xmm, acc[p], 1);
+                vcvtdq2pd(dhi, t.xmm);
+                vcvtdq2pd(t, [half + 32 * p + 16]);
+                vaddpd(dhi, dhi, t);
+                vbroadcastsd(f, [x + k + 168 * (NP * u + p) + 160]);
+                vmulpd(dlo, dlo, f);
+                vmulpd(dhi, dhi, f);
+                vpmovzxdq(t, [cuts + 32 * p]);
+                vpaddq(t, t, lo);
+                vpsllq(t, t, 52);
+                vmulpd(dlo, dlo, t);
+                vpmovzxdq(t, [cuts + 32 * p + 16]);
+                vpaddq(t, t, hi);
+                vpsllq(t, t, 52);
+                vmulpd(dhi, dhi, t);
+                vandpd(dlo, dlo, [[!0x1fff_ffffu64; 4]]);
+                vandpd(dhi, dhi, [[!0x1fff_ffffu64; 4]]);
+                vcvtpd2ps(dlo.xmm, dlo);
+                vcvtpd2ps(dhi.xmm, dhi);
+                vinsertf128(dlo, dlo, dhi.xmm, 1);
+                vaddps(dlo, dlo, [sums + 32 * p]);
+                vmovaps([sums + 32 * p], dlo);
             }
         }
         add(i, 1056);
-        add(k, 1024 * NP);
+        add(k, 672 * NP);
         jmp(step);
         label(stored);
         for p in 0..NP {
-            vmovaps(f, [chains + 64 * p]);
-            vaddps(f, f, [chains + 64 * p + 32]);
+            vmovaps(f, [sums + 32 * p]);
             vmovups([y + r * 4 + 32 * p], f);
         }
         add(r, 8 * NP);
@@ -188,7 +245,7 @@ mod tests {
     /// scales from 2^-27 to 2^27, the subnormal codes among them, and tokens of blocks of 2^-20 to 2^20, of 0 and of
     /// values in the octaves next to the scales' edges.
     #[test]
-    fn exact_rows_are_the_numerics_products() {
+    fn rows_are_the_numerics_products() {
         use ik_model::numerics;
         let (count, k) = (24, 2304);
         let codes: Vec<u8> = bytes(11, count * k).iter().map(|&c| if c & 0x7f == 0x7f { 0x7e } else { c }).collect();

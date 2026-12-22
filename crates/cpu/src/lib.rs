@@ -99,15 +99,9 @@ impl Format {
         match self {
             Format::Nvfp4 => {
                 assert!(scales.len() == np, "{} scales of {np} tokens", scales.len());
-                // Of as many rows at a time as 256 sums are: the sums wait on the stack.
-                let mut sums = [0i64; 256];
-                let laid = x.len() / (np * nvfp4::INPUT) * nvfp4::LAID;
-                for (i, y) in y.chunks_mut(256).enumerate() {
-                    let sums = &mut sums[..y.len()];
-                    nvfp4::rows(&w[(i * 256 / (8 * np) * laid).min(w.len())..], x, sums, np);
-                    for (k, (y, &sum)) in y.iter_mut().zip(sums.iter()).enumerate() {
-                        *y = nvfp4::value(sum, scales[k / 8 % np]);
-                    }
+                nvfp4::rows(w, x, y, np);
+                for (k, y) in y.iter_mut().enumerate() {
+                    *y = nvfp4::value(*y, scales[k / 8 % np]);
                 }
             }
             Format::Mxfp8 => mxfp8::rows(w, x, y, np),
