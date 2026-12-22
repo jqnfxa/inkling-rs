@@ -1259,19 +1259,18 @@ enum Cur {
     Ffn,
 }
 
-/// The part of `rows` rows of `size` floats from `at` on.
+/// The row of `size` floats at `at`.
 fn cur<'a>(
     stack: &'a Mem<Buffer<f32>>,
     ins: &'a Mem<Buffer<f32>>,
     ffn: &'a Mem<Buffer<f32>>,
     size: usize,
     at: Cur,
-    rows: usize,
 ) -> Read<'a, Buffer<f32>> {
     match at {
-        Cur::Stack(row) => stack.part(row * size..(row + rows) * size),
-        Cur::Ins(row) => ins.part(row * size..(row + rows) * size),
-        Cur::Ffn => ffn.part(..rows * size),
+        Cur::Stack(row) => stack.part(row * size..(row + 1) * size),
+        Cur::Ins(row) => ins.part(row * size..(row + 1) * size),
+        Cur::Ffn => ffn.part(..size),
     }
 }
 
@@ -1765,7 +1764,7 @@ impl Memory {
                 );
                 gpu.call(g, access, move |(bank, (mut msgs, mut inv))| {
                     let msg_q = &w.layers[ip].controllers.as_ref().ok_or("no controllers")?.msg_q;
-                    mix(k, s, &bank, msg_q, (&mut msgs, &mut inv), (n, eps), 4, (t, !alone))
+                    mix(k, s, &bank, msg_q, (&mut msgs, &mut inv), (n, eps), 4, (t, true))
                 });
             }
             // The attention's inputs.
@@ -1775,7 +1774,7 @@ impl Memory {
                 let outs = (m.ins_y.part_mut(..queries * tn), m.inv.part_mut(Inv::INS * t..(Inv::INS + queries) * t));
                 gpu.call(g, (m.stack.part(..s * tn), outs), move |(stack, (mut ins, mut inv))| {
                     let aq = &w.layers[ip].attn_q.as_ref().ok_or("no queries")?.0;
-                    mix(k, s, &stack, aq, (&mut ins, &mut inv), (n, eps), queries, (t, !alone))
+                    mix(k, s, &stack, aq, (&mut ins, &mut inv), (n, eps), queries, (t, true))
                 });
                 inputs = [0, 1, 2].map(|j| Input::Ins(j.min(queries - 1)));
             }
@@ -1784,19 +1783,8 @@ impl Memory {
                     Input::Ins(row) => Cur::Ins(row),
                     _ => Cur::Stack(v.x),
                 });
-                // Of tokens each alone, the three at once, where their inputs are one, or one row after another.
-                let step = match curs {
-                    [a, b, c] if a == b && b == c => Some(0),
-                    [Cur::Ins(a), Cur::Ins(b), Cur::Ins(c)] if b == a + 1 && c == b + 1 => Some(1),
-                    _ => None,
-                };
-                match step.filter(|_| alone) {
-                    Some(step) => m.control(g, given, gpu, ip, 0..3, curs[0], step, (t, alone)),
-                    None => {
-                        for (c, &cur) in curs.iter().enumerate() {
-                            m.control(g, given, gpu, ip, c..c + 1, cur, 0, (t, alone));
-                        }
-                    }
+                for (c, &cur) in curs.iter().enumerate() {
+                    m.control(g, given, gpu, ip, c, cur, t);
                 }
                 inputs = [0, 1, 2].map(Input::Ctl);
             }
@@ -2489,10 +2477,10 @@ impl Memory {
         let s = x + 1;
         let outs = (m.q_ffn.part_mut(..tn), m.inv.part_mut(Inv::FFN * t..(Inv::FFN + 1) * t));
         gpu.call(g, (m.stack.part(..s * tn), outs), move |(stack, (mut out, mut inv))| {
-            mix(k, s, &stack, &w.layers[ip].ffn_q, (&mut out, &mut inv), (n, eps), 1, (t, !alone))
+            mix(k, s, &stack, &w.layers[ip].ffn_q, (&mut out, &mut inv), (n, eps), 1, (t, true))
         });
         let src = if lp {
-            m.control(g, given, gpu, ip, 3..4, Cur::Ffn, 0, (t, alone));
+            m.control(g, given, gpu, ip, 3, Cur::Ffn, t);
             m.ctl.part(3 * tn..4 * tn)
         } else {
             m.q_ffn.part(..tn)
@@ -2933,10 +2921,9 @@ impl Memory {
         }
     }
 
-    /// Controllers `cs` of layer `ip`'s visit, of each of `t` tokens: each of its input and its message, into its row of
-    /// `ctl`. The input of the first is at `at`, and of each after it `step` rows on, 0 or 1; more than one are of
-    /// tokens `alone`, in one launch of the gates' products and one of the controllers. Tokens `alone` have each
-    /// token's gates as a token's, the token along x.
+    /// Controller `c` of layer `ip`'s visit, of each of `t` tokens: of its input, at `at`, and its message, into its row
+    /// of `ctl`. Its gates are of the input and the message normed, by the inverses of their rms, which `mix` wrote, or
+    /// `rms` of a row of the stack.
     #[allow(clippy::too_many_arguments)]
     fn control<'e>(
         &mut self,
@@ -2944,114 +2931,50 @@ impl Memory {
         given: &'e Given,
         gpu: QueuePlace<Gpu>,
         ip: usize,
-        cs: Range<usize>,
+        c: usize,
         at: Cur,
-        step: usize,
-        (t, alone): (usize, bool),
+        t: usize,
     ) {
         let (k, w) = (&given.kernels, &given.weights);
         let m = self;
         let (n, eps) = (given.hp.n_embd, given.hp.eps);
-        let tn = t * n;
-        let (first, count) = (cs.start, cs.len());
+        let (tn, row) = (t * n, c * t * n..(c + 1) * t * n);
         // A controller's words of its down product, and of its forget and gain rows.
         let (downs, fgs) = (GATES * n, n * GATES);
-        let ins = if step == 0 { 1 } else { count };
-        // The gates of each token's input and message, each normed: of a token in one product, which norms them; of a
-        // batch, by the inverses of their rms, which `mix` wrote, or `rms` of a row of the stack.
-        let src = cur(&m.stack, &m.ins_y, &m.q_ffn, tn, at, ins);
-        if alone {
-            let access = (src, m.msgs.part(first * tn..(first + count) * tn), m.gates.part_mut(..t * count * GATES));
-            gpu.call(g, access, move |(x, msg, mut y)| -> Done {
-                let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
-                let down = c.down.w.part(first * downs..(first + count) * downs)?;
-                let quads = (n / 8) as u32;
-                let block = Grid::of([t, GATES / 4, count], [32 * (2 * n).div_ceil(256).min(16), 1, 1]);
-                let [rows, zx, zx2, xs, xs2] = [GATES, step * tn / 8, tn / 8, ins * tn / 8, count * tn / 8];
-                Ok(k.dense.gemv::<4, 2>(
-                    block,
-                    &down,
-                    &x,
-                    &msg,
-                    &w.ones,
-                    &mut y,
-                    rows,
-                    quads,
-                    eps,
-                    zx,
-                    zx2,
-                    xs,
-                    xs2,
-                    count,
-                    ONE,
-                    ONE,
-                    0,
-                    quads,
-                    quads,
-                    quads,
-                    count * rows,
-                    t,
-                )?)
+        let inv = match at {
+            Cur::Ins(row) => Inv::INS + row,
+            Cur::Ffn => Inv::FFN,
+            Cur::Stack(_) => Inv::INS,
+        };
+        if let Cur::Stack(_) = at {
+            let access = (cur(&m.stack, &m.ins_y, &m.q_ffn, tn, at), m.inv.part_mut(inv * t..(inv + 1) * t));
+            gpu.call(g, access, move |(x, mut inv)| -> Done {
+                Ok(k.vector.rms(Grid::of([1, 1, t], [256, 1, 1]), &x, &mut inv, n / 4, t, eps)?)
             });
-        } else {
-            let row = match at {
-                Cur::Ins(row) => Inv::INS + row,
-                Cur::Ffn => Inv::FFN,
-                Cur::Stack(_) => Inv::INS,
-            };
-            if let Cur::Stack(_) = at {
-                gpu.call(g, (src, m.inv.part_mut(row * t..(row + 1) * t)), move |(x, mut inv)| -> Done {
-                    Ok(k.vector.rms(Grid::of([1, 1, t], [256, 1, 1]), &x, &mut inv, n / 4, t, eps)?)
-                });
-            }
-            let (src, msg) =
-                (cur(&m.stack, &m.ins_y, &m.q_ffn, tn, at, ins), m.msgs.part(first * tn..(first + 1) * tn));
-            let invs =
-                (m.inv.part(row * t..(row + 1) * t), m.inv.part((Inv::MSGS + first) * t..(Inv::MSGS + first + 1) * t));
-            gpu.call(
-                g,
-                ((src, msg), invs, m.gates.part_mut(..t * GATES)),
-                move |((x, msg), (ix, im), mut y)| -> Done {
-                    let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
-                    let down = c.down.w.part(first * downs..(first + 1) * downs)?;
-                    let grid = Grid::of([1, t.div_ceil(32), 1], [4, 8, 8]);
-                    Ok(k.vector.gates::<8>(grid, &down, &x, &msg, &ix, &im, &mut y, GATES / 4, n / 8, t)?)
-                },
-            );
-        }
-        if !alone {
-            // A batch's controller, of its sums of forget's and gain's rows times each token's gates, on the tensor
-            // cores, of each 8 channels whole.
-            let access = (
-                (cur(&m.stack, &m.ins_y, &m.q_ffn, tn, at, ins), m.msgs.part(first * tn..(first + 1) * tn)),
-                m.gates.part(..t * GATES),
-                m.ctl.part_mut(first * tn..(first + 1) * tn),
-            );
-            gpu.call(g, access, move |((cur, msg), gates, mut out)| -> Done {
-                if !n.is_multiple_of(8) {
-                    return Err(format!("a controller of {n} channels, not of 8 each").into());
-                }
-                let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
-                let fg = c.fg.part(first * fgs..(first + 1) * fgs)?;
-                let g = Grid::of([n.div_ceil(64), t.div_ceil(16), 1], [4, 8, 1]);
-                Ok(k.vector.control_batch(g, &cur, &msg, &gates, &fg, &mut out, n / 4, t)?)
-            });
-            return;
         }
         let access = (
-            cur(&m.stack, &m.ins_y, &m.q_ffn, tn, at, ins),
-            m.msgs.part(first * tn..(first + count) * tn),
-            m.gates.part(..t * count * GATES),
-            m.ctl.part_mut(first * tn..(first + count) * tn),
+            (cur(&m.stack, &m.ins_y, &m.q_ffn, tn, at), m.msgs.part(row.clone())),
+            (m.inv.part(inv * t..(inv + 1) * t), m.inv.part((Inv::MSGS + c) * t..(Inv::MSGS + c + 1) * t)),
+            m.gates.part_mut(..t * GATES),
         );
-        // The tokens along y and the controllers along z, each its own input and rows of `fg`.
-        let (cs, fs) = (step * tn, fgs / 4);
-        gpu.call(g, access, move |(cur, msg, gates, mut out)| -> Done {
-            let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
-            let fg = c.fg.part(first * fgs..(first + count) * fgs)?;
-            // Blocks of 64, so that a controller's rows of `fg` are read by 36 SMs rather than 9.
-            let g = Grid::of([n.div_ceil(64), t, count], [64, 1, 1]);
-            Ok(k.vector.control(g, &cur, &msg, &gates, &fg, &mut out, n, t, count, cs, fs)?)
+        gpu.call(g, access, move |((x, msg), (ix, im), mut y)| -> Done {
+            let of = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
+            let down = of.down.w.part(c * downs..(c + 1) * downs)?;
+            let grid = Grid::of([1, t.div_ceil(32), 1], [4, 8, 8]);
+            Ok(k.vector.gates::<8>(grid, &down, &x, &msg, &ix, &im, &mut y, GATES / 4, n / 8, t)?)
+        });
+        let access = (
+            (cur(&m.stack, &m.ins_y, &m.q_ffn, tn, at), m.msgs.part(row.clone())),
+            m.gates.part(..t * GATES),
+            m.ctl.part_mut(row),
+        );
+        gpu.call(g, access, move |((cur, msg), gates, mut out)| -> Done {
+            if !n.is_multiple_of(8) {
+                return Err(format!("a controller of {n} channels, not of 8 each").into());
+            }
+            let fg = w.layers[ip].controllers.as_ref().ok_or("no controllers")?.fg.part(c * fgs..(c + 1) * fgs)?;
+            let g = Grid::of([n.div_ceil(64), t.div_ceil(16), 1], [4, 8, 1]);
+            Ok(k.vector.control_batch(g, &cur, &msg, &gates, &fg, &mut out, n / 4, t)?)
         });
     }
 }
