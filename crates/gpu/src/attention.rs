@@ -933,8 +933,8 @@ pub mod kernels {
                 }
                 // A node has `blocks` of them, and each of the first `more` nodes one more.
                 setp.lt.u32(inside, node, more);
-                selp.u32(f, 1, 0, inside);
-                add.u32(f, f, blocks);
+                add.u32(f, blocks, 1);
+                selp.u32(f, f, blocks, inside);
                 setp.ge.u32(past, b, f);
                 if past {
                     bra(node_done);

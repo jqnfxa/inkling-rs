@@ -351,8 +351,8 @@ pub mod kernels {
 
     /// The gates of controllers `k = ctaid.z`, as many as the grid is deep: `y[k][t][r]`, row `r` of the controller's
     /// `w[k]` times token `t`'s two inputs, each normed, `x[t] rs[t]` and `x2[k][t] rs2[k][t]`, for `r < rows = 4 quads`
-    /// and `t < tokens`; and `x[k][t] rs[k][t]`, where `x` has more than
-    /// `tokens` rows, `held` of them. `w` is BF16 `[rows][2 runs]` runs of 8 of each,
+    /// and `t < tokens`; a controller's rows of `x` and `rs` are `apart` rows on from
+    /// the one before's, 0 where all have the same. `w` is BF16 `[rows][2 runs]` runs of 8 of each,
     /// as words of two values, those of `x` and then those of `x2`; `x` and `x2` are f32 `[tokens][runs]` runs of 8, and
     /// `rs` and `rs2` `[tokens]` the inverses of their rms, which [`mix`] writes. `mma` takes each value times its
     /// token's inverse, rounded to the nearest BF16, as of the input normed, and sums in f32: warp z of the 8 along z of
@@ -370,7 +370,7 @@ pub mod kernels {
         quads: u32,
         runs: u32,
         tokens: u32,
-        held: u32,
+        apart: u32,
     ) {
         let (c, g, e, row, t, total, rows, nbx, nby): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
         let (tile, past, inside, z, nz): (u32, pred, pred, u32, u32);
@@ -399,17 +399,16 @@ pub mod kernels {
         shl.b32(all, runs, 1);
         // The controller, and the first of its tokens in `x`, and in all else.
         let (k, count, kx, kt): (u32, u32, u32, u32);
-        let each: pred;
         mov.u32(k, ctaid.z);
         mov.u32(count, nctaid.z);
         mul.lo.u32(kt, k, tokens);
-        setp.gt.u32(each, held, tokens);
-        selp.u32(kx, kt, 0, each);
+        mul.lo.u32(kx, k, apart);
         mul.lo.u32(total, rows, all);
         mul.lo.u32(total, total, count);
-        mul.lo.u32(total_x, held, xruns);
-        mul.lo.u32(total_x2, tokens, xruns);
-        mul.lo.u32(total_x2, total_x2, count);
+        add.u32(total_x, kx, tokens);
+        mul.lo.u32(total_x, total_x, xruns);
+        add.u32(total_x2, kt, tokens);
+        mul.lo.u32(total_x2, total_x2, xruns);
         // Warp z's first run is 4 z of every 4 nz.
         let cz: u32;
         mad.lo.u32(cz, z, 4, c);
@@ -571,7 +570,7 @@ pub mod kernels {
         label(stored);
     }
 
-    /// [`gates`] of tokens each alone, 8 at most, before the warps' sums are added: `y[k][t][z][r]`, the sum of warp z of
+    /// [`gates`] of tokens each alone, 8 at most, before the warps' sums are added: `y[k][z][t][r]`, the sum of warp z of
     /// 8, bit for bit, which [`control`] adds in order. Inputs of 2304 floats at most: of more, none. A block is of a
     /// tile of 16 rows, `ctaid.x`, a sum, `ctaid.y`, and a controller, `ctaid.z`, and two warps, one for `x` and one for
     /// `x2`, which goes on from the first's sums. Each loads all its terms at once, 9 runs of 8 of each of its lanes' two
@@ -586,9 +585,9 @@ pub mod kernels {
         quads: u32,
         runs: u32,
         tokens: u32,
-        held: u32,
+        apart: u32,
     ) {
-        let hand: shared<[f32; 128], 16>;
+        let hand: shared<[f32; 256], 16>;
         let (c, g, u, tile, z, k, count, e, run, kx, kt, total, total_x, total_x2, all, slot): (
             u32,
             u32,
@@ -607,7 +606,7 @@ pub mod kernels {
             u32,
             u32,
         );
-        let (past, inside, second, kin, each): (pred, pred, pred, pred, pred);
+        let (past, inside, second, kin, first, own): (pred, pred, pred, pred, pred, pred);
         let at: u64;
         mov.u32(c, tid.x);
         mov.u32(g, tid.y);
@@ -630,15 +629,15 @@ pub mod kernels {
         }
         setp.ne.u32(second, u, 0);
         mul.lo.u32(kt, k, tokens);
-        setp.gt.u32(each, held, tokens);
-        selp.u32(kx, kt, 0, each);
+        mul.lo.u32(kx, k, apart);
         shl.b32(all, runs, 1);
         mul.lo.u32(total, quads, 4);
         mul.lo.u32(total, total, all);
         mul.lo.u32(total, total, count);
-        mul.lo.u32(total_x, held, all);
-        mul.lo.u32(total_x2, tokens, all);
-        mul.lo.u32(total_x2, total_x2, count);
+        add.u32(total_x, kx, tokens);
+        mul.lo.u32(total_x, total_x, all);
+        add.u32(total_x2, kt, tokens);
+        mul.lo.u32(total_x2, total_x2, all);
         // The warp's terms, of round r: words 0 and 1, of rows g and g + 8, of its lanes' runs of `w`, then words 2 and
         // 3, and so of the token's, times its inverse.
         let (a, v): ([bf16x2; 72], [f32; 72]);
@@ -648,27 +647,36 @@ pub mod kernels {
             cvt.rn.bf16x2.f32(a[i], 0.0, 0.0);
             mov.f32(v[i], 0.0);
         }
-        setp.lt.u32(inside, g, tokens);
-        setp.eq.and.u32(kin, u, 0, inside);
+        let scale2: f32;
+        mov.f32(scale2, 0.0);
+        add.u32(run, kx, tokens);
         add.u32(e, kx, g);
+        setp.lt.u32(kin, e, run);
         mad.wide.u32(at, e, 4, rs);
         if kin {
             ld.global.nc.f32(scale, [at]);
         }
-        setp.eq.and.u32(kin, u, 1, inside);
+        add.u32(run, kt, tokens);
         add.u32(e, kt, g);
+        setp.lt.u32(kin, e, run);
         mad.wide.u32(at, e, 4, rs2);
         if kin {
-            ld.global.nc.f32(scale, [at]);
+            ld.global.nc.f32(scale2, [at]);
         }
+        selp.f32(scale, scale2, scale, second);
         let col: u32;
-        selp.u32(col, runs, 0, second);
+        mul.lo.u32(col, u, runs);
         for r in 0..9 {
             // The lane's run of the round, of each of the two halves of a row.
             mad.lo.u32(run, z, 4, c);
             add.u32(run, run, (32 * r) as u32);
+            // A lane whose run is past the row's last, or of a token past the batch, or whose warp is for the other
+            // input, takes the index past the memory's last instead, so that one compare keeps out all.
+            setp.lt.u32(kin, run, runs);
+            setp.lt.and.u32(own, g, tokens, kin);
+            setp.eq.and.u32(first, u, 0, own);
+            setp.eq.and.u32(own, u, 1, own);
             for h in 0..2 {
-                setp.lt.u32(kin, run, runs);
                 mul.lo.u32(e, quads, 4);
                 mul.lo.u32(e, e, k);
                 mad.lo.u32(e, tile, 16, e);
@@ -676,32 +684,31 @@ pub mod kernels {
                 add.u32(e, e, (8 * h) as u32);
                 mad.lo.u32(e, e, all, col);
                 add.u32(e, e, run);
-                setp.lt.and.u32(kin, e, total, kin);
+                selp.u32(e, e, total, kin);
+                setp.lt.u32(inside, e, total);
                 mad.wide.u32(at, e, 16, w);
-                if kin {
+                if inside {
                     ld.global.nc.v4.b32((a[8 * r + h], a[8 * r + 2 + h], a[8 * r + 4 + h], a[8 * r + 6 + h]), [at]);
                 }
             }
             for p in 0..2 {
                 let o = 8 * r + 4 * p;
-                let own: pred;
-                setp.lt.and.u32(own, run, runs, inside);
-                setp.eq.and.u32(kin, u, 0, own);
                 add.u32(e, kx, g);
                 mad.lo.u32(e, e, runs, run);
                 mad.lo.u32(e, e, 2, p as u32);
-                setp.lt.and.u32(kin, e, total_x, kin);
+                selp.u32(e, e, total_x, first);
+                setp.lt.u32(inside, e, total_x);
                 mad.wide.u32(at, e, 16, x);
-                if kin {
+                if inside {
                     ld.global.nc.v4.f32((v[o], v[o + 1], v[o + 2], v[o + 3]), [at]);
                 }
-                setp.eq.and.u32(kin, u, 1, own);
                 add.u32(e, kt, g);
                 mad.lo.u32(e, e, runs, run);
                 mad.lo.u32(e, e, 2, p as u32);
-                setp.lt.and.u32(kin, e, total_x2, kin);
+                selp.u32(e, e, total_x2, own);
+                setp.lt.u32(inside, e, total_x2);
                 mad.wide.u32(at, e, 16, x2);
-                if kin {
+                if inside {
                     ld.global.nc.v4.f32((v[o], v[o + 1], v[o + 2], v[o + 3]), [at]);
                 }
             }
@@ -716,19 +723,15 @@ pub mod kernels {
         for i in 0..4 {
             mov.f32(acc[i], 0.0);
         }
+        // Both warps sum their own terms, and then onto the first's sums, of which the second's are the block's: a way
+        // of each warp's own would part them.
         mov.u32(slot, hand);
         mad.lo.u32(slot, g, 64, slot);
         mad.lo.u32(slot, c, 16, slot);
-        if second {
-            bra(handed);
-        }
         chain(acc, a, b);
-        st.shared.v4.f32([slot], (acc[0], acc[1], acc[2], acc[3]));
-        label(handed);
+        mad.lo.u32(e, u, 512, slot);
+        st.shared.v4.f32([e], (acc[0], acc[1], acc[2], acc[3]));
         bar.sync(0);
-        if !second {
-            bra(done);
-        }
         ld.shared.v4.f32((acc[0], acc[1], acc[2], acc[3]), [slot]);
         chain(acc, a, b);
         // Lane `c + 4 g` has rows g and g + 8 of the tile, `acc[2 h + p]`, of tokens 2c + p. It takes rows 4c + i of
@@ -755,6 +758,14 @@ pub mod kernels {
             selp.f32(hi, parts[3], parts[2], odd);
             selp.f32(out[i], hi, lo, upper);
         }
+        setp.lt.u32(past, u, 1);
+        if past {
+            bra(done);
+        }
+        setp.gt.u32(past, u, 1);
+        if past {
+            bra(done);
+        }
         mad.lo.u32(run, tile, 4, c);
         setp.ge.u32(past, run, quads);
         if past {
@@ -764,8 +775,8 @@ pub mod kernels {
         if past {
             bra(done);
         }
-        add.u32(e, kt, g);
-        mad.lo.u32(e, e, 8, z);
+        mad.lo.u32(e, k, 8, z);
+        mad.lo.u32(e, e, tokens, g);
         mad.lo.u32(e, e, quads, run);
         mad.wide.u32(at, e, 16, y);
         st.global.v4.f32([at], (out[0], out[1], out[2], out[3]));
@@ -916,9 +927,9 @@ pub mod kernels {
     /// Controllers `k = ctaid.z`, as many as the grid is deep, of each of `tokens`: `out = cur - tanh(f) cur + tanh(m)
     /// msg` of each of the `n = 4 quads` channels, where `f` and `m` are the channel's rows of the controller's `fg`,
     /// BF16 `[2][n][64]`, forget's then gain's, times the token's 64 gates, as BF16, on the tensor cores. A gate is the
-    /// sum of the `C` of `gates` in order, `[k][tokens][C][64]`: one of [`gates`], 8 of [`gates_alone`]. `msg` and `out`
-    /// are `[k][tokens][n]`, and `cur` `[tokens][n]`, or as they are where it has more than `tokens` rows, `held` of
-    /// them. A block is a warp, `[4][8]`, lane `q + 4 g` of `tid.x = q` and `tid.y = g`, whose 16 tokens, `16 ctaid.y`
+    /// sum of the `C` of `gates` in order, `[k][C][tokens][64]`: one of [`gates`], 8 of [`gates_alone`]. `msg` and `out`
+    /// are `[k][tokens][n]`, and a controller's rows of `cur` are `apart` rows on from the one before's, 0 where all have
+    /// the same. A block is a warp, `[4][8]`, lane `q + 4 g` of `tid.x = q` and `tid.y = g`, whose 16 tokens, `16 ctaid.y`
     /// on, are the rows of `mma`'s tiles, and whose `N` tiles of 8 channels each, the columns, are tiles `ctaid.x` and
     /// each a grid's width of them after: of each, `mma`'s products of forget's and of gain's rows, then the controller
     /// of each of its lane's pairs of a token and 2 channels. The products take the 64 gates in an order of their own,
@@ -938,7 +949,7 @@ pub mod kernels {
         out: *mut f32,
         quads: u32,
         tokens: u32,
-        held: u32,
+        apart: u32,
     ) {
         let (g, q, ch, e, end, tile, size, n, pairs, bx, nbx): (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
         let at: u64;
@@ -950,13 +961,10 @@ pub mod kernels {
         mov.u32(bx, ctaid.x);
         mov.u32(nbx, nctaid.x);
         // The controller; the first of its tokens in `cur`, and in all else; and the rows of `fg` before its own.
-        let (k, count, kx, kt, kf): (u32, u32, u32, u32, u32);
-        let each: pred;
+        let (k, kx, kt, kf): (u32, u32, u32, u32);
         mov.u32(k, ctaid.z);
-        mov.u32(count, nctaid.z);
         mul.lo.u32(kt, k, tokens);
-        setp.gt.u32(each, held, tokens);
-        selp.u32(kx, kt, 0, each);
+        mul.lo.u32(kx, k, apart);
         mul.lo.u32(kf, k, n);
         shl.b32(kf, kf, 1);
         // Tokens `16 ctaid.y + g` and 8 after, of a block of [4][8]: rows g and g + 8, and whether each is of the
@@ -982,8 +990,8 @@ pub mod kernels {
             for p in 0..C {
                 for s in 0..4 {
                     let i = 16 * p + 4 * s;
-                    add.u32(e, kt, rows[w]);
-                    mad.lo.u32(e, e, C as u32, p as u32);
+                    mad.lo.u32(e, k, C as u32, p as u32);
+                    mad.lo.u32(e, e, tokens, rows[w]);
                     mad.lo.u32(e, e, 16, s as u32);
                     mad.lo.u32(e, q, 4, e);
                     mad.wide.u32(at, e, 16, gates);
@@ -1004,12 +1012,13 @@ pub mod kernels {
         // channels, `ys[16 w + 2 nt + j]` of row g + 8w, tile nt and its channel `2q + j`, of each row in turn, then
         // each tile, as the stores take them. A tile's loads are under guards, not past a jump, so that those of the
         // tiles after it start before its products: of the rows of `fg`, none past the channels, and of `cur` and
-        // `msg`, none past the batch's `tokens * pairs` pairs.
+        // `msg`, none past the controller's `tokens * pairs` pairs.
         let (ys, total, col, first, wx): ([f32; 4 * N], u32, u32, u32, u32);
         let total_x: u32;
-        mul.lo.u32(total, tokens, pairs);
-        mul.lo.u32(total, total, count);
-        mul.lo.u32(total_x, held, pairs);
+        add.u32(total, kt, tokens);
+        mul.lo.u32(total, total, pairs);
+        add.u32(total_x, kx, tokens);
+        mul.lo.u32(total_x, total_x, pairs);
         mad.lo.u32(first, bx, 4, q);
         shl.b32(wx, nbx, 2);
         for nt in 0..N {
@@ -1050,19 +1059,17 @@ pub mod kernels {
             mad.lo.u32(col, wx, nt as u32, first);
             for w in 0..2 {
                 let (ac, am): (u64, u64);
-                // Of a token of the batch, not of the next controller's.
-                let (has, own): (pred, pred);
-                setp.lt.and.u32(own, col, pairs, inside[w]);
+                let has: pred;
                 add.u32(e, kx, rows[w]);
                 mad.lo.u32(e, e, pairs, col);
-                setp.lt.and.u32(has, e, total_x, own);
+                setp.lt.u32(has, e, total_x);
                 mad.wide.u32(ac, e, 8, cur);
                 if has {
                     ld.global.nc.v2.f32((x[2 * w], x[2 * w + 1]), [ac]);
                 }
                 add.u32(e, kt, rows[w]);
                 mad.lo.u32(e, e, pairs, col);
-                setp.lt.and.u32(has, e, total, own);
+                setp.lt.u32(has, e, total);
                 mad.wide.u32(am, e, 8, msg);
                 if has {
                     ld.global.nc.v2.f32((v[2 * w], v[2 * w + 1]), [am]);
@@ -1135,15 +1142,15 @@ pub mod kernels {
         mad.lo.u32(e, e, pairs, col);
         mad.wide.u32(at, e, 8, out);
         st.global.v2.f32([at], (ys[0], ys[1]));
-        for i in 0..4 * N - 2 {
+        for i in 0..2 * N - 2 {
             mov.f32(ys[i], ys[i + 2]);
         }
         add.u32(col, col, wx);
         add.u32(mr, mr, 1);
         bra(each_tile);
         label(tiles_stored);
-        for i in 0..16 {
-            mov.f32(ys[i], ys[i + 16]);
+        for i in 0..2 * N {
+            mov.f32(ys[i], ys[i + 2 * N]);
         }
         add.u32(tok, tok, size);
         add.u32(nr, nr, 1);
@@ -2116,95 +2123,154 @@ mod tests {
         assert_eq!(x.read().unwrap(), want);
     }
 
-    /// `control_batch` of 70 tokens of 136 channels, a block's 64 tokens and 6 of the next, and 2 blocks' 64 channels
-    /// and 8 of a third, of gates and rows of `fg` whose sums are from -6 to 6: `cur - tanh(f) cur + tanh(g) msg` of
-    /// each within 2e-5 of the greater of its terms, of f64's of the BF16 gates and rows. It runs where a GPU is.
+    /// The nearest BF16 to `v`, of ties the even.
+    fn bf16(v: f32) -> f32 {
+        f32::from_bits(v.to_bits().wrapping_add(0x7fff + ((v.to_bits() >> 16) & 1)) & 0xffff_0000)
+    }
+
+    /// Value `i` of a pattern of values under `a` in magnitude.
+    fn value(i: usize, a: f32) -> f32 {
+        ((i * 7919 % 1000) as f32 / 500.0 - 1.0) * a
+    }
+
+    /// `rows`, BF16 values, as words of two.
+    fn words(rows: &[f32]) -> Vec<u32> {
+        rows.as_chunks::<2>().0.iter().map(|[l, h]| (l.to_bits() >> 16) | (h.to_bits() & 0xffff_0000)).collect()
+    }
+
+    /// `control` of 2 controllers, each of its own input, of 70 tokens of 136 channels, a block's 64 tokens and 6 of
+    /// the next, and 2 blocks' 64 channels and 8 of a third, of gates and rows of `fg` whose sums are from -6 to 6:
+    /// `cur - tanh(f) cur + tanh(g) msg` of each within 2e-5 of the greater of its terms, of f64's of the BF16 gates
+    /// and rows. It runs where a GPU is.
     #[test]
-    fn control_batch_makes_each_channel_of_its_gates() {
+    fn control_makes_each_channel_of_its_gates() {
         let Ok(cuda) = Cuda::new() else {
             eprintln!("no GPU: the kernel is not run");
             return;
         };
         let k = Kernels::load(&cuda).unwrap();
-        let (tokens, n) = (70usize, 136usize);
-        let value = |i: usize, a: f32| ((i * 7919 % 1000) as f32 / 500.0 - 1.0) * a;
-        let bf16 = |v: f32| f32::from_bits(v.to_bits().wrapping_add(0x7fff + ((v.to_bits() >> 16) & 1)) & 0xffff_0000);
-        let cur: Vec<f32> = (0..tokens * n).map(|i| value(i, 3.0)).collect();
-        let msg: Vec<f32> = (0..tokens * n).map(|i| value(i + 13, 2.0)).collect();
-        let gates: Vec<f32> = (0..tokens * 64).map(|i| value(i + 29, 0.75)).collect();
-        let rows: Vec<f32> = (0..2 * n * 64).map(|i| bf16(value(i + 31, 0.25))).collect();
-        let words: Vec<u32> =
-            rows.as_chunks::<2>().0.iter().map(|[l, h]| (l.to_bits() >> 16) | (h.to_bits() & 0xffff_0000)).collect();
+        let (count, tokens, n) = (2usize, 70usize, 136usize);
+        let cur: Vec<f32> = (0..count * tokens * n).map(|i| value(i, 3.0)).collect();
+        let msg: Vec<f32> = (0..count * tokens * n).map(|i| value(i + 13, 2.0)).collect();
+        let gates: Vec<f32> = (0..count * tokens * 64).map(|i| value(i + 29, 0.75)).collect();
+        let rows: Vec<f32> = (0..count * 2 * n * 64).map(|i| bf16(value(i + 31, 0.25))).collect();
         let (cb, mb) = (cuda.upload(&cur).unwrap(), cuda.upload(&msg).unwrap());
-        let (gb, fb) = (cuda.upload(&gates).unwrap(), cuda.upload(&words).unwrap());
-        let mut out = cuda.upload(&vec![f32::NAN; tokens * n]).unwrap();
-        let grid = Grid::of([n.div_ceil(64), tokens.div_ceil(16), 1], [4, 8, 1]);
-        k.control_batch(grid, &cb, &mb, &gb, &fb, &mut out, (n / 4) as u32, tokens as u32).unwrap();
+        let (gb, fb) = (cuda.upload(&gates).unwrap(), cuda.upload(&words(&rows)).unwrap());
+        let mut out = cuda.upload(&vec![f32::NAN; count * tokens * n]).unwrap();
+        let grid = Grid::of([n.div_ceil(64), tokens.div_ceil(16), count], [4, 8, 1]);
+        let of = [n / 4, tokens, tokens].map(|x| x as u32);
+        k.control::<1, 8>(grid, &cb, &mb, &gb, &fb, &mut out, of[0], of[1], of[2]).unwrap();
         let out = out.read().unwrap();
-        for t in 0..tokens {
+        for (c, t) in (0..count * tokens).map(|t| (t / tokens, t)) {
             let sum = |r: usize| -> f64 {
-                (0..64).map(|j| f64::from(rows[r * 64 + j]) * f64::from(bf16(gates[t * 64 + j]))).sum()
+                let row = &rows[(c * 2 * n + r) * 64..][..64];
+                row.iter().zip(&gates[t * 64..]).map(|(&w, &g)| f64::from(w) * f64::from(bf16(g))).sum()
             };
             for i in 0..n {
                 let (x, v) = (f64::from(cur[t * n + i]), f64::from(msg[t * n + i]));
                 let (f, g) = (sum(i).tanh(), sum(n + i).tanh());
                 let want = x - f * x + g * v;
                 let got = f64::from(out[t * n + i]);
-                assert!(
-                    (got - want).abs() <= 2e-5 * x.abs().max(v.abs()).max(1.0),
-                    "token {t}, channel {i}: {got} {want}"
-                );
+                let most = x.abs().max(v.abs()).max(1.0);
+                assert!((got - want).abs() <= 2e-5 * most, "controller {c}, row {t}, channel {i}: {got} {want}");
             }
         }
     }
 
-    /// `rms` of 70 tokens of two inputs of 136 channels, then `gates` of 64 rows of their 2 halves of 17 runs, no
-    /// multiple of 4, and of tokens past a block's: the inverses within 1e-6 of f64's of their rms, and each gate
-    /// within 1e-5 of the greater of the f64 sum of its terms' magnitudes and 1, each term a BF16 value of the row
-    /// times its token's value times the inverse, rounded to the nearest BF16. It runs where a GPU is.
+    /// `gates` of 2 controllers of one input, of 70 tokens, past a block's, of 64 rows of the 2 halves of 17 runs, no
+    /// multiple of 4: each gate within 1e-5 of the greater of the f64 sum of its terms' magnitudes and 1, each term a
+    /// BF16 value of the row times its token's value times the inverse, rounded to the nearest BF16. It runs where a
+    /// GPU is.
     #[test]
     fn gates_multiply_each_input_normed() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: the kernel is not run");
+            return;
+        };
+        let k = Kernels::load(&cuda).unwrap();
+        let (count, tokens, n) = (2usize, 70usize, 136usize);
+        let x: Vec<f32> = (0..tokens * n).map(|i| value(i, 3.0)).collect();
+        let x2: Vec<f32> = (0..count * tokens * n).map(|i| value(i + 13, 2.0)).collect();
+        let rows: Vec<f32> = (0..count * 64 * 2 * n).map(|i| bf16(value(i + 31, 0.25))).collect();
+        let rs: Vec<f32> = (0..tokens).map(|i| 0.5 + value(i + 3, 0.125)).collect();
+        let rs2: Vec<f32> = (0..count * tokens).map(|i| 0.75 + value(i + 7, 0.25)).collect();
+        let [xb, x2b, rb, r2b] = [&x, &x2, &rs, &rs2].map(|v| cuda.upload(v).unwrap());
+        let wb = cuda.upload(&words(&rows)).unwrap();
+        let mut y = cuda.upload(&vec![f32::NAN; count * tokens * 64]).unwrap();
+        let grid = Grid::of([1, tokens.div_ceil(32), count], [4, 8, 8]);
+        k.gates(grid, &wb, &xb, &x2b, &rb, &r2b, &mut y, 16, (n / 8) as u32, tokens as u32, 0).unwrap();
+        let y = y.read().unwrap();
+        for (c, row) in (0..count * tokens).map(|t| (t / tokens, t)) {
+            let t = row % tokens;
+            for r in 0..64 {
+                let terms = (0..2 * n).map(|j| {
+                    let v = match j < n {
+                        true => bf16(x[t * n + j] * rs[t]),
+                        false => bf16(x2[row * n + j - n] * rs2[row]),
+                    };
+                    f64::from(rows[(c * 64 + r) * 2 * n + j]) * f64::from(v)
+                });
+                let (want, most) = terms.fold((0.0, 0.0), |(s, m), v: f64| (s + v, m + v.abs()));
+                let got = f64::from(y[row * 64 + r]);
+                let near = 1e-5 * f64::max(most, 1.0);
+                assert!((got - want).abs() <= near, "controller {c}, token {t}, row {r}: {got} {want}");
+            }
+        }
+    }
+
+    /// `gates_alone` and `control::<8, 1>` of tokens each alone give what `gates` and `control::<1, 8>` give of their
+    /// batch, bit for bit: of 3 controllers, of one input and of one each, of 1, 3 and 8 tokens of a batch of 12, of
+    /// rows of 2304 floats, the most, and of 136, whose runs are no multiple of 4. It runs where a GPU is.
+    #[test]
+    fn tokens_each_alone_have_the_controllers_of_their_batch() {
         let Ok(cuda) = Cuda::new() else {
             eprintln!("no GPU: the kernels are not run");
             return;
         };
         let k = Kernels::load(&cuda).unwrap();
-        let (tokens, n, eps) = (70usize, 136usize, 1e-6f32);
-        let value = |i: usize, a: f32| ((i * 7919 % 1000) as f32 / 500.0 - 1.0) * a;
-        let bf16 = |v: f32| f32::from_bits(v.to_bits().wrapping_add(0x7fff + ((v.to_bits() >> 16) & 1)) & 0xffff_0000);
-        let x: Vec<f32> = (0..tokens * n).map(|i| value(i, 3.0)).collect();
-        let x2: Vec<f32> = (0..tokens * n).map(|i| value(i + 13, 2.0)).collect();
-        let rows: Vec<f32> = (0..64 * 2 * n).map(|i| bf16(value(i + 31, 0.25))).collect();
-        let words: Vec<u32> =
-            rows.as_chunks::<2>().0.iter().map(|[l, h]| (l.to_bits() >> 16) | (h.to_bits() & 0xffff_0000)).collect();
-        let (xb, x2b, wb) = (cuda.upload(&x).unwrap(), cuda.upload(&x2).unwrap(), cuda.upload(&words).unwrap());
-        let mut inv = [0, 1].map(|_| cuda.upload(&vec![f32::NAN; tokens]).unwrap());
-        let grid = Grid::of([1, 1, tokens], [256, 1, 1]);
-        for (input, inv) in [&xb, &x2b].into_iter().zip(&mut inv) {
-            k.rms(grid, input, inv, (n / 4) as u32, tokens as u32, eps).unwrap();
-        }
-        let [rs, rs2] = [&inv[0], &inv[1]].map(|b| b.read().unwrap());
-        for (input, got) in [(&x, &rs), (&x2, &rs2)] {
-            for t in 0..tokens {
-                let row = &input[t * n..(t + 1) * n];
-                let mean = row.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / n as f64;
-                let want = 1.0 / (mean + f64::from(eps)).sqrt();
-                assert!((f64::from(got[t]) - want).abs() <= 1e-6 * want, "token {t}: {} {want}", got[t]);
-            }
-        }
-        let mut y = cuda.upload(&vec![f32::NAN; tokens * 64]).unwrap();
-        let grid = Grid::of([1, tokens.div_ceil(32), 1], [4, 8, 8]);
-        k.gates::<8>(grid, &wb, &xb, &x2b, &inv[0], &inv[1], &mut y, 16, (n / 8) as u32, tokens as u32).unwrap();
-        let y = y.read().unwrap();
-        for t in 0..tokens {
-            for r in 0..64 {
-                let terms = (0..2 * n).map(|j| {
-                    let v = if j < n { bf16(x[t * n + j] * rs[t]) } else { bf16(x2[t * n + j - n] * rs2[t]) };
-                    f64::from(rows[r * 2 * n + j]) * f64::from(v)
-                });
-                let (want, most) = terms.fold((0.0, 0.0), |(s, m), v: f64| (s + v, m + v.abs()));
-                let got = f64::from(y[t * 64 + r]);
-                assert!((got - want).abs() <= 1e-5 * f64::max(most, 1.0), "token {t}, row {r}: {got} {want}");
+        let (count, tokens) = (3usize, 12usize);
+        let up = |v: &[f32]| cuda.upload(v).unwrap();
+        for (n, each) in [(2304usize, true), (2304, false), (136, true)] {
+            let curs = if each { count } else { 1 };
+            let x: Vec<f32> = (0..curs * tokens * n).map(|i| value(i * 3 + i / 97, 3.0)).collect();
+            let msg: Vec<f32> = (0..count * tokens * n).map(|i| value(i * 7 + i / 89 + 13, 2.0)).collect();
+            let rs: Vec<f32> = (0..curs * tokens).map(|i| 0.5 + value(i + 3, 0.125)).collect();
+            let rs2: Vec<f32> = (0..count * tokens).map(|i| 0.75 + value(i + 7, 0.25)).collect();
+            let down: Vec<f32> = (0..count * 64 * 2 * n).map(|i| bf16(value(i + i / 101, 0.03))).collect();
+            let fg: Vec<f32> = (0..count * 2 * n * 64).map(|i| bf16(value(i + i / 103, 0.25))).collect();
+            let (db, fb) = (cuda.upload(&words(&down)).unwrap(), cuda.upload(&words(&fg)).unwrap());
+            // Of tokens `of` of the batch, the controllers' outputs, `[count][tokens][n]`.
+            let run = |of: std::ops::Range<usize>, alone: bool| -> Vec<f32> {
+                let t = of.len();
+                let rows = |v: &[f32], size: usize| -> Vec<f32> {
+                    v.chunks(tokens * size).flat_map(|c| &c[of.start * size..of.end * size]).copied().collect()
+                };
+                let (x, msg, rs, rs2) = (up(&rows(&x, n)), up(&rows(&msg, n)), up(&rows(&rs, 1)), up(&rows(&rs2, 1)));
+                let mut y = cuda.upload(&vec![f32::NAN; count * t * 8 * 64]).unwrap();
+                let mut out = cuda.upload(&vec![f32::NAN; count * t * n]).unwrap();
+                let a = [n / 8, t, if each { t } else { 0 }, n / 4].map(|x| x as u32);
+                if alone {
+                    let grid = Grid::of([4, 8, count], [4, 8, 2]);
+                    k.gates_alone(grid, &db, &x, &msg, &rs, &rs2, &mut y, 16, a[0], a[1], a[2]).unwrap();
+                    let grid = Grid::of([n / 8, 1, count], [4, 8, 1]);
+                    k.control::<8, 1>(grid, &x, &msg, &y, &fb, &mut out, a[3], a[1], a[2]).unwrap();
+                } else {
+                    let grid = Grid::of([1, 1, count], [4, 8, 8]);
+                    k.gates(grid, &db, &x, &msg, &rs, &rs2, &mut y, 16, a[0], a[1], a[2]).unwrap();
+                    let grid = Grid::of([n.div_ceil(64), 1, count], [4, 8, 1]);
+                    k.control::<1, 8>(grid, &x, &msg, &y, &fb, &mut out, a[3], a[1], a[2]).unwrap();
+                }
+                out.read().unwrap()
+            };
+            let batch = run(0..tokens, false);
+            assert!(batch.iter().all(|v| v.is_finite()));
+            for of in [0..1, 1..4, 4..12] {
+                let (alone, t) = (run(of.clone(), true), of.len());
+                for (i, got) in alone.iter().enumerate() {
+                    let (c, tt, j) = (i / (t * n), of.start + i / n % t, i % n);
+                    let want = batch[(c * tokens + tt) * n + j];
+                    assert_eq!(got.to_bits(), want.to_bits(), "of {n}, {c}, token {tt}, channel {j}: {got} {want}");
+                }
             }
         }
     }
