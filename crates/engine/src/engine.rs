@@ -26,7 +26,7 @@ use crate::shape::{self, ALONE, EXPERTS, HEAD, HEADS, KEPT_CTX, T_MAX, WARP_ROWS
 use crate::step::stream::{HeadPart, ROUND, Stream};
 use crate::step::{G, Given, Kernels, MMA_ROWS, Memory, Saved, Want, full_rows, head_of, node_rows};
 use crate::vision::Tower;
-use crate::weights::{Loader, SKETCH_COLS, SKETCH_STEP, Sketch};
+use crate::weights::{Loader, Packed, SKETCH_COLS, SKETCH_STEP, Sketch};
 
 /// How the engine is made.
 #[derive(Clone, Debug)]
@@ -419,8 +419,9 @@ impl Engine {
         // and then those the room holds.
         let mut kept = [vec![false; hp.n_phys], vec![false; hp.n_phys]];
         let bytes = |kind: usize, i: usize| {
-            let rows = if kind == 0 { n * nh } else { weights.layers[i].qkv.rows * n };
-            (2 * rows).next_multiple_of(granule)
+            let layer = &weights.layers[i];
+            let d = if kind == 0 { &layer.wo } else { &layer.qkv };
+            Packed::bytes(d.rows, d.k, granule)
         };
         for (kind, most) in [options.outputs, options.qkv].into_iter().enumerate() {
             for &i in layers.iter().take(most.unwrap_or(0)) {
@@ -444,7 +445,7 @@ impl Engine {
             let words = loader.qkv(i)?;
             qkv.push(match kept[1][i] {
                 true => {
-                    layer.qkv.w = loader.upload(&words)?;
+                    layer.qkv = loader.packed(&words, layer.qkv.rows, n)?;
                     vec![]
                 }
                 false => copies(&nodes, &words, n)?,
@@ -452,7 +453,7 @@ impl Engine {
             let words = loader.wo(i)?;
             wo.push(match kept[0][i] {
                 true => {
-                    layer.wo = loader.matrix(words, nh)?;
+                    layer.wo = loader.packed(&words, n, nh)?;
                     vec![]
                 }
                 false => copies(&nodes, &words, nh)?,

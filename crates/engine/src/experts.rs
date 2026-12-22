@@ -426,7 +426,6 @@ pub fn fewer(cached: &[&Cached], hp: &Hp, uses: &[[u32; EXPERTS]], bytes: usize,
     slots
 }
 
-/// The `uses` of each layer's experts, the most first.
 /// The uses `uses` of each layer's experts, or the prior's before the routing has chosen any, of each visit of a token
 /// to the layer, of `hp`'s schedule: what a slot is worth to a long prompt's steps, as they give the memory of the
 /// cache. A layer that a token visits three times holds nearly all of its experts, and in a batch's steps its visits
@@ -449,6 +448,7 @@ pub fn of_each_visit(hp: &Hp, mut uses: Vec<[u32; EXPERTS]>) -> Vec<[u32; EXPERT
     uses
 }
 
+/// The `uses` of each layer's experts, the most first.
 fn ranked(uses: &[[u32; EXPERTS]]) -> Vec<[u32; EXPERTS]> {
     let rank = |&uses: &[u32; EXPERTS]| {
         let mut ranked = uses;

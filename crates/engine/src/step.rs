@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use ik_cpu::{Experts, Format, Matrix, Room};
+use ik_gpu::packed::{STEP, TILE};
 use ik_model::config::Hp;
 use ik_model::vision::{PICTURES, Pictures};
 use kernite_cuda::{Buffer, Cuda, Grid, Memory as Reads, MemoryMut as Writes, Part, Plain};
@@ -38,7 +39,7 @@ use crate::draft::Drafter;
 use crate::engine::SURE;
 use crate::experts::{self, Bank, NONE};
 use crate::shape::{ALONE, CHUNK, EXPERTS, GATES, GROUP, HEAD, HEADS, KV, KV_HEADS, REL, STATES, T_MAX, USED};
-use crate::weights::{Dense, Layer, Rows, SKETCH_COLS, SKETCH_STEP, Sketch, Weights};
+use crate::weights::{Dense, Layer, Packed, Rows, SKETCH_COLS, SKETCH_STEP, Sketch, Weights};
 
 pub mod far;
 pub mod stream;
@@ -51,6 +52,7 @@ pub struct Kernels {
     pub attention: ik_gpu::attention::kernels::Kernels,
     pub dense: kernite_dense::kernels::Kernels,
     pub products: ik_gpu::dense::kernels::Kernels,
+    pub packed: ik_gpu::packed::kernels::Kernels,
     pub experts: ik_gpu::experts::kernels::Kernels,
     pub prefill: ik_gpu::prefill::kernels::Kernels,
     pub draft: ik_gpu::draft::kernels::Kernels,
@@ -65,6 +67,7 @@ impl Kernels {
             attention: ik_gpu::attention::kernels::Kernels::load(cuda)?,
             dense: kernite_dense::kernels::Kernels::load(cuda)?,
             products: ik_gpu::dense::kernels::Kernels::load(cuda)?,
+            packed: ik_gpu::packed::kernels::Kernels::load(cuda)?,
             experts: ik_gpu::experts::kernels::Kernels::load(cuda)?,
             prefill: ik_gpu::prefill::kernels::Kernels::load(cuda)?,
             draft: ik_gpu::draft::kernels::Kernels::load(cuda)?,
@@ -431,24 +434,75 @@ fn screened_head(
     normed_product(k, d, (x, g), xn, y, eps, tokens, Some(&*keep))
 }
 
-/// `y = d x` of the three inputs of each of `tokens`, each normed by its rms, `eps` and its weights: rows `ends[0]..` of
-/// `d` take the second input and the second weights, and `ends[1]..` the third, multiples of 16. `x` has a token's
-/// inputs and `g` the weights one after another, `apart` floats on, or one only, where `apart` is 0.
+/// `y = d x` of rows `at` of the matrix packed `d`, whole tiles, of the tokens each alone, each sum the matrix's as it
+/// is, bit for bit: of one token by [`token`](ik_gpu::packed::kernels), a block for each 8 rows, which norms its input
+/// of `P = 1` by its rms, `eps` and the weights `g`; of more, of `P = 0`, by `tokens`, a block for each 8 rows and 8
+/// tokens. Of `[zx, xs, second, third, zg, gs]`, in floats: `x` has `xs` and `g` `gs`, and rows `second` on take the
+/// input `zx` on in `x` and the weights `zg` on in `g`, and rows `third` on those twice as far; of [`ONE`] input, both
+/// are. On this PC, of 8608 rows of 2304 normed, `token` took 40.5 us where the matrix as it is took 50.8, and of 2304
+/// rows of 3072 15.4 where it took 19.6.
 #[allow(clippy::too_many_arguments)]
-fn gemv_three(
+fn packed_product<const P: usize>(
     k: &Kernels,
-    d: &Dense,
-    ends: [usize; 2],
-    x: &impl Reads<f32>,
-    xs: usize,
-    g: &impl Reads<f32>,
-    gs: usize,
-    apart: [usize; 2],
+    d: &Packed,
+    at: &Range<usize>,
+    (x, g): (&impl Reads<f32>, &impl Reads<f32>),
     y: &mut impl Writes<f32>,
     eps: f32,
+    [zx, xs, second, third, zg, gs]: [usize; 6],
     tokens: Tokens,
 ) -> Done {
-    tokens_product::<1>(k, d, (x, g), y, eps, [apart[0], xs, ends[0], ends[1], apart[1], gs], tokens, ALL)
+    let (count, whole) = (tokens.count, |rows: usize| rows.is_multiple_of(TILE));
+    let apart = [zx, xs, zg, gs, tokens.x, tokens.y].iter().all(|f| f.is_multiple_of(4));
+    let ends = [second, third].iter().all(|&end| end == ONE || whole(end));
+    if !apart || !ends || !whole(at.start) || !whole(at.end) || count == 0 || (P == 1 && count > 1) {
+        return Err(format!("a product of {count} tokens of rows {at:?} of {}, P {P}", d.k).into());
+    }
+    let (tiles, steps) = (at.len() / TILE, d.k / STEP);
+    let of = |each: usize| at.start / TILE * each..at.end / TILE * each;
+    let (codes, marks) = (d.codes.part(of(384 * steps))?, d.marks.part(of(64))?);
+    let runs = |f: usize| (f / 4) as u32;
+    let [second, third] = [second, third].map(|end| if end == ONE { u32::MAX } else { (end / TILE) as u32 });
+    let (tx, ty, ys) = (runs(tokens.x), runs(tokens.y), runs((count - 1) * tokens.y + at.len()));
+    let [zx, xs, zg, gs] = [zx, xs, zg, gs].map(runs);
+    let (kp, c, m, s) = (&k.packed, &codes, &marks, &d.sides);
+    let (b, sides, nt, ns, n) = (d.base, d.count, tiles as u32, steps as u32, count as u32);
+    let (one, many) = ([count, tiles, 1], [tiles, count.div_ceil(8), 1]);
+    let grid = Grid::of(if count == 1 { one } else { many }, [4, 2, 4]);
+    match (P, count) {
+        (0, 1) => kp
+            .token::<0, 4>(grid, c, m, s, x, g, y, nt, ns, b, sides, eps, second, third, zx, xs, zg, gs, tx, ty, ys, n),
+        (_, 1) => kp
+            .token::<1, 4>(grid, c, m, s, x, g, y, nt, ns, b, sides, eps, second, third, zx, xs, zg, gs, tx, ty, ys, n),
+        _ => kp.tokens::<4>(grid, c, m, s, x, y, nt, ns, b, sides, second, third, zx, xs, tx, ty, ys, n),
+    }?;
+    Ok(())
+}
+
+/// `y[t] = d x[t]` of rows `at` of the matrix packed `d` and each of a batch's `tokens` rows of `x`: of [`FEW`] tokens
+/// at most by [`packed_product`], and of more by [`gemm`] of `plain`, the rows as [`unpack`] writes them.
+fn packed_rows(
+    k: &Kernels,
+    d: &Packed,
+    at: &Range<usize>,
+    x: &impl Reads<f32>,
+    y: &mut impl Writes<f32>,
+    plain: &impl Reads<u32>,
+    tokens: usize,
+) -> Done {
+    if tokens <= FEW {
+        let places = [0, tokens * d.k, ONE, ONE, 0, 0];
+        return packed_product::<0>(k, d, at, (x, x), y, 0.0, places, Tokens::of(tokens, d.k, at.len()));
+    }
+    gemm(k, plain, x, y, (at.len(), d.k), tokens)
+}
+
+/// The matrix packed `d` as it was, two values a word, into `plain`.
+fn unpack(k: &Kernels, d: &Packed, plain: &mut impl Writes<u32>) -> Done {
+    let (tiles, steps) = (d.rows / TILE, d.k / STEP);
+    let grid = Grid::of([steps, tiles, 1], [4, 2, 4]);
+    let (c, m, s) = (&d.codes, &d.marks, &d.sides);
+    Ok(k.packed.unpack(grid, c, m, s, plain, tiles as u32, steps as u32, d.base, d.count)?)
 }
 
 /// The rows of a full-attention slot's caches for a sequence of `len` tokens, of `ctx` at most: the sequence's, and the
@@ -604,6 +658,9 @@ pub struct Memory {
     inv: Mem<Buffer<f32>>,
     gates: Mem<Buffer<f32>>,
     msgs: Mem<Buffer<f32>>,
+    /// A layer's projections as they were before they were packed, for a batch's products of more than [`FEW`] tokens:
+    /// first q, k and v's, then the output's.
+    plain: Mem<Buffer<u32>>,
     /// The q, k and v inputs normed, `[3][t][n]`, and their projections, `[t][rows]`: of a batch, those of k and v
     /// after the 3 rows of their convolutions' rings, and before a row that `kv_batch`'s bound of the taps reaches; of
     /// a token, all three in `qproj_act`, one after another, as the layer's `qkv` has their rows. The experts after
@@ -914,6 +971,7 @@ impl Memory {
             gates: gf(g)?,
             msgs: gf(g)?,
             normed: gf(g)?,
+            plain: gu(g)?,
             qproj_act: gf(g)?,
             kproj: gf(g)?,
             vproj: gf(g)?,
@@ -1002,6 +1060,7 @@ impl Memory {
         let qrows = w.layers.first().map_or(1, |l| l.q.rows);
         let kvrows = w.layers.iter().map(|l| l.k.rows.max(l.v.rows)).max().unwrap_or(KV);
         let qkv = w.layers.iter().map(|l| l.qkv.rows).max().unwrap_or(0);
+        let plain = (qkv * n).max(n * nh) / 2;
         // The rows of a batch's pairs, or of tokens' each alone; and quantized, the words of codes and of scales that
         // as many values take in the wider format.
         let pairs = 32 * most_items(b);
@@ -1043,6 +1102,7 @@ impl Memory {
             (&mut self.act_q.0, ac),
             (&mut self.act_q.1, a_s),
             (&mut self.items, 2 * most_items(b)),
+            (&mut self.plain, if b > FEW { plain } else { 0 }),
             (&mut self.toks, pairs),
             (&mut self.rows, b * USED),
         ];
@@ -1358,23 +1418,9 @@ fn mix(
 /// `gemm` of more.
 fn product(k: &Kernels, d: &Dense, x: &impl Reads<f32>, y: &mut impl Writes<f32>, tokens: usize) -> Done {
     match tokens {
-        1 => gemv(k, d, x, y, Tokens::one(d.rows))?,
-        _ => rows_product(k, d, &(0..d.rows), x, y, tokens)?,
+        1 => gemv(k, d, x, y, Tokens::one(d.rows)),
+        _ => gemm(k, &d.w, x, y, (d.rows, d.k), tokens),
     }
-    Ok(())
-}
-
-/// The product of a batch's `tokens` rows of `x` and rows `at` of `d`.
-fn rows_product(
-    k: &Kernels,
-    d: &Dense,
-    at: &Range<usize>,
-    x: &impl Reads<f32>,
-    y: &mut impl Writes<f32>,
-    tokens: usize,
-) -> Done {
-    let w = d.w.part(at.start * d.k / 2..at.end * d.k / 2)?;
-    gemm(k, &w, x, y, (at.len(), d.k), tokens)
 }
 
 /// `y`, the products of the `tokens` rows of `x` and `rows` of `w`, of `values` each, each sum one chain of `mma`s, as
@@ -1787,7 +1833,8 @@ impl Memory {
                 gpu.call(g, (x, m.qproj_act.part_mut(..t * all)), move |(x, mut y)| {
                     let (l, tokens) = (&w.layers[ip], Tokens::of(t, n, all));
                     let (ends, gs) = ([l.k.at.start, l.v.at.start], if swa { n } else { 3 * n });
-                    gemv_three(k, &l.qkv, ends, &x, xs, &l.in_norms, gs, [apart, norms], &mut y, eps, tokens)
+                    let places = [apart, xs, ends[0], ends[1], norms, gs];
+                    packed_product::<1>(k, &l.qkv, &(0..all), (&x, &l.in_norms), &mut y, eps, places, tokens)
                 });
             } else {
                 // A batch's inputs normed, and their projections, k's and v's after the rows of their rings.
@@ -1809,8 +1856,13 @@ impl Memory {
                         let l = &w.layers[ip];
                         let (ends, zx) = ([l.k.at.start, l.v.at.start], if nin == 1 { 0 } else { tn });
                         let places = [zx, nin * tn, ends[0], ends[1], 0, 0];
-                        tokens_product::<0>(k, &l.qkv, (&x, &x), &mut y, 0.0, places, Tokens::of(t, n, all), ALL)
+                        let tokens = Tokens::of(t, n, all);
+                        packed_product::<0>(k, &l.qkv, &(0..all), (&x, &x), &mut y, 0.0, places, tokens)
                     });
+                }
+                if at_nodes.is_empty() && !alone && t > FEW {
+                    let plain = m.plain.part_mut(..l.qkv.rows * n / 2);
+                    gpu.call(g, plain, move |mut plain| unpack(k, &w.layers[ip].qkv, &mut plain));
                 }
                 let projections = [(0, l.q.rows), (1.min(nin - 1), l.k.rows), (2.min(nin - 1), l.v.rows)];
                 for (which, (j, rows)) in projections.into_iter().enumerate().filter(|_| at_nodes.is_empty() && !alone)
@@ -1821,9 +1873,10 @@ impl Memory {
                         _ => m.vproj.part_mut(3 * rows..(3 + t) * rows),
                     };
                     let x = m.normed.part(j * tn..(j + 1) * tn);
-                    gpu.call(g, (x, y), move |(x, mut y)| {
-                        let l = &w.layers[ip];
-                        rows_product(k, &l.qkv, &[&l.q, &l.k, &l.v][which].at, &x, &mut y, t)
+                    let at = &[&l.q, &l.k, &l.v][which].at;
+                    let plain = m.plain.part(if t > FEW { at.start * n / 2..at.end * n / 2 } else { 0..0 });
+                    gpu.call(g, ((x, plain), y), move |((x, plain), mut y)| {
+                        packed_rows(k, &w.layers[ip].qkv, at, &x, &mut y, &plain, t)
                     });
                 }
             }
@@ -2321,9 +2374,14 @@ impl Memory {
         // a batch's tokens so, of the attention's output in page-locked memory, and the GPU takes their products back.
         let at_nodes = given.wo.get(ip).ok_or("a layer past the projections")?;
         if at_nodes.is_empty() {
-            gpu.call(g, (m.att_xn.part(..t * nh), m.a.part_mut(..t * n)), move |(x, mut y)| match alone {
-                true => gemv(k, &w.layers[ip].wo, &x, &mut y, Tokens::of(t, nh, n)),
-                false => product(k, &w.layers[ip].wo, &x, &mut y, t),
+            if t > FEW {
+                let plain = m.plain.part_mut(..n * nh / 2);
+                gpu.call(g, plain, move |mut plain| unpack(k, &w.layers[ip].wo, &mut plain));
+            }
+            let plain = m.plain.part(..if t > FEW { n * nh / 2 } else { 0 });
+            let access = ((m.att_xn.part(..t * nh), plain), m.a.part_mut(..t * n));
+            gpu.call(g, access, move |((x, plain), mut y)| {
+                packed_rows(k, &w.layers[ip].wo, &(0..n), &x, &mut y, &plain, t)
             });
         } else {
             gpu.call(g, (m.att_xn.part(..t * nh), m.att_host.part_mut(..t * nh)), move |(x, mut y)| c.copy(&mut y, &x));

@@ -15,6 +15,7 @@ pub mod attention;
 pub mod dense;
 pub mod draft;
 pub mod experts;
+pub mod packed;
 pub mod prefill;
 pub mod sample;
 pub mod vector;
