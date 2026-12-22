@@ -24,6 +24,8 @@ pub struct Packed {
     pub codes: Buffer<u32>,
     pub marks: Buffer<u32>,
     pub sides: Buffer<u32>,
+    /// The words of its rows, as [`rows`](ik_gpu::packed::rows) has them.
+    pub words: Buffer<u32>,
     pub base: u32,
     /// The sides.
     pub count: u32,
@@ -33,9 +35,9 @@ pub struct Packed {
 
 impl Packed {
     /// The GPU's memory that a matrix of `rows` rows of `k` values takes packed, in granules of `granule`: its codes', and
-    /// of its marks and sides as much as one value in 1000 with a side takes, which no matrix of Inkling-2 has.
+    /// of its rows' words, its marks and its sides as much as one value in 1000 with a side takes, which no matrix of Inkling-2 has.
     pub fn bytes(rows: usize, k: usize, granule: usize) -> usize {
-        (rows * k / 2 * 3).next_multiple_of(granule) + rows * 32 + rows * k / 1000 * 32
+        (rows * k / 2 * 3).next_multiple_of(granule) + rows * 40 + rows * k / 1000 * 32
     }
 }
 
@@ -240,17 +242,19 @@ impl Loader<'_> {
         Ok(Dense { w: self.upload(&words)?, rows, k })
     }
 
-    /// The BF16 matrix of `rows` rows of `k` values, of `words`, `[rows][k / 2]`, packed on the GPU; or of no words, its
-    /// shape alone, of a matrix that the nodes hold.
-    pub fn packed(&self, words: &[u32], rows: usize, k: usize) -> Result<Packed> {
+    /// The BF16 matrix of `words`, `[rows][k / 2]`, packed on the GPU, whose `parts`, each of as many rows, a prompt's
+    /// products take one at a time; or of no words, its shape alone, of a matrix that the nodes hold.
+    pub fn packed(&self, words: &[u32], parts: &[usize], k: usize) -> Result<Packed> {
         let mut p = ik_gpu::packed::pack(words, k);
+        let mut own = ik_gpu::packed::rows(words, k, parts);
         let count = u32::try_from(p.sides.len() / 8)?;
         // A buffer has an element at least.
-        for x in [&mut p.codes, &mut p.marks, &mut p.sides] {
+        for x in [&mut p.codes, &mut p.marks, &mut p.sides, &mut own] {
             x.resize(x.len().max(1), 0);
         }
-        let [codes, marks, sides] = [&p.codes, &p.marks, &p.sides].map(|x| self.upload(x));
-        Ok(Packed { codes: codes?, marks: marks?, sides: sides?, base: p.base, count, rows, k })
+        let [codes, marks, sides, words] = [&p.codes, &p.marks, &p.sides, &own].map(|x| self.upload(x));
+        let rows = parts.iter().sum();
+        Ok(Packed { codes: codes?, marks: marks?, sides: sides?, words: words?, base: p.base, count, rows, k })
     }
 
     /// Float tensor `name` of `shape` on the GPU.
@@ -366,7 +370,7 @@ impl Loader<'_> {
         let (k_conv, v_conv) = (conv("k")?, conv("v")?);
         // Its shape: the engine places its words, on the GPU or the nodes, as it does the output projection's.
         let (parts, rows) = layout(&self.qkv_parts(i));
-        let qkv = self.packed(&[], rows, n)?;
+        let qkv = self.packed(&[], &[rows], n)?;
         // q's 4 parts, then k's and v's, 1 or 2 each.
         let each = if swa { 1 } else { 2 };
         let rows = |from: usize, count: usize| -> Result<Rows> {
@@ -408,7 +412,7 @@ impl Loader<'_> {
             v_conv,
             post_conv: self.conv(&name("attn_sconv.weight"), n, false)?,
             ffn_conv: self.conv(&name("mlp_sconv.weight"), n, false)?,
-            wo: self.packed(&[], n, HEADS * HEAD)?,
+            wo: self.packed(&[], &[n], HEADS * HEAD)?,
             router: self.dense(&[(name("mlp.gate.weight"), hp.n_expert)], n)?,
             router_bias: self.vector(&name("mlp.gate.bias"), &[hp.n_expert])?,
             q_clip: self.vector(&name("attn.q_l2_clip.scale"), &[HEADS, HEAD])?,

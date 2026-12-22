@@ -1,4 +1,5 @@
-//! The arithmetic of the routed experts, which every path of the engine follows bit for bit: the GPU's products of a
+//! The arithmetic of the attention's projections, [`dense`], and of the routed experts, which every path of the engine
+//! follows bit for bit: the GPU's products of a
 //! token and of a batch, the NUMA nodes', of any count of tokens, so that a token's logits are the same whichever way
 //! the engine gets to them, where its experts are and whatever else it works out at the time.
 //!
@@ -257,6 +258,45 @@ pub fn situ(g: f32, u: f32, beta: f32, lb: f32) -> f32 {
     let e3 = em1((su * u).max(-20.0).min(20.0));
     let d = (e1 + 2.0) * (e2 + 2.0) * (e3 + 2.0);
     e1 * e3 * product / d
+}
+
+/// The values of an FP16 `mma`'s products, and how many of them a row's sum of FP16 takes before it goes to its f32.
+const STEP: usize = 16;
+const ROUND: usize = 12;
+
+/// The products of rows `w` of a BF16 matrix and the token's `x`, as the GPU's FP16 `mma`s give them, for the rows are
+/// `first` on of the `rows` of a part, which one launch multiplies. Each row, and `x`, is rounded to FP16 once it is
+/// times the power of two that takes its greatest magnitude to 8 or more and below 16. An `mma` adds 16 products to a
+/// sum of FP16, in the values' order: the exact sum, rounded once to the nearest FP16. Before each 12th, by the row's
+/// place in its part, the sum goes to one of f32 and starts from 0 again. Measured of an RTX 5070 Ti, 8 sums in 10,000
+/// at most were not so, each next to a tie.
+pub fn dense(w: &[f32], x: &[f32], first: usize, rows: usize) -> Vec<f32> {
+    let (x, down) = scaled(x);
+    let panels = rows.div_ceil(128);
+    let row = |(r, w): (usize, &[f32])| {
+        let (w, inverse) = scaled(w);
+        let phase = 2 * ((first + r) / 32 / panels) + ((first + r) >> 1 & 1);
+        let (mut acc, mut sum) = (0f32, 0f64);
+        for (s, (w, x)) in w.chunks(STEP).zip(x.chunks(STEP)).enumerate() {
+            if (s + phase).is_multiple_of(ROUND) {
+                acc += sum as f32;
+                sum = 0.0;
+            }
+            sum += w.iter().zip(x).map(|(w, x)| w * x).sum::<f64>();
+            sum = half::f16::from_f64(sum).to_f64();
+        }
+        (acc + sum as f32) * inverse * down
+    };
+    w.chunks_exact(x.len()).enumerate().map(row).collect()
+}
+
+/// `v` times the power of two that takes its greatest magnitude to 8 or more and below 16, rounded to FP16; and the
+/// inverse of that power.
+fn scaled(v: &[f32]) -> (Vec<f64>, f32) {
+    let most = v.iter().fold(0f32, |most, v| most.max(v.abs()));
+    let e = (most.to_bits() >> 23).max(20);
+    let scale = f32::from_bits((257 - e) << 23);
+    (v.iter().map(|v| half::f16::from_f32(v * scale).to_f64()).collect(), f32::from_bits((e - 3) << 23))
 }
 
 /// An expert's matrices in a format: gate and up rows, a gate and then its up of each pair, and down rows, each the

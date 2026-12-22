@@ -2,8 +2,9 @@
 //! compute, written as plainly as it can be, to test them against. It is the engine before this one's math, which was
 //! checked against the reference code's. It is slow, and the checkpoint's weights take four times their memory in it,
 //! so it runs on small models made up for tests, [`Weights::random`]. Where the engine's arithmetic is fixed bit for
-//! bit on all its routes, the reference's is the same: its norms are [`norm`]'s, the products of the checkpoint's BF16
-//! matrices take their input rounded to BF16, [`Mat::of_bf16`], and the experts are [`numerics::expert`]'s.
+//! bit on all its routes, the reference's is the same: its norms are [`norm`]'s, the products of the router and of the
+//! vocabulary head take their input rounded to BF16, [`Mat::of_bf16`], those of the attention's matrices are
+//! [`numerics::dense`]'s, and the experts [`numerics::expert`]'s.
 //!
 //! A token's step: its embedding, normed; the layers' visits of [`Hp::schedule`], the prelude, three passes of the loop
 //! core and the coda; then the mix of the residual streams by the output query, normed, the unembedding and the soft
@@ -57,11 +58,23 @@ impl Mat {
         &self.w[r * self.cols..(r + 1) * self.cols]
     }
 
-    /// `y = W x` of `x` rounded to the nearest BF16, as training multiplies its activations, and the engine's dense
-    /// products of the checkpoint's BF16 matrices.
+    /// `y = W x` of `x` rounded to the nearest BF16, as training multiplies its activations, and the engine's products of
+    /// the router and of the vocabulary head.
     pub fn of_bf16(&self, x: &[f32]) -> Vec<f32> {
         self.times(&x.iter().map(|&v| bf16_round(v)).collect::<Vec<_>>())
     }
+}
+
+/// The products of the matrices of a part and `x`, as [`numerics::dense`] has them: one after another, the rows of each
+/// rounded up to 32, as the engine lays them out.
+fn part<const N: usize>(ws: [&Mat; N], x: &[f32]) -> [Vec<f32>; N] {
+    let rows = ws.iter().map(|w| w.rows.next_multiple_of(32)).sum();
+    let mut first = 0;
+    ws.map(|w| {
+        let y = numerics::dense(&w.w, x, first, rows);
+        first += w.rows.next_multiple_of(32);
+        y
+    })
 }
 
 /// An expert as a checkpoint has it, of which [`numerics::expert`] gives the output: of its gate and up rows, a gate
@@ -564,10 +577,17 @@ impl Model<'_> {
         // K and V of the token, into the cache.
         let slot = &mut seq.slots[st.il];
         let cscale = 1.0 / ((if swa { 1 } else { 2 } * hp.n_conv + 1) as f32).sqrt();
-        let taps = l.taps.as_ref().map(|[tk, tv]| (tk.of_bf16(xk), tv.of_bf16(xv)));
-        let k = slot.k.conv(&l.wk.of_bf16(xk), &l.k_conv, taps.as_ref().map(|t| (t.0.as_slice(), dim)), cscale);
-        let mut v = slot.v.conv(&l.wv.of_bf16(xv), &l.v_conv, taps.as_ref().map(|t| (t.1.as_slice(), dim)), cscale);
-        let mut k = k;
+        let of = |w: &Mat, taps: Option<&Mat>, x: &[f32]| match taps {
+            Some(taps) => {
+                let [y, taps] = part([w, taps], x);
+                (y, Some(taps))
+            }
+            None => (part([w], x).concat(), None),
+        };
+        let [tk, tv] = [0, 1].map(|j| l.taps.as_ref().map(|t| &t[j]));
+        let ((yk, tk), (yv, tv)) = (of(&l.wk, tk, xk), of(&l.wv, tv, xv));
+        let mut k = slot.k.conv(&yk, &l.k_conv, tk.as_deref().map(|t| (t, dim)), cscale);
+        let mut v = slot.v.conv(&yv, &l.v_conv, tv.as_deref().map(|t| (t, dim)), cscale);
         for (kh, vh) in k.chunks_exact_mut(dim).zip(v.chunks_exact_mut(dim)) {
             let f = (hp.qk_clip / (dot(kh, kh).sqrt() + 1e-6)).clamp(0.0, 1.0);
             kh.iter_mut().for_each(|x| *x = f16_round(*x * f));
@@ -579,10 +599,9 @@ impl Model<'_> {
         slot.values.push(v);
         // The queries, the relative states and the sinks.
         let post = if swa { 1.0 } else { hp.tau(pos) };
-        let q = clip_rows(&l.wq.of_bf16(xq), &l.q_clip, dim, hp.qk_clip, post);
-        let r = clip_rows(&l.wr.of_bf16(xq), &l.rel_clip, hp.n_rel, hp.rel_clip, post);
-        let sink = l.sink.of_bf16(xq);
-        let gate = l.gate.of_bf16(xq);
+        let [q, gate, r, sink] = part([&l.wq, &l.gate, &l.wr, &l.sink], xq);
+        let q = clip_rows(&q, &l.q_clip, dim, hp.qk_clip, post);
+        let r = clip_rows(&r, &l.rel_clip, hp.n_rel, hp.rel_clip, post);
         // Attention.
         let (extent, window) = if swa { (hp.n_swa, hp.n_swa) } else { (hp.rel_extent, usize::MAX) };
         let scale = 1.0 / (dim as f32).sqrt();
@@ -612,7 +631,7 @@ impl Model<'_> {
         }
         let gated: Vec<f32> = att.iter().zip(&gate).map(|(a, g)| a * sigmoid(*g)).collect();
         let pscale = 1.0 / ((hp.n_conv + 1) as f32).sqrt();
-        let a = slot.post.conv(&l.wo.of_bf16(&gated), &l.post_conv, None, pscale);
+        let a = slot.post.conv(&part([&l.wo], &gated).concat(), &l.post_conv, None, pscale);
         if starts {
             s.blocks.push(input);
             s.x = a;

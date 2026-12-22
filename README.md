@@ -186,11 +186,14 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 - One arithmetic: `ik_model::numerics` has the experts' products in plain Rust, a sum of `mma`s' exact sums rounded as
   `sm_120`'s tensor cores round them, measured on millions of sums; the GPU's kernels of a token and of a batch give
   those bits by `mma`, and the nodes' AVX2 kernels by whole numbers and doubles. The engine refuses a checkpoint whose
-  scales are too small for the two to agree. The dense products, the attention and the controllers have one order of
-  their sums too, of any count of tokens. Where the nodes hold projections or rows of the vocabulary head, which a GPU
+  scales are too small for the two to agree. The attention's projections are `mma`s of FP16 that add to sums of FP16,
+  twice as fast on the tensor cores as those that add to f32: each row and each token is times a power of two that
+  takes its greatest value below 16, and after 12 `mma`s at most a sum goes to one of f32. Of the checkpoint's queries'
+  projections, they are 3 times nearer the exact products than `mma`s of BF16, whose inputs are rounded to 8 bits. The
+  other dense products, the attention and the controllers have one order of their sums too, of any count of tokens. Where the nodes hold projections or rows of the vocabulary head, which a GPU
   of less memory or `--qkv`, `--outputs` and `--head` ask for, their products are the nodes' own, and the logits have
   other last bits than where the GPU holds them; they are still the same on every route of that engine.
-- Decode: a token's dense products run on the tensor cores, `mma` of BF16, a block of one warp for each 8 rows, which
+- Decode: a token's dense products run on the tensor cores, a block of one warp for each 8 rows, which
   loads the packed codes straight into registers, two steps of 128 values on their way. The memory's bus bounds them: on
   this PC, 8608 rows of 2304 take 40 us where the matrix as it is took 51, and 2304 of 3072 15 where it took 20. Of up
   to 32 tokens, blocks of 8 tokens read the rows once for all of them; of more, the GPU unpacks a matrix before its
@@ -241,11 +244,11 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   the engine's pacing of its cycles by their times sets. At temperature 1.0 with `--draft 7`, of three runs, Rust code
   decodes at 143 to 164 t/s, of 2.0 to 2.4 tokens a cycle, and English prose at 170 and 171 of two, of 2.4, where plain
   steps decode 109.
-- Prefill: the dense products are a BF16 GEMM on the tensor cores, attention runs on them by tiles of 16 queries in f16,
+- Prefill: the attention's projections are kernite-dense's `packed`, attention runs on them by tiles of 16 queries in f16,
   and the cache's experts on them too, by items of 32 pairs of a token and an expert of one slot: in the experts' own
   formats, FP4 and FP8, each `mma`'s sum added after it. The nodes take the others grouped by expert, 4, 2 or 1 tokens
-  at once. A product whose blocks fill the GPU stages 128 rows and 128 tokens in shared memory, kernite-dense's
-  `gemm_shared`: on this PC, of a step of 2048 tokens, the queries' product takes 739 us where `gemm` took 955.
+  at once. `packed` lays the rows and the tokens out in panels of 128, in the order the tensor cores read them, which its
+  blocks copy to shared memory whole.
 - Streaming: where the GPU's cache cannot hold every expert, the GPU streams those of a batch that the nodes would
   take longer for: the experts with the most tokens, as many as make the longer of the two parts shortest, by the
   bytes of an expert over the speed of a copy measured at load, and a node's time for a group of tokens, which the

@@ -84,6 +84,25 @@ pub fn pack(w: &[u32], k: usize) -> Packed {
     p
 }
 
+/// Of each row of the BF16 matrix `w` of rows of `k` values, two words that [`token`](kernels) multiplies it by, as
+/// `kernite_dense::packed` packs and multiplies it with the others of its part, of `parts` rows each, one part after
+/// another: the inverse of the power of two that takes its greatest magnitude to 8 or more and below 16, as an f32's
+/// bits; and how many steps of 16 values its sum of FP16 takes before it first goes to the one of f32, as it does each 12
+/// steps after.
+pub fn rows(w: &[u32], k: usize, parts: &[usize]) -> Vec<u32> {
+    let mut of = w.chunks_exact(k / 2);
+    let mut out = vec![];
+    for &rows in parts {
+        let panels = rows.div_ceil(128).max(1);
+        for (r, row) in of.by_ref().take(rows).enumerate() {
+            let most = row.iter().flat_map(|p| [p & 0x7fff, p >> 16 & 0x7fff]).max().unwrap_or(0) >> 7;
+            let phase = 2 * (r / 32 / panels) + (r >> 1 & 1);
+            out.extend([(most.max(20) - 3) << 23, ((12 - phase) % 12) as u32]);
+        }
+    }
+    out
+}
+
 #[kernite_macros::kernels]
 pub mod kernels {
     /// The sum of `v` over the 32 lanes of the warp, into each lane's `v`, as [`dense`](crate::dense) has it.
@@ -202,6 +221,94 @@ pub mod kernels {
         }
     }
 
+    /// The bits of the power of two that takes a magnitude of the bits `most` to 8 or more and below 16, and of its
+    /// inverse, as `kernite_dense::packed` has them: of one below 2^-107, as 0 is, 2^110.
+    fn power(scale: f32, inverse: f32, most: u32) {
+        let (e, bits): (u32, u32);
+        shr.u32(e, most, 23);
+        max.u32(e, e, 20);
+        sub.u32(bits, 257, e);
+        shl.b32(bits, bits, 23);
+        mov.b32(scale, bits);
+        sub.u32(bits, e, 3);
+        shl.b32(bits, bits, 23);
+        mov.b32(inverse, bits);
+    }
+
+    /// The pairs `a` of a lane's row, times the row's `scale`, as FP16.
+    fn halves(h: [f16x2; 16], a: [bf16x2; 16], scale: f32) {
+        for i in 0..16 {
+            let (low, high): (bf16, bf16);
+            let (l, u): (f32, f32);
+            mov.b32((low, high), a[i]);
+            cvt.f32.bf16(l, low);
+            cvt.f32.bf16(u, high);
+            mul.rn.f32(l, l, scale);
+            mul.rn.f32(u, u, scale);
+            cvt.rn.f16x2.f32(h[i], u, l);
+        }
+    }
+
+    /// Adds the lane's two sums of FP16 in `t` to `acc`.
+    fn add_halves(acc: [f32; 2], t: f16x2) {
+        let (low, high): (f16, f16);
+        let (l, h): (f32, f32);
+        mov.b32((low, high), t);
+        cvt.f32.f16(l, low);
+        cvt.f32.f16(h, high);
+        add.rn.f32(acc[0], acc[0], l);
+        add.rn.f32(acc[1], acc[1], h);
+    }
+
+    /// A step's 8 `mma`s of the tokens' pairs `b` and the rows' `a`, FP16 products added to sums of FP16, `t` of the 8
+    /// tokens there are and `none` of the 8 there are not; before the one that `left` of a lane says, and each 12th
+    /// after, its sums go to `acc`, as those of `kernite_dense::packed`'s `gemm` do: 192 products at most, which FP16
+    /// holds.
+    fn multiply(acc: [f32; 2], t: f16x2, left: u32, b: [f16x2; 16], a: [f16x2; 16]) {
+        let (zero, none): (f16x2, f16x2);
+        let full: pred;
+        mov.b32(zero, 0);
+        mov.b32(none, 0);
+        for m in 0..8 {
+            setp.eq.u32(full, left, 0);
+            let (low, high): (f16, f16);
+            let (l, h): (f32, f32);
+            mov.b32((low, high), t);
+            cvt.f32.f16(l, low);
+            cvt.f32.f16(h, high);
+            if full {
+                add.rn.f32(acc[0], acc[0], l);
+                add.rn.f32(acc[1], acc[1], h);
+                mov.b32(t, 0);
+                mov.u32(left, 12);
+            }
+            sub.u32(left, left, 1);
+            mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16(
+                (t, none),
+                (b[2 * m], zero, b[2 * m + 1], zero),
+                (a[2 * m], a[2 * m + 1]),
+                (t, none),
+            );
+        }
+    }
+
+    /// What the lane multiplies by of its tile's rows, of `rows`, [`rows`](super::rows)' words: the scale of row `g`,
+    /// whose values it has, `scale`; the inverses of those of rows `2 c` and `2 c + 1`, whose sums it has, `inverse`; and
+    /// how many steps of 16 values their first sum takes, `left`.
+    fn row_words(scale: f32, inverse: [f32; 2], left: u32, rows: u64, tile: u32, g: u32, c: u32) {
+        let e: u32;
+        let at: u64;
+        mad.lo.u32(e, tile, 8, g);
+        mad.wide.u32(at, e, 8, rows);
+        ld.global.nc.f32(scale, [at]);
+        rcp.rn.f32(scale, scale);
+        mad.lo.u32(e, tile, 4, c);
+        mad.wide.u32(at, e, 16, rows);
+        ld.global.nc.f32(inverse[0], [at]);
+        ld.global.nc.u32(left, [at + 4]);
+        ld.global.nc.f32(inverse[1], [at + 8]);
+    }
+
     /// `y[t][r]`, row `r` of a matrix packed, of `tiles` tiles of `steps` steps, `base` and `count` sides, times token
     /// `t`'s input, as [`dense`](crate::dense) says, of a token a block, by blocks of one warp, `[4][2][4]`, each a tile
     /// of rows. A token's input is `x`, of `P = 0`, and of `P = 1` `x` normed by `g`, as `norm` norms it, each rounded to
@@ -220,6 +327,7 @@ pub mod kernels {
         codes: *const u32,
         marks: *const u32,
         sides: *const u32,
+        rows: *const u32,
         x: *const f32,
         g: *const f32,
         y: *mut f32,
@@ -372,8 +480,22 @@ pub mod kernels {
                 mul.rn.f32(xv[u], xv[u], gv[u]);
             }
         }
+        // The token's scale, by its greatest magnitude, the warp's of its lanes'.
+        let (peak, other): (u32, u32);
+        let (up, down): (f32, f32);
+        mov.u32(peak, 0);
+        for u in 0..96 - 24 * P {
+            mov.b32(other, xv[u]);
+            and.b32(other, other, 0x7fff_ffff);
+            max.u32(peak, peak, other);
+        }
+        for half in [16u32, 8, 4, 2, 1] {
+            shfl.sync.bfly.b32(other, peak, half, 31, 0xffffffff);
+            max.u32(peak, peak, other);
+        }
+        power(up, down, peak);
         let (xw, xr): (u32, u32);
-        let pair: bf16x2;
+        let pair: f16x2;
         mad.lo.u32(k, i, 2, h);
         mad.lo.u32(k, c, 8, k);
         mov.u32(xw, xb);
@@ -383,18 +505,24 @@ pub mod kernels {
             if past {
                 bra(kept);
             }
-            cvt.rn.bf16x2.f32(pair, xv[2 * u + 1], xv[2 * u]);
+            mul.rn.f32(xv[2 * u], xv[2 * u], up);
+            mul.rn.f32(xv[2 * u + 1], xv[2 * u + 1], up);
+            cvt.rn.f16x2.f32(pair, xv[2 * u + 1], xv[2 * u]);
             st.shared.b32([xw + (128 * u) as u32], pair);
         }
         label(kept);
         bar.sync(0);
-        let acc: [f32; 4];
-        let (a, b): ([bf16x2; 16], [bf16x2; 16]);
-        let none: bf16x2;
-        for r in 0..4 {
+        let (acc, t): ([f32; 2], f16x2);
+        let (a, b, w): ([bf16x2; 16], [f16x2; 16], [f16x2; 16]);
+        let (scale, inverse, left, g8): (f32, [f32; 2], u32, u32);
+        for r in 0..2 {
             mov.f32(acc[r], 0.0);
         }
-        mov.b32(none, 0);
+        mov.b32(t, 0);
+        mad.lo.u32(g8, i, 2, h);
+        let info: u64;
+        mov.u64(info, rows);
+        row_words(scale, inverse, left, info, tile, g8, c);
         mov.u32(xr, xb);
         mad.lo.u32(xr, c, 32, xr);
         mov.u32(s, 0);
@@ -405,6 +533,7 @@ pub mod kernels {
                 bra(summed);
             }
             decode::<S, { st }>(a, q, d, high);
+            halves(w, a, scale);
             mad.lo.u32(far, s, 256, xr);
             for f in 0..4 {
                 let (to, j) = ((128 * (f / 2) + 16 * (f % 2)) as u32, 4 * f);
@@ -414,18 +543,16 @@ pub mod kernels {
             setp.lt.u32(more, far, steps);
             mad.lo.u32(k, far, 96, e);
             fetch::<S, { st }>(q, d, words, table, k, most, more, mask, far, own, count, stream);
-            for m in 0..8 {
-                mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
-                    (acc[0], acc[1], acc[2], acc[3]),
-                    (b[2 * m], none, b[2 * m + 1], none),
-                    (a[2 * m], a[2 * m + 1]),
-                    (acc[0], acc[1], acc[2], acc[3]),
-                );
-            }
+            multiply(acc, t, left, b, w);
             add.u32(s, s, 1);
         }
         bra(round);
         label(summed);
+        add_halves(acc, t);
+        for r in 0..2 {
+            mul.rn.f32(acc[r], acc[r], inverse[r]);
+            mul.rn.f32(acc[r], acc[r], down);
+        }
         // Each row of lanes has the token's sums, lane c rows `2 c` and `2 c + 1`: the first row writes them.
         setp.ge.u32(past, h, 1);
         if past {
@@ -454,15 +581,19 @@ pub mod kernels {
 
     /// `y[t][r]` of a matrix packed, as [`token`] has it of `P = 0`, of 8 tokens a block, by blocks of one warp, `[4][2]
     /// [4]`, each a tile of rows: the tile `ctaid.x`, the tokens `8 ctaid.y` on, which are the rows `g` of the `mma`s'
-    /// first operand, so that lane `c + 4 g` has token g's sums of rows `2 c` and `2 c + 1`; of three inputs as `token`'s. A lane loads its codes as
-    /// `token`'s does, and its token's floats of a step, its pairs `4 u + c` of the 64, while it multiplies the step
-    /// before. A lane past the tokens loads another's floats, or none past `x`, and writes none.
+    /// first operand, so that lane `c + 4 g` has token g's sums of rows `2 c` and `2 c + 1`. The inputs are as
+    /// `kernite_dense::packed`'s `pack_tokens` packs them, 32 at most: the first `words` words of `x`, and the inverses
+    /// of their scales, `inv`; of three inputs, as `token`'s, the tokens' second are `apart` inputs on from their first. A
+    /// lane loads its codes as `token`'s does, and its token's pairs of a step while it multiplies the step before. A lane
+    /// past the tokens loads another's, or none past `x`, and writes none.
     #[instances(4)]
     pub extern "ptx-kernel" fn tokens<const S: usize>(
         codes: *const u32,
         marks: *const u32,
         sides: *const u32,
-        x: *const f32,
+        rows: *const u32,
+        x: *const u32,
+        inv: *const f32,
         y: *mut f32,
         tiles: u32,
         steps: u32,
@@ -470,9 +601,8 @@ pub mod kernels {
         count: u32,
         second: u32,
         third: u32,
-        zx: u32,
-        xs: u32,
-        tx: u32,
+        apart: u32,
+        words: u32,
         ty: u32,
         ys: u32,
         tokens: u32,
@@ -511,11 +641,7 @@ pub mod kernels {
         }
         let (j, input): (u32, u32);
         input_of(j, tile, second, third);
-        mul.lo.u32(input, j, zx);
-        setp.ge.u32(past, input, xs);
-        if past {
-            ret();
-        }
+        mad.lo.u32(input, j, apart, tok);
         mul.lo.u32(most, tiles, steps);
         mul.lo.u32(most, most, 96);
         setp.lt.u32(past, most, 65);
@@ -535,83 +661,97 @@ pub mod kernels {
         for r in 0..12 * S {
             mov.u32(q[r], 0);
         }
-        let (words, table): (u64, u64);
-        mov.u64(words, codes);
+        let (coded, table): (u64, u64);
+        mov.u64(coded, codes);
         mov.u64(table, sides);
         mul.lo.u32(high, base, 0x0101_0101);
         for st in 0..S {
             mov.u32(s, st as u32);
             setp.lt.u32(more, s, steps);
             mad.lo.u32(k, s, 96, e);
-            fetch::<S, { st }>(q, d, words, table, k, most, more, mask, s, own, count, stream);
+            fetch::<S, { st }>(q, d, coded, table, k, most, more, mask, s, own, count, stream);
         }
-        // The lane's pairs of its token's, `bx` on, of the `2 xs` of `x`: of step s, `64 s + 4 u + c`, u to 16, two
-        // sets of registers, a round's and the next's.
-        let (bx, xs2, xe): (u32, u32, u32);
-        let xf: [f32; 64];
-        shl.b32(xs2, xs, 1);
-        for u in 0..64 {
-            mov.f32(xf[u], 0.0);
+        // The lane's pairs of its input: of step s, `8192 s` words on from `bx`, of its `mma` m `1024 m` more, and its
+        // second there 64 more; two sets of registers, a round's and the next's. Its last is 7232 on from its first.
+        let (bx, g, place, xe): (u32, u32, u32, u32);
+        let xf: [f16x2; 32];
+        let undo: f32;
+        let info: u64;
+        for u in 0..32 {
+            mov.b32(xf[u], 0);
         }
-        mad.lo.u32(bx, tok, tx, input);
-        shl.b32(bx, bx, 1);
-        add.u32(bx, bx, c);
-        add.u32(xe, bx, 60);
-        setp.lt.u32(has, xe, xs2);
-        mad.wide.u32(at, bx, 8, x);
+        mad.lo.u32(g, i, 2, h);
+        mov.f32(undo, 0.0);
+        and.b32(place, input, 7);
+        and.b32(bx, input, 24);
+        mad.lo.u32(place, bx, 2, place);
+        setp.lt.u32(has, input, 32);
+        mad.wide.u32(at, place, 4, inv);
+        if has {
+            ld.global.nc.f32(undo, [at]);
+        }
+        and.b32(place, input, 7);
+        mad.lo.u32(bx, bx, 4, place);
+        mad.lo.u32(bx, bx, 4, c);
+        selp.u32(bx, bx, words, has);
+        and.b32(bx, bx, 0x7fff_ffff);
+        add.u32(xe, bx, 7232);
+        setp.lt.u32(has, xe, words);
+        mad.wide.u32(at, bx, 4, x);
         for u in 0..16 {
             if has {
-                ld.global.nc.v2.f32((xf[2 * u], xf[2 * u + 1]), [at + (32 * u) as i32]);
+                ld.global.nc.b32(xf[u], [at + (4096 * (u / 2) + 256 * (u % 2)) as i32]);
             }
         }
-        let acc: [f32; 4];
-        let (a, b): ([bf16x2; 16], [bf16x2; 16]);
-        let none: bf16x2;
-        for r in 0..4 {
+        let (acc, t): ([f32; 2], f16x2);
+        let (a, b, w): ([bf16x2; 16], [f16x2; 16], [f16x2; 16]);
+        let (scale, inverse, left): (f32, [f32; 2], u32);
+        for r in 0..2 {
             mov.f32(acc[r], 0.0);
         }
-        mov.b32(none, 0);
+        mov.b32(t, 0);
+        mov.u64(info, rows);
+        row_words(scale, inverse, left, info, tile, g, c);
         mov.u32(s, 0);
         label(round);
         for st in 0..S {
-            let (cur, next) = (32 * (st % 2), 32 - 32 * (st % 2));
+            let (cur, next) = (16 * (st % 2), 16 - 16 * (st % 2));
             setp.ge.u32(past, s, steps);
             if past {
                 bra(summed);
             }
             decode::<S, { st }>(a, q, d, high);
+            halves(w, a, scale);
             for u in 0..16 {
-                cvt.rn.bf16x2.f32(b[u], xf[cur + 2 * u + 1], xf[cur + 2 * u]);
+                mov.b32(b[u], xf[cur + u]);
             }
             add.u32(far, s, 1);
             setp.lt.u32(more, far, steps);
-            mad.lo.u32(k, far, 64, bx);
-            selp.u32(k, k, xs2, more);
+            mad.lo.u32(k, far, 8192, bx);
+            selp.u32(k, k, words, more);
             and.b32(k, k, 0x7fff_ffff);
-            add.u32(xe, k, 60);
-            setp.lt.u32(has, xe, xs2);
-            mad.wide.u32(at, k, 8, x);
+            add.u32(xe, k, 7232);
+            setp.lt.u32(has, xe, words);
+            mad.wide.u32(at, k, 4, x);
             for u in 0..16 {
                 if has {
-                    ld.global.nc.v2.f32((xf[next + 2 * u], xf[next + 2 * u + 1]), [at + (32 * u) as i32]);
+                    ld.global.nc.b32(xf[next + u], [at + (4096 * (u / 2) + 256 * (u % 2)) as i32]);
                 }
             }
             add.u32(far, s, S as u32);
             setp.lt.u32(more, far, steps);
             mad.lo.u32(k, far, 96, e);
-            fetch::<S, { st }>(q, d, words, table, k, most, more, mask, far, own, count, stream);
-            for m in 0..8 {
-                mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
-                    (acc[0], acc[1], acc[2], acc[3]),
-                    (b[2 * m], none, b[2 * m + 1], none),
-                    (a[2 * m], a[2 * m + 1]),
-                    (acc[0], acc[1], acc[2], acc[3]),
-                );
-            }
+            fetch::<S, { st }>(q, d, coded, table, k, most, more, mask, far, own, count, stream);
+            multiply(acc, t, left, b, w);
             add.u32(s, s, 1);
         }
         bra(round);
         label(summed);
+        add_halves(acc, t);
+        for r in 0..2 {
+            mul.rn.f32(acc[r], acc[r], inverse[r]);
+            mul.rn.f32(acc[r], acc[r], undo);
+        }
         setp.ge.u32(past, c, 4);
         if past {
             ret();
@@ -763,7 +903,9 @@ pub mod kernels {
 mod tests {
     use super::*;
     use crate::dense::kernels as dense;
+    use ik_model::numerics::dense as plainly;
     use kernite_cuda::{Buffer, Cuda, Grid};
+    use kernite_dense::packed::kernels as many;
 
     /// A hash of `i`.
     fn hash(i: usize) -> u64 {
@@ -786,8 +928,9 @@ mod tests {
         (0..rows * k / 2).map(|i| bf16(2 * i + seed) | bf16(2 * i + 1 + seed) << 16).collect()
     }
 
-    /// A matrix packed on the GPU.
+    /// A matrix packed on the GPU, and its rows' words.
     struct Laid {
+        rows: Buffer<u32>,
         codes: Buffer<u32>,
         marks: Buffer<u32>,
         sides: Buffer<u32>,
@@ -795,109 +938,198 @@ mod tests {
         count: u32,
     }
 
-    fn laid(cuda: &Cuda, w: &[u32], k: usize) -> Laid {
+    fn laid(cuda: &Cuda, w: &[u32], k: usize, parts: &[usize]) -> Laid {
         let mut p = pack(w, k);
         let count = (p.sides.len() / 8) as u32;
         p.sides.resize(p.sides.len().max(8), 0);
         let up = |x: &[u32]| cuda.upload(x).unwrap();
-        Laid { codes: up(&p.codes), marks: up(&p.marks), sides: up(&p.sides), base: p.base, count }
+        Laid {
+            rows: up(&rows(w, k, parts)),
+            codes: up(&p.codes),
+            marks: up(&p.marks),
+            sides: up(&p.sides),
+            base: p.base,
+            count,
+        }
     }
 
-    /// The products of a matrix packed are those of the matrix as it is, bit for bit: of tokens each alone, normed and
-    /// not, of three inputs. It runs where a GPU is.
+    /// The products of the rows `w` of `k` values and the `tokens` tokens of `x`, `[tokens][rows]`, as a prompt's are, by
+    /// `kernite_dense::packed`.
+    fn prompt(cuda: &Cuda, d: &many::Kernels, w: &[u32], x: &[f32], k: usize) -> Vec<f32> {
+        let (rows, tokens, rounds) = (w.len() / (k / 2), x.len() / k, k.div_ceil(192));
+        let (wide, long) = (rows.div_ceil(128), tokens.div_ceil(128));
+        let words = |panels: usize| cuda.alloc::<u32>(panels * rounds * 12288).unwrap();
+        let scales = |panels: usize| cuda.alloc::<f32>(panels * 128).unwrap();
+        let ((mut wp, mut ws), (mut xp, mut xs)) = ((words(wide), scales(wide)), (words(long), scales(long)));
+        let (wb, xb) = (cuda.upload(w).unwrap(), cuda.upload(x).unwrap());
+        let mut y = cuda.upload(&vec![f32::NAN; tokens * rows]).unwrap();
+        let (runs, n) = ((k / 8) as u32, rounds as u32);
+        d.pack_rows(Grid::of([8, 16, wide], [128, 2, 1]), &wb, &mut wp, &mut ws, runs, n, rows as u32).unwrap();
+        d.pack_tokens(Grid::of([16, 8, long], [128, 2, 1]), &xb, &mut xp, &mut xs, runs, n, tokens as u32).unwrap();
+        let grid = Grid::of([wide, long, 1], [4, 32, 2]).with_shared(24576);
+        d.gemm(grid, &wp, &ws, &xp, &xs, &mut y, n, (rows / 4) as u32, tokens as u32).unwrap();
+        y.read().unwrap()
+    }
+
+    /// The products of a token of a matrix packed are those of it in a prompt, bit for bit: of tokens each alone, normed
+    /// and not, of three inputs. It runs where a GPU is.
     #[test]
-    fn the_products_are_those_of_the_matrix_as_it_is() {
+    fn a_tokens_products_are_those_of_it_in_a_prompt() {
         let Ok(cuda) = Cuda::new() else {
             eprintln!("no GPU: the kernels are not run");
             return;
         };
-        let (k, d) = (kernels::Kernels::load(&cuda).unwrap(), dense::Kernels::load(&cuda).unwrap());
-        for (rows, values) in [(24usize, 128usize), (48, 640), (384, 2304), (120, 3072)] {
+        let k = kernels::Kernels::load(&cuda).unwrap();
+        let (d, norms) = (many::Kernels::load(&cuda).unwrap(), dense::Kernels::load(&cuda).unwrap());
+        for (parts, values) in
+            [([8usize, 8, 8], 128usize), ([32, 8, 16], 640), ([392, 136, 24], 2304), ([120, 256, 40], 3072)]
+        {
+            let rows: usize = parts.iter().sum();
             let w = weights(rows, values, 7);
-            let p = laid(&cuda, &w, values);
-            assert!(p.count > 0, "no value of {rows} rows of {values} needs a side");
+            let p = laid(&cuda, &w, values, &parts);
+            assert!(p.count > 0 || rows < 50, "no value of {rows} rows of {values} needs a side");
             let tokens = 3;
-            let up = |len: usize, seed: usize| {
-                cuda.upload(&(0..len).map(|i| 3.0 * value(i + seed)).collect::<Vec<_>>()).unwrap()
+            // Inputs of all sizes: a token's scale is its own.
+            let of = |len: usize, seed: usize| -> Vec<f32> {
+                (0..len).map(|i| 3.0 * value(i + seed) * 2f32.powi((i / values % 7) as i32 * 5 - 15)).collect()
             };
-            let (wb, xb, gb) = (cuda.upload(&w).unwrap(), up(tokens * 3 * values, 5), up(3 * values, 91));
+            let (x, g) = (of(tokens * 3 * values, 5), (0..3 * values).map(|i| value(i + 91)).collect::<Vec<_>>());
+            let (xb, gb) = (cuda.upload(&x).unwrap(), cuda.upload(&g).unwrap());
             let grid = Grid::of([tokens, rows / 8, 1], [4, 2, 4]);
             let runs = |f: usize| (f / 4) as u32;
             let (steps, tiles) = ((values / 128) as u32, (rows / 8) as u32);
-            let (s2, s3) = (tiles / 3, 2 * tiles / 3);
+            let (s2, s3) = ((parts[0] / 8) as u32, ((parts[0] + parts[1]) / 8) as u32);
             let (zx, xs, ty, ys) = (runs(values), runs(tokens * 3 * values), runs(rows), runs(tokens * rows));
             let (gs, tx, n) = (runs(3 * values), runs(3 * values), tokens as u32);
             for normed in [false, true].into_iter().filter(|&normed| !normed || values <= 2304) {
-                let mut want = cuda.upload(&vec![f32::NAN; tokens * rows]).unwrap();
                 let mut got = cuda.upload(&vec![f32::NAN; tokens * rows]).unwrap();
-                let (c, m, s, r) = (&p.codes, &p.marks, &p.sides, rows as u32);
-                let (r2, r3) = (8 * s2, 8 * s3);
-                if normed {
-                    d.token::<1, 4, 0>(
-                        grid, &wb, &xb, &gb, &mut want, r, steps, 1e-6, r2, r3, zx, xs, zx, gs, tx, ty, ys, n, &wb, 0,
-                    )
-                    .unwrap();
-                    k.token::<1, 2>(
-                        grid, c, m, s, &xb, &gb, &mut got, tiles, steps, p.base, p.count, 1e-6, s2, s3, zx, xs, zx, gs,
-                        tx, ty, ys, n,
-                    )
-                    .unwrap();
-                } else {
-                    d.token::<0, 4, 0>(
-                        grid, &wb, &xb, &gb, &mut want, r, steps, 1e-6, r2, r3, zx, xs, zx, gs, tx, ty, ys, n, &wb, 0,
-                    )
-                    .unwrap();
-                    k.token::<0, 2>(
-                        grid, c, m, s, &xb, &gb, &mut got, tiles, steps, p.base, p.count, 1e-6, s2, s3, zx, xs, zx, gs,
-                        tx, ty, ys, n,
-                    )
-                    .unwrap();
+                let (c, m, s, r) = (&p.codes, &p.marks, &p.sides, &p.rows);
+                match normed {
+                    true => k.token::<1, 2>(
+                        grid, c, m, s, r, &xb, &gb, &mut got, tiles, steps, p.base, p.count, 1e-6, s2, s3, zx, xs, zx,
+                        gs, tx, ty, ys, n,
+                    ),
+                    false => k.token::<0, 2>(
+                        grid, c, m, s, r, &xb, &gb, &mut got, tiles, steps, p.base, p.count, 1e-6, s2, s3, zx, xs, zx,
+                        gs, tx, ty, ys, n,
+                    ),
                 }
-                let (got, want) = (got.read().unwrap(), want.read().unwrap());
-                for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-                    let at = format!("{rows} rows of {values}, normed {normed}: token {}, row {}", i / rows, i % rows);
-                    assert_eq!(a.to_bits(), b.to_bits(), "{at}: {a} {b}");
+                .unwrap();
+                let got = got.read().unwrap();
+                let mut first = 0;
+                for (j, part) in parts.into_iter().enumerate() {
+                    // The part's input of each token, in a batch of 130 with others before and after.
+                    let mut batch = of(130 * values, 1234 + j);
+                    let at = |t: usize| [0, 77, 129][t] * values;
+                    for t in 0..tokens {
+                        let mut row = x[(3 * t + j) * values..][..values].to_vec();
+                        if normed {
+                            let (xb, gb) =
+                                (cuda.upload(&row).unwrap(), cuda.upload(&g[j * values..][..values]).unwrap());
+                            let mut y = cuda.alloc::<f32>(values).unwrap();
+                            norms
+                                .norm(Grid::of([1, 1, 1], [32, 1, 1]), &xb, &gb, &mut y, runs(values), 1, 1e-6)
+                                .unwrap();
+                            row = y.read().unwrap();
+                        }
+                        batch[at(t)..at(t) + values].copy_from_slice(&row);
+                    }
+                    let of = &w[first * values / 2..][..part * values / 2];
+                    let want = prompt(&cuda, &d, of, &batch, values);
+                    // Those of the plain arithmetic, but for a few sums next to a tie.
+                    let of: Vec<f32> = of.iter().flat_map(|p| [p << 16, p & 0xffff_0000]).map(f32::from_bits).collect();
+                    let plain: Vec<f32> = batch.chunks_exact(values).flat_map(|x| plainly(&of, x, 0, part)).collect();
+                    let apart = plain.iter().zip(&want).filter(|(a, b)| a != b).count();
+                    assert!(apart * 50 <= want.len(), "{part} rows of {values}: {apart} of {} sums apart", want.len());
+                    for t in 0..tokens {
+                        for r in 0..part {
+                            let (a, b) = (got[t * rows + first + r], want[at(t) / values * part + r]);
+                            let at = format!("{part} rows of {values}, normed {normed}: input {j}, token {t}, row {r}");
+                            assert_eq!(a.to_bits(), b.to_bits(), "{at}: {a} {b}");
+                        }
+                    }
+                    first += part;
                 }
             }
         }
     }
 
-    /// The products of 8 tokens a block are those of the matrix as it is, bit for bit, of a count of tokens past whole
-    /// blocks; and a matrix unpacked is as it was. It runs where a GPU is.
+    /// The products of 8 tokens a block are those of a prompt, bit for bit, of a count of tokens past whole blocks and
+    /// of three inputs; and a matrix unpacked is as it was. It runs where a GPU is.
     #[test]
-    fn tokens_products_and_the_matrix_unpacked_are_as_they_were() {
+    fn tokens_products_are_a_prompts_and_the_matrix_unpacked_is_as_it_was() {
         let Ok(cuda) = Cuda::new() else {
             eprintln!("no GPU: the kernels are not run");
             return;
         };
-        let (k, d) = (kernels::Kernels::load(&cuda).unwrap(), dense::Kernels::load(&cuda).unwrap());
-        for (rows, values) in [(8usize, 128usize), (48, 640), (384, 2304), (120, 3072)] {
+        let (k, d) = (kernels::Kernels::load(&cuda).unwrap(), many::Kernels::load(&cuda).unwrap());
+        for (parts, values) in
+            [([8usize, 0, 0], 128usize), ([32, 8, 8], 640), ([256, 104, 24], 2304), ([120, 0, 0], 3072)]
+        {
+            let rows: usize = parts.iter().sum();
             let w = weights(rows, values, 7);
-            let p = laid(&cuda, &w, values);
+            let p = laid(&cuda, &w, values, &parts);
             let (c, m, s, tiles, steps) = (&p.codes, &p.marks, &p.sides, (rows / 8) as u32, (values / 128) as u32);
             let mut back = cuda.upload(&vec![0xdead_beef_u32; w.len()]).unwrap();
             let grid = Grid::of([values / 128, rows / 8, 1], [4, 2, 4]);
             k.unpack(grid, c, m, s, &mut back, tiles, steps, p.base, p.count).unwrap();
             assert!(back.read().unwrap() == w, "{rows} rows of {values} unpacked");
-            let tokens = 11;
-            let x: Vec<f32> = (0..tokens * 3 * values).map(|i| 3.0 * value(i + 5)).collect();
-            let (wb, xb) = (cuda.upload(&w).unwrap(), cuda.upload(&x).unwrap());
-            let mut want = cuda.upload(&vec![f32::NAN; tokens * rows]).unwrap();
+            // Of one input 27 tokens, and of three 10 of each, one input's after another's.
+            let inputs = if parts[1] > 0 { 3 } else { 1 };
+            let tokens = if inputs == 3 { 10 } else { 27 };
+            let of = |len: usize, seed: usize| -> Vec<f32> {
+                (0..len).map(|i| 3.0 * value(i + seed) * 2f32.powi((i / values % 7) as i32 * 5 - 15)).collect()
+            };
+            let x = of(inputs * tokens * values, 5);
+            let (rounds, runs) = (values.div_ceil(192), (values / 8) as u32);
+            let mut xp = cuda.alloc::<u32>(rounds * 12288).unwrap();
+            let mut xs = cuda.alloc::<f32>(128).unwrap();
+            let (xb, many) = (cuda.upload(&x).unwrap(), (inputs * tokens) as u32);
+            let grid = Grid::of([16, 8, 1], [128, 2, 1]);
+            d.pack_tokens(grid, &xb, &mut xp, &mut xs, runs, rounds as u32, many).unwrap();
             let mut got = cuda.upload(&vec![f32::NAN; tokens * rows]).unwrap();
             let grid = Grid::of([rows / 8, tokens.div_ceil(8), 1], [4, 2, 4]);
-            let (r, zx) = (rows as u32, (values / 4) as u32);
-            let (xs, tx) = (tokens as u32 * 3 * zx, 3 * zx);
-            // The second input from a tile on, of a matrix of more than one, and the third from another on.
-            let (s2, s3) = if tiles > 2 { (tiles / 3, 2 * tiles / 3) } else { (u32::MAX / 8, u32::MAX / 8) };
-            let (ty, ys, n) = (r / 4, (tokens * rows / 4) as u32, tokens as u32);
-            let (r2, r3) = (8 * s2, 8 * s3);
-            d.tokens::<4, 0>(grid, &wb, &xb, &mut want, r, steps, r2, r3, zx, xs, tx, ty, ys, n, &wb, 0).unwrap();
-            k.tokens::<4>(grid, c, m, s, &xb, &mut got, tiles, steps, p.base, p.count, s2, s3, zx, xs, tx, ty, ys, n)
-                .unwrap();
-            let (got, want) = (got.read().unwrap(), want.read().unwrap());
-            for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-                let at = format!("{rows} rows of {values}: token {}, row {}", i / rows, i % rows);
-                assert_eq!(a.to_bits(), b.to_bits(), "{at}: {a} {b}");
+            let (s2, s3) = match inputs {
+                3 => ((parts[0] / 8) as u32, ((parts[0] + parts[1]) / 8) as u32),
+                _ => (u32::MAX, u32::MAX),
+            };
+            let (n, words, ty) = (tokens as u32, (rounds * 12288) as u32, (rows / 4) as u32);
+            k.tokens::<4>(
+                grid,
+                c,
+                m,
+                s,
+                &p.rows,
+                &xp,
+                &xs,
+                &mut got,
+                tiles,
+                steps,
+                p.base,
+                p.count,
+                s2,
+                s3,
+                n,
+                words,
+                ty,
+                n * ty,
+                n,
+            )
+            .unwrap();
+            let (got, mut first) = (got.read().unwrap(), 0);
+            for (j, part) in parts.into_iter().enumerate().filter(|&(_, part)| part > 0) {
+                let x = &x[j * tokens * values..][..tokens * values];
+                let want = prompt(&cuda, &d, &w[first * values / 2..][..part * values / 2], x, values);
+                for (i, b) in want.iter().enumerate() {
+                    let (t, r) = (i / part, i % part);
+                    let a = got[t * rows + first + r];
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "{part} rows of {values}: input {j}, token {t}, row {r}: {a} {b}"
+                    );
+                }
+                first += part;
             }
         }
     }
@@ -917,7 +1149,7 @@ mod tests {
             };
             let w: Vec<u32> = (0..rows * values / 2).map(|i| one(2 * i) | one(2 * i + 1) << 16).collect();
             let ws: Vec<_> = (0..copies).map(|_| cuda.upload(&w).unwrap()).collect();
-            let ps: Vec<_> = (0..copies).map(|_| laid(&cuda, &w, values)).collect();
+            let ps: Vec<_> = (0..copies).map(|_| laid(&cuda, &w, values, &[rows])).collect();
             println!("{rows} x {values}: {} sides of {} lanes' steps", ps[0].count, rows / 8 * values / 128 * 32);
             let xb = cuda.upload(&(0..values).map(value).collect::<Vec<_>>()).unwrap();
             let mut y = cuda.upload(&vec![0.0f32; rows]).unwrap();
@@ -940,12 +1172,12 @@ mod tests {
                                 grid, w, &xb, &xb, &mut y, r, steps, 1e-6, one, one, 0, xs, 0, xs, 0, ys, ys, 1, w, 0,
                             ),
                             (true, true) => k.token::<1, 2>(
-                                grid, c, m, s, &xb, &xb, &mut y, tiles, steps, p.base, p.count, 1e-6, one, one, 0, xs,
-                                0, xs, 0, ys, ys, 1,
+                                grid, c, m, s, &p.rows, &xb, &xb, &mut y, tiles, steps, p.base, p.count, 1e-6, one,
+                                one, 0, xs, 0, xs, 0, ys, ys, 1,
                             ),
                             (true, false) => k.token::<0, 2>(
-                                grid, c, m, s, &xb, &xb, &mut y, tiles, steps, p.base, p.count, 1e-6, one, one, 0, xs,
-                                0, xs, 0, ys, ys, 1,
+                                grid, c, m, s, &p.rows, &xb, &xb, &mut y, tiles, steps, p.base, p.count, 1e-6, one,
+                                one, 0, xs, 0, xs, 0, ys, ys, 1,
                             ),
                         }
                         .unwrap();

@@ -445,7 +445,7 @@ impl Engine {
             let words = loader.qkv(i)?;
             qkv.push(match kept[1][i] {
                 true => {
-                    layer.qkv = loader.packed(&words, layer.qkv.rows, n)?;
+                    layer.qkv = loader.packed(&words, &[layer.q.rows, layer.k.rows, layer.v.rows], n)?;
                     vec![]
                 }
                 false => copies(&nodes, &words, n)?,
@@ -453,7 +453,7 @@ impl Engine {
             let words = loader.wo(i)?;
             wo.push(match kept[0][i] {
                 true => {
-                    layer.wo = loader.packed(&words, n, nh)?;
+                    layer.wo = loader.packed(&words, &[n], nh)?;
                     vec![]
                 }
                 false => copies(&nodes, &words, nh)?,
