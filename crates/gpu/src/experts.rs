@@ -2649,7 +2649,9 @@ mod tests {
                 .map(|m| (cuda.alloc::<u32>(want[m].0.len()).unwrap(), cuda.alloc::<u32>(want[m].1.len()).unwrap()));
             for node in 0..2 {
                 let (own, part) = (node * 128..(node + 1) * 128, node * 64..(node + 1) * 64);
-                let laid = Experts::new(&source, own.clone(), part.clone(), |len| Ok::<_, ()>(vec![0u8; len])).unwrap();
+                let memory = Experts::<Vec<u8>>::bytes(&source, &own, &part).map(|len| vec![0; len]);
+                let laid =
+                    Experts::new(kernite_cpu::Grid::new(1, 4), &source, own.clone(), part.clone(), memory).unwrap();
                 for (m, (codes, scales)) in got.iter_mut().enumerate() {
                     let bytes = cuda.upload(laid.laid(m)).unwrap();
                     let (first, rows) = if m == 0 { (2 * own.start, 2 * own.len()) } else { (part.start, part.len()) };

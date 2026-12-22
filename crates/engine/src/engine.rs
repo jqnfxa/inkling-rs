@@ -538,16 +538,18 @@ impl Engine {
         }
         let free = cuda.memory()?.0.saturating_sub(reserve);
         let slots = experts::more(&cached.iter().collect::<Vec<_>>(), &hp, &prior, free, granule, most);
-        for (i, (cache, &slots)) in cached.iter_mut().zip(&slots).enumerate() {
+        let mut stage = experts::Stage::new(&cuda, &hp)?;
+        let mut caches: Vec<_> = cached.iter_mut().collect();
+        let coming = experts::grow(&hp, &mut caches, &slots)?;
+        experts::fill_grown(&cuda, &ck, &hp, &mut caches, &coming, &mut stage)?;
+        for i in 0..hp.n_phys {
             let layer = experts::read(&ck, &hp, i)?;
-            cache.grow(&hp, slots, &mut |e, m, codes, scales| layer.fill(e, m, codes, scales))?;
             at_nodes.push(experts::at_nodes(&hp, &layer, &nodes, stream.as_ref().map(|_| &cuda))?);
         }
         if let Some(stream) = &mut stream {
             stream.freeze(&cuda, &hp, &at_nodes)?;
         }
         let cached = cached.into_iter().map(RefCell::new).collect();
-        let stage = experts::Stage::new(&cuda, &hp)?;
         let sketches = weights.sketch.is_some();
         let given = Given {
             hp: hp.clone(),

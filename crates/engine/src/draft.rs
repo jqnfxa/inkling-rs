@@ -737,12 +737,7 @@ mod tests {
         let picked: Vec<f32> =
             tokens.iter().flat_map(|&t| &head.w[t as usize * n..(t as usize + 1) * n]).copied().collect();
         let picked = Mat::new(count, n, picked);
-        let rows = crate::weights::Dense {
-            w: cuda.upload(&super::words(&picked)).unwrap(),
-            rows: count,
-            k: n,
-            parts: std::iter::once(0..count).collect(),
-        };
+        let rows = crate::weights::Dense { w: cuda.upload(&super::words(&picked)).unwrap(), rows: count, k: n };
         let sketch = Sketch::of(&cuda, &k.dense, &rows).unwrap();
         let (head_gpu, tokens_gpu) = (cuda.upload(&super::words(&head)).unwrap(), cuda.upload(&tokens).unwrap());
         let (mut xq, mut xs) = (cuda.alloc::<u32>(8 * n / 2).unwrap(), cuda.alloc::<f32>(8 * 4).unwrap());

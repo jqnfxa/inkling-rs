@@ -3134,7 +3134,7 @@ mod tests {
         let (twin, again) = (2900, 3100);
         values.copy_within(twin * n..(twin + 1) * n, again * n);
         let words: Vec<u32> = values.chunks(2).map(|p| u32::from(p[0]) | u32::from(p[1]) << 16).collect();
-        let head = Dense { w: cuda.upload(&words).unwrap(), rows, k: n, parts: std::iter::once(0..rows).collect() };
+        let head = Dense { w: cuda.upload(&words).unwrap(), rows, k: n };
         let sketch = Sketch::of(&cuda, &k.dense, &head).unwrap();
         let near: Vec<f32> = (0..n).map(|_| 1.0 + 0.5 * u()).collect();
         let value = |r: usize, j: usize| f32::from_bits(u32::from(values[r * n + j]) << 16);

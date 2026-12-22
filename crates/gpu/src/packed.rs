@@ -32,49 +32,50 @@ pub struct Packed {
     pub base: u32,
 }
 
-/// Value `t` of the 4 of `m` of lane `lane`, of a step: its row in the tile, and its place in the row's step.
-fn place(lane: usize, m: usize, t: usize) -> (usize, usize) {
-    (lane / 4, 16 * m + 8 * (t / 2) + 2 * (lane % 4) + t % 2)
-}
-
 /// Packs the BF16 matrix `w` of rows of `k` values, two a word, the first in the low half: of a multiple of 8 rows, of
 /// a multiple of 128 values, 3072 at most.
 pub fn pack(w: &[u32], k: usize) -> Packed {
     let (steps, rows) = (k / STEP, w.len() / (k / 2).max(1));
     assert!(k.is_multiple_of(STEP) && (1..=STEPS).contains(&steps), "rows of {k} values");
     assert!(rows.is_multiple_of(TILE) && w.len() == rows * k / 2, "{} words of rows of {k}", w.len());
-    let upper = |v: u32| v >> 8 & 0x7f;
-    let mut count = [0usize; 128];
-    for &pair in w {
-        count[upper(pair) as usize] += 1;
-        count[upper(pair >> 16) as usize] += 1;
+    let mut count = [0usize; 256];
+    for pair in w {
+        let [_, a, _, b] = pair.to_le_bytes();
+        count[usize::from(a & 0x7f)] += 1;
+        count[usize::from(b & 0x7f)] += 1;
     }
     // The base that leaves the fewest values out, the largest of as many.
-    let inside = |base: usize| count[base..base + 8].iter().sum::<usize>();
-    let base = (0..=120).max_by_key(|&base| inside(base)).unwrap_or(0) as u32;
+    let inside = |&base: &usize| count[base..base + 8].iter().sum::<usize>();
+    let base = (0..=120).max_by_key(inside).unwrap_or(0) as u8;
     let tiles = rows / TILE;
-    let mut p = Packed { codes: vec![0; tiles * steps * 384], marks: vec![0; tiles * 64], sides: vec![], base };
-    for (tile, marks) in p.marks.as_chunks_mut::<64>().0.iter_mut().enumerate() {
-        for lane in 0..32 {
-            marks[2 * lane + 1] = (p.sides.len() / 8) as u32;
-            for s in 0..steps {
+    let mut p =
+        Packed { codes: vec![0; tiles * steps * 384], marks: vec![0; tiles * 64], sides: vec![], base: base.into() };
+    let codes = p.codes.chunks_exact_mut(steps * 384);
+    for ((tile, marks), codes) in w.chunks_exact(TILE * k / 2).zip(p.marks.as_chunks_mut::<64>().0).zip(codes) {
+        for (lane, marks) in marks.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            marks[1] = (p.sides.len() / 8) as u32;
+            let row = &tile[lane / 4 * k / 2..][..k / 2];
+            for (s, (row, codes)) in row.as_chunks::<64>().0.iter().zip(codes.as_chunks_mut::<384>().0).enumerate() {
                 let mut side = [0u32; 8];
-                let at = |q: usize| ((tile * steps + s) * 3 + q / 4) * 128 + 4 * lane + q % 4;
                 for m in 0..8 {
-                    for t in 0..4 {
-                        let (row, col) = place(lane, m, t);
-                        let col = s * STEP + col;
-                        let v = w[(tile * TILE + row) * k / 2 + col / 2] >> (16 * (col % 2)) & 0xffff;
-                        let (sign, far) = (v >> 15, upper(v).wrapping_sub(base));
-                        let past = if far < 8 { far } else { 0 };
-                        p.codes[at(m)] |= (v & 0xff) << (8 * t);
-                        let high = if m % 2 == 0 { sign << 7 | past } else { sign << 3 | past << 4 };
-                        p.codes[at(8 + m / 2)] |= high << (8 * t);
-                        side[m] |= (upper(v) ^ (base + past)) << (8 * t);
-                    }
+                    // The 4 values of `m`: a pair, and that 8 values on.
+                    let ([a, ah, b, bh], [c, ch, d, dh]) =
+                        (row[8 * m + lane % 4].to_le_bytes(), row[8 * m + 4 + lane % 4].to_le_bytes());
+                    let highs = [ah, bh, ch, dh];
+                    codes[128 * (m / 4) + 4 * lane + m % 4] = u32::from_le_bytes([a, b, c, d]);
+                    let codes_of = |h: u8| match (h & 0x7f).wrapping_sub(base) {
+                        far @ 0..8 => h & 0x80 | far,
+                        _ => h & 0x80,
+                    };
+                    let four = highs.map(codes_of);
+                    side[m] = u32::from_le_bytes(std::array::from_fn(|t| highs[t] ^ (four[t] + base)));
+                    // Of an odd `m`, the signs 4 bits lower and the others higher.
+                    let four = u32::from_le_bytes(four);
+                    codes[256 + 4 * lane + m / 2] |=
+                        if m % 2 == 0 { four } else { four << 4 & 0x7070_7070 | four >> 4 & 0x0808_0808 };
                 }
                 if side != [0; 8] {
-                    marks[2 * lane] |= 1 << s;
+                    marks[0] |= 1 << s;
                     p.sides.extend(side);
                 }
             }

@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use ik_cpu::Format;
 use ik_model::config::Hp;
@@ -521,12 +522,32 @@ fn config(hp: &Hp) -> serde_json::Value {
     })
 }
 
-/// A directory for a test's files, which is removed when this is dropped.
-pub struct Scratch(pub PathBuf);
+/// A directory for a test's files, which is removed when this is dropped, and the test's share of the GPU until then.
+pub struct Scratch(pub PathBuf, #[allow(dead_code)] Share);
+
+/// A test's share of the GPU: beside others', or all of it.
+#[allow(dead_code)]
+enum Share {
+    Beside(RwLockReadGuard<'static, ()>),
+    Alone(RwLockWriteGuard<'static, ()>),
+}
+
+/// The GPU, which the tests share.
+static GPU: RwLock<()> = RwLock::new(());
 
 impl Scratch {
+    /// Of a test that runs beside others.
     pub fn new(what: &str) -> Scratch {
-        Scratch(std::env::temp_dir().join(format!("ik-engine-{what}-{}", std::process::id())))
+        Scratch::of(what, Share::Beside(GPU.read().unwrap_or_else(PoisonError::into_inner)))
+    }
+
+    /// Of a test that runs while no other has a [`Scratch`], as one that counts the GPU's free memory does.
+    pub fn alone(what: &str) -> Scratch {
+        Scratch::of(what, Share::Alone(GPU.write().unwrap_or_else(PoisonError::into_inner)))
+    }
+
+    fn of(what: &str, share: Share) -> Scratch {
+        Scratch(std::env::temp_dir().join(format!("ik-engine-{what}-{}", std::process::id())), share)
     }
 }
 
@@ -1025,7 +1046,7 @@ mod tests {
             return;
         };
         let s = Synthetic::wide(5);
-        let dir = Scratch::new("growth");
+        let dir = Scratch::alone("growth");
         s.write(&dir.0).unwrap();
         let prompt: Vec<u32> = (0..1100).map(|i| (i * 7 % 50) as u32).collect();
         // What the engine leaves free with no experts, and with all of them.

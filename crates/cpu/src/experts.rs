@@ -7,7 +7,6 @@
 
 use std::array;
 use std::ops::{Deref, DerefMut, Range};
-use std::thread;
 
 use kernite_cpu::{Error, Grid, Items, Rows, launch};
 
@@ -147,22 +146,32 @@ pub struct Experts<B> {
 }
 
 impl<B: DerefMut<Target = [u8]>> Experts<B> {
-    /// The experts of `source` at a node that has pairs `own` of each and rows `rows` of down, each whole 16s, in
-    /// memory that `take` gives, of the length it is given.
-    pub fn new<E>(
-        source: &Source,
-        own: Range<usize>,
-        rows: Range<usize>,
-        mut take: impl FnMut(usize) -> Result<B, E>,
-    ) -> Result<Self, E> {
+    /// The bytes that the experts of `source` take, of gate and up and of down, at a node that has pairs `own` of each
+    /// and rows `rows` of down, each whole 16s.
+    pub fn bytes(source: &Source, own: &Range<usize>, rows: &Range<usize>) -> [usize; 2] {
         let Source { format, n, pairs, .. } = *source;
-        let count = source.factors[0].len();
         assert!(
             [own.start, own.end, rows.start, rows.end].iter().all(|b| b.is_multiple_of(16))
                 && own.end <= pairs
                 && rows.end <= n,
             "pairs {own:?} of {pairs} and rows {rows:?} of {n}"
         );
+        let count = source.factors[0].len();
+        [count * own.len() / 4 * format.laid(n), count * rows.len() / 8 * format.laid(pairs)]
+    }
+
+    /// The experts of `source` at that node, in the memory `gate_up` and `down`, of the [`bytes`](Experts::bytes) they
+    /// take, laid out there by launches of `grid`.
+    pub fn new(
+        grid: Grid,
+        source: &Source,
+        own: Range<usize>,
+        rows: Range<usize>,
+        [mut gate_up, mut down]: [B; 2],
+    ) -> Result<Self, Error> {
+        let Source { format, n, pairs, .. } = *source;
+        let count = source.factors[0].len();
+        assert_eq!([gate_up.len(), down.len()], Self::bytes(source, &own, &rows), "bytes of the experts' memory");
         let ([qw, sw], lw) = (format.row(n), format.laid(n));
         assert!(
             source.gate_up[0].len() == count * 2 * pairs * qw
@@ -170,8 +179,7 @@ impl<B: DerefMut<Target = [u8]>> Experts<B> {
                 && source.factors[1].len() == count
         );
         let blocks = own.len() / 4;
-        let mut gate_up = take(count * blocks * lw)?;
-        fill(&mut gate_up, lw, |block, out| {
+        fill(grid, &mut gate_up, lw, |block, out| {
             // Block `2 i + u` of an expert's is the gate rows, `u` 0, or the up rows of its pairs `8 i` to `8 i + 7`.
             let (e, b) = (block / blocks, block % blocks);
             let (mut codes, mut scales) = (Vec::with_capacity(8 * qw), Vec::with_capacity(8 * sw));
@@ -181,34 +189,27 @@ impl<B: DerefMut<Target = [u8]>> Experts<B> {
                 scales.extend_from_slice(&source.gate_up[1][at * sw..][..sw]);
             }
             format.lay(&codes, &scales, n, out);
-        });
+        })?;
         let ([qd, sd], ld) = (format.row(pairs), format.laid(pairs));
         assert!(source.down[0].len() == count * n * qd && source.down[1].len() == count * n * sd);
         let per = rows.len() / 8;
-        let mut down = take(count * per * ld)?;
-        fill(&mut down, ld, |block, out| {
+        fill(grid, &mut down, ld, |block, out| {
             let r = block / per * n + rows.start + 8 * (block % per);
             format.lay(&source.down[0][r * qd..][..8 * qd], &source.down[1][r * sd..][..8 * sd], pairs, out);
-        });
+        })?;
         let factors = source.factors.map(<[f32]>::to_vec);
         Ok(Experts { format, n, pairs, own, rows, gate_up, down, factors, beta: source.beta, lb: source.lb })
     }
 }
 
-/// Each block of `out`, of `width` bytes, laid out by `lay`, given its number, on as many threads as the system has.
-fn fill(out: &mut [u8], width: usize, lay: impl Fn(usize, &mut [u8]) + Sync) {
-    let blocks = out.len() / width;
-    let each = blocks.div_ceil(thread::available_parallelism().map_or(1, |n| n.get())).max(1);
-    thread::scope(|s| {
-        for (c, chunk) in out.chunks_mut(each * width).enumerate() {
-            let lay = &lay;
-            s.spawn(move || {
-                for (b, out) in chunk.chunks_exact_mut(width).enumerate() {
-                    lay(c * each + b, out);
-                }
-            });
+/// Each block of `out`, of `width` bytes, laid out by `lay`, given its number, by a launch of `grid`.
+fn fill(grid: Grid, out: &mut [u8], width: usize, lay: impl Fn(usize, &mut [u8]) + Sync) -> Result<(), Error> {
+    let blocks = Items::new(out.len() / width, Rows::new(out, width).by_rows(1));
+    launch(grid, |_| {
+        for (block, mut out) in &blocks {
+            lay(block, out.row_mut(block).unwrap_or_default());
         }
-    });
+    })
 }
 
 impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
@@ -567,7 +568,11 @@ mod tests {
                 let nodes: Vec<_> = own
                     .windows(2)
                     .zip(rows.windows(2))
-                    .map(|(o, r)| Experts::new(&layer.source(), o[0]..o[1], r[0]..r[1], |l| Ok::<_, ()>(vec![0; l])))
+                    .map(|(o, r)| {
+                        let (source, own, rows) = (layer.source(), o[0]..o[1], r[0]..r[1]);
+                        let memory = Experts::<Vec<u8>>::bytes(&source, &own, &rows).map(|len| vec![0; len]);
+                        Experts::new(Grid::new(1, 4), &source, own, rows, memory)
+                    })
                     .collect::<Result<_, _>>()
                     .unwrap();
                 let mut rooms: Vec<Room> = nodes.iter().map(|_| Room::default()).collect();

@@ -11,14 +11,11 @@ use kernite_cuda::{Buffer, Cuda, Grid, Plain};
 use crate::Result;
 use crate::shape::{GATES, HEAD, HEADS, KV, KV_HEADS, REL, WARP_ROWS, att_col};
 
-/// A BF16 matrix, its rows as words of two values, the first in the low half, as `gemv` reads them; made of parts, the
-/// rows of tensors one after another, each part's rounded up to a warp's 32 with rows of 0.
+/// A BF16 matrix, its rows as words of two values, the first in the low half, as `gemv` reads them.
 pub struct Dense {
     pub w: Buffer<u32>,
     pub rows: usize,
     pub k: usize,
-    /// The rows of each part.
-    pub parts: Vec<Range<usize>>,
 }
 
 /// A BF16 matrix of `rows` rows of `k` values, packed in 12 bits a value with no loss, as [`packed`](ik_gpu::packed)
@@ -240,7 +237,7 @@ impl Loader<'_> {
     pub fn matrix(&self, mut words: Vec<u32>, k: usize) -> Result<Dense> {
         let rows = words.len() / (k / 2);
         words.resize(words.len().max(1), 0);
-        Ok(Dense { w: self.upload(&words)?, rows, k, parts: std::iter::once(0..rows).collect() })
+        Ok(Dense { w: self.upload(&words)?, rows, k })
     }
 
     /// The BF16 matrix of `rows` rows of `k` values, of `words`, `[rows][k / 2]`, packed on the GPU; or of no words, its
@@ -263,8 +260,8 @@ impl Loader<'_> {
 
     /// The BF16 matrix of the tensors `parts`, each its name and rows, of `k` values each.
     pub fn dense(&self, parts: &[(String, usize)], k: usize) -> Result<Dense> {
-        let (ranges, rows) = layout(parts);
-        Ok(Dense { w: self.upload(&self.words_of(parts, k)?)?, rows, k, parts: ranges })
+        let (_, rows) = layout(parts);
+        Ok(Dense { w: self.upload(&self.words_of(parts, k)?)?, rows, k })
     }
 
     /// The words of the BF16 matrix of the tensors `parts`, as [`layout`] places their rows, of `k` values each.

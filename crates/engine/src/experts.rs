@@ -20,8 +20,8 @@ use kernite_cuda::{Buffer, Cuda, Unified};
 use kernite_graph_engine::{Near, Node};
 use zerocopy::IntoBytes;
 
+use crate::Result;
 use crate::shape::EXPERTS;
-use crate::{Error, Result};
 
 /// What `table` holds of an expert that the cache does not: a number not below any count of slots.
 pub const NONE: u32 = u32::MAX;
@@ -88,21 +88,7 @@ impl Bank {
         }
         Ok(())
     }
-
-    /// Writes to slot `slot` an expert's `codes` and `scales` of the matrix, as the bank has them.
-    fn write(&mut self, slot: usize, codes: &[u8], scales: &[u8]) -> Result<()> {
-        for (buffer, data) in [(&mut self.codes, codes), (&mut self.scales, scales)] {
-            let words: Vec<u32> = data.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w)).collect();
-            let at = slot * words.len();
-            buffer.part_mut(at..at + words.len())?.write(&words)?;
-        }
-        Ok(())
-    }
 }
-
-/// Fills an expert's codes and scales of a matrix, as the checkpoint has them: `fill(expert, matrix, codes, scales)`,
-/// of gate_up, 0, or down, 1.
-pub type Fill<'a> = dyn FnMut(usize, usize, &mut [u8], &mut [u8]) -> Result<()> + 'a;
 
 /// The experts of a layer that the GPU's cache holds: the first `slots` of its order, each in the slot of its place in
 /// it.
@@ -151,37 +137,6 @@ impl Cached {
     /// The codes and scales of a slot of gate_up and of down, as the banks hold them.
     pub fn each(&self, hp: &Hp) -> [[usize; 2]; 2] {
         each(hp, self.format)
-    }
-
-    /// Writes expert `e`'s gate_up and down to slot `slot`, with what `fill` gives.
-    fn write(&mut self, hp: &Hp, slot: usize, e: usize, fill: &mut Fill) -> Result<()> {
-        let (n, nff) = (hp.n_embd, hp.n_ff_exp);
-        for (m, rows, k) in [(0, 2 * nff, n), (1, n, nff)] {
-            let [qw, sw] = self.format.row(k);
-            let (mut codes, mut scales) = (vec![0; rows * qw], vec![0; rows * sw]);
-            fill(e, m, &mut codes, &mut scales)?;
-            tile(m == 0, rows, &mut codes, &mut scales)?;
-            let bank = if m == 0 { &mut self.gate_up } else { &mut self.down };
-            bank.write(slot, &codes, &scales)?;
-        }
-        Ok(())
-    }
-
-    /// Takes slots, so that it holds the first `slots` of its order, those that it did not, with what `fill` gives.
-    pub fn grow(&mut self, hp: &Hp, slots: usize, fill: &mut Fill) -> Result<()> {
-        let slots = slots.min(EXPERTS);
-        if slots <= self.slots {
-            return Ok(());
-        }
-        let [gu, d] = self.each(hp);
-        self.gate_up.resize(slots, gu)?;
-        self.down.resize(slots, d)?;
-        for slot in self.slots..slots {
-            self.write(hp, slot, self.order[slot], fill)?;
-            self.held.set(self.order[slot], slot as u32);
-        }
-        self.slots = slots;
-        Ok(self.table.write(&self.held.all())?)
     }
 
     /// The swaps that put in the cache experts used more than some it holds, by `uses` of each, `most` at most, as
@@ -584,6 +539,26 @@ pub fn kind(ck: &Checkpoint, hp: &Hp, i: usize) -> Result<(Format, [Vec<f32>; 2]
     Ok((format, [gf, df]))
 }
 
+/// The bytes of tensor `name` of the checkpoint, which must be of `dtype` and `shape`, read by threads at once, in a
+/// grid on no CPU in particular, as [`load`]'s: one takes 0.4 s to copy a layer's experts out of the system's cache.
+fn bytes(ck: &Checkpoint, name: &str, dtype: Dtype, shape: &[usize]) -> Result<Vec<u8>> {
+    const CHUNK: usize = 4 << 20;
+    let t = ck.of(name, dtype, shape)?;
+    let mut all = vec![0; t.nbytes()];
+    let (chunks, failed) = (Mutex::new(all.chunks_mut(CHUNK).enumerate()), Mutex::new(Ok(())));
+    kernite_cpu::launch(kernite_cpu::Grid::new(1, kernite_cpu::most()?), |_| {
+        // The lock is of the take alone, not of the read.
+        let next = || lock(&chunks).next();
+        while let Some((c, chunk)) = next() {
+            if let Err(error) = ck.read(t, c * CHUNK, chunk) {
+                *lock(&failed) = Err(error);
+            }
+        }
+    })?;
+    failed.into_inner().unwrap_or_else(PoisonError::into_inner)?;
+    Ok(all)
+}
+
 /// The experts of layer `i` as the checkpoint has them.
 pub fn read(ck: &Checkpoint, hp: &Hp, i: usize) -> Result<Checkpointed> {
     let (format, factors) = kind(ck, hp, i)?;
@@ -592,23 +567,12 @@ pub fn read(ck: &Checkpoint, hp: &Hp, i: usize) -> Result<Checkpointed> {
     for m in 0..2 {
         let (name, rows, k) = matrix(hp, i, m);
         let [qw, sw] = format.row(k);
-        let codes = ck.bytes(&format!("{name}_weight"), qt, &[hp.n_expert, rows, qw])?;
-        let scales = ck.bytes(&format!("{name}_weight_scale"), st, &[hp.n_expert, rows, sw])?;
+        let codes = bytes(ck, &format!("{name}_weight"), qt, &[hp.n_expert, rows, qw])?;
+        let scales = bytes(ck, &format!("{name}_weight_scale"), st, &[hp.n_expert, rows, sw])?;
         parts.push((codes, scales));
     }
     let [(gq, gs), (dq, ds)]: [_; 2] = parts.try_into().map_err(|_| "two matrices")?;
     Ok(Checkpointed { format, codes: [gq, dq], scales: [gs, ds], factors })
-}
-
-impl Checkpointed {
-    /// Fills `codes` and `scales` with expert `e`'s of matrix `m`, as [`Fill`] does.
-    pub fn fill(&self, e: usize, m: usize, codes: &mut [u8], scales: &mut [u8]) -> Result<()> {
-        let (c, s) = (&self.codes[m], &self.scales[m]);
-        let (c, s) = (c.get(e * codes.len()..(e + 1) * codes.len()), s.get(e * scales.len()..(e + 1) * scales.len()));
-        codes.copy_from_slice(c.ok_or("an expert past the layer's")?);
-        scales.copy_from_slice(s.ok_or("an expert past the layer's")?);
-        Ok(())
-    }
 }
 
 /// The swaps that put experts used more than some of `held` in their slots, by `uses` of each, `most` at most: each of
@@ -710,7 +674,7 @@ pub fn rows(n: usize, p: usize, nodes: usize) -> Range<usize> {
     p * n / nodes..(p + 1) * n / nodes
 }
 
-/// The experts of `layer` at each of `nodes`, in memory of each. With `pin`, the GPU that copies from the memory
+/// The experts of `layer` at each of `nodes`, in memory of each, laid out by its CPUs. With `pin`, the GPU that copies from the memory
 /// page-locked, the memory is page-locked once before it is written: pages that the system gives then stay on the node
 /// when the memory is page-locked again, where it would otherwise move those it had put where it moves pages from,
 /// to any node.
@@ -734,18 +698,32 @@ pub fn at_nodes(
         let (n, count) = (hp.n_embd, nodes.len());
         return Err(format!("{n} values of a token for {count} nodes: no multiple of 16 for each").into());
     }
-    let each = nodes.iter().enumerate().map(|(p, node)| {
+    let mut memory = vec![];
+    for (p, node) in nodes.iter().enumerate() {
         let (pairs, rows) = (pairs(hp.n_ff_exp, p, nodes.len()), rows(hp.n_embd, p, nodes.len()));
-        let room = |len| {
+        let mut parts = vec![];
+        for len in Experts::<Near<u8>>::bytes(&source, &pairs, &rows) {
             let mut near = node.zeros::<u8>(len)?;
             if let Some(cuda) = pin {
                 drop(cuda.register(&mut near[..])?);
             }
-            Ok::<_, Error>(near)
+            parts.push(near);
+        }
+        let parts: [_; 2] = parts.try_into().map_err(|_| "two matrices")?;
+        memory.push((node.cpus(), pairs, rows, parts));
+    }
+    // Each node's on a thread of its own, as a launch on a node's CPUs puts the thread that makes it on one of them.
+    std::thread::scope(|s| {
+        let lay = |(cpus, pairs, rows, parts): (Vec<usize>, _, _, _)| {
+            let source = &source;
+            s.spawn(move || Experts::new(kernite_cpu::Grid::new(1, cpus.len()).on(&cpus), source, pairs, rows, parts))
         };
-        Experts::new(&source, pairs, rows, room).map(Arc::new)
-    });
-    each.collect()
+        let laid: Vec<_> = memory.into_iter().map(lay).collect();
+        let of = |laid: std::thread::ScopedJoinHandle<_>| -> Result<_> {
+            Ok(Arc::new(laid.join().map_err(|_| "a thread that lays out a node's experts panicked")??))
+        };
+        laid.into_iter().map(of).collect()
+    })
 }
 
 #[cfg(test)]
