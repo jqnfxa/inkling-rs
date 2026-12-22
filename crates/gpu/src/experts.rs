@@ -596,7 +596,10 @@ pub mod kernels {
         let (t, n, nn, r, rr, p, two, pm): (f32, f32, f32, f32, f32, f32, f32, f32);
         let ni: s32;
         mul.rn.f32(t, x, 1.442_695_04);
-        cvt.rni.f32.f32(n, t);
+        // The whole number nearest `t`, ties to even, as the last bits of `t + 1.5 2^23`: the GPU adds four times as
+        // fast as it rounds and converts.
+        add.rn.f32(t, t, 12_582_912.0);
+        sub.rn.f32(n, t, 12_582_912.0);
         neg.f32(nn, n);
         fma.rn.f32(r, nn, 0.693_359_4, x);
         fma.rn.f32(r, nn, -2.121_944_4e-4, r);
@@ -606,7 +609,7 @@ pub mod kernels {
         }
         mul.rn.f32(rr, r, r);
         fma.rn.f32(p, p, rr, r);
-        cvt.rzi.s32.f32(ni, n);
+        mov.b32(ni, t);
         add.s32(ni, ni, 127);
         shl.b32(ni, ni, 23);
         mov.b32(two, ni);
@@ -614,15 +617,20 @@ pub mod kernels {
         fma.rn.f32(y, p, two, pm);
     }
 
+    /// What [`situ`] multiplies by: `2 / beta`, `2 / lb` and `beta lb`.
+    fn situ_by(by: [f32; 3], beta: f32, lb: f32) {
+        div.rn.f32(by[0], 2.0, beta);
+        div.rn.f32(by[1], 2.0, lb);
+        mul.rn.f32(by[2], beta, lb);
+    }
+
     /// The activation of a pair's gate `g` and up `u` into `a`, as `ik_model::numerics::situ` works it out, bit for
     /// bit: of `e1 = em1(2 g / beta)`, `e2 = em1(-g)` and `e3 = em1(2 u / lb)`, `(e1 e3 beta lb) / ((e1 + 2) (e2 + 2)
-    /// (e3 + 2))`, the exponents of `e1` and `e3` held to -20 to 20 and of `e2` to -20 to 80.
-    fn situ(a: f32, g: f32, u: f32, beta: f32, lb: f32) {
-        let (sg, su, product, t, e1, e2, e3, d, f): (f32, f32, f32, f32, f32, f32, f32, f32, f32);
-        div.rn.f32(sg, 2.0, beta);
-        div.rn.f32(su, 2.0, lb);
-        mul.rn.f32(product, beta, lb);
-        mul.rn.f32(t, sg, g);
+    /// (e3 + 2))`, the exponents of `e1` and `e3` held to -20 to 20 and of `e2` to -20 to 80. `by` has `2 / beta`, `2 / lb`
+    /// and `beta lb`, [`situ_by`], once for all of a thread's.
+    fn situ(a: f32, g: f32, u: f32, by: [f32; 3]) {
+        let (t, e1, e2, e3, d, f): (f32, f32, f32, f32, f32, f32);
+        mul.rn.f32(t, by[0], g);
         max.f32(t, t, -20.0);
         min.f32(t, t, 20.0);
         em1(e1, t);
@@ -630,7 +638,7 @@ pub mod kernels {
         max.f32(t, t, -20.0);
         min.f32(t, t, 80.0);
         em1(e2, t);
-        mul.rn.f32(t, su, u);
+        mul.rn.f32(t, by[1], u);
         max.f32(t, t, -20.0);
         min.f32(t, t, 20.0);
         em1(e3, t);
@@ -640,7 +648,7 @@ pub mod kernels {
         add.rn.f32(f, e3, 2.0);
         mul.rn.f32(d, d, f);
         mul.rn.f32(t, e1, e3);
-        mul.rn.f32(t, t, product);
+        mul.rn.f32(t, t, by[2]);
         div.rn.f32(a, t, d);
     }
 
@@ -1225,8 +1233,9 @@ pub mod kernels {
             ret();
         }
         if UP == 1 {
-            let act: f32;
-            situ(act, gate, up, beta, lb);
+            let (act, by): (f32, [f32; 3]);
+            situ_by(by, beta, lb);
+            situ(act, gate, up, by);
             setp.ge.u32(past, c, 1);
             if past {
                 ret();
@@ -1559,13 +1568,15 @@ pub mod kernels {
         mov.u32(g, tid.y);
         let tiles = 16 - 8 * UP;
         if UP == 1 {
+            let by: [f32; 3];
+            situ_by(by, beta, lb);
             for n in 0..4 {
                 for j in 0..2 {
                     for h in 0..2 {
                         for p in 0..2 {
                             let k = 16 * n + 8 * j + 4 * h + p;
                             let act: f32;
-                            situ(act, acc[k], acc[k + 2], beta, lb);
+                            situ(act, acc[k], acc[k + 2], by);
                             mov.f32(acc[8 * n + 4 * j + 2 * h + p], act);
                         }
                     }
@@ -2359,6 +2370,8 @@ mod tests {
     use ik_cpu::{Experts, Format, Source};
     use ik_model::numerics::{self, Mxfp8, Nvfp4};
     use kernite_cuda::{Buffer, Cuda, Grid};
+    const ITEM: usize = 32;
+    const BLOCK: [usize; 3] = [4, 8, 4];
 
     use super::kernels::Kernels;
 
@@ -2610,6 +2623,75 @@ mod tests {
                     assert_eq!(first(&y[pr * outs..][..outs], &want), None, "{format:?}, up {up}, pair {pr}");
                 }
             }
+        }
+    }
+
+    /// How long the products of a batch take, of a prompt's visit of 2048 tokens: 16384 pairs of 118 experts, some of
+    /// 10 times as many as others, of matrices of Inkling-2-Mini's sizes. Run it alone, with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a probe of a kernel's speed, for a GPU that runs nothing else"]
+    fn bench_of_a_batch() {
+        let cuda = Cuda::new().unwrap();
+        let k = Kernels::load(&cuda).unwrap();
+        let (slots, tokens, n, nff) = (118usize, 2048usize, 2304usize, 1152usize);
+        // Of each expert, its pairs, in items one after another.
+        let share = |e: usize| 1.0 / (12 + e * 37 % slots) as f64;
+        let all: f64 = (0..slots).map(share).sum();
+        let picked: Vec<usize> = (0..slots).map(|e| (share(e) / all * 16384.0) as usize).collect();
+        let of: Vec<(usize, usize)> =
+            (0..slots).flat_map(|e| (0..picked[e].div_ceil(ITEM)).map(move |i| (e, i))).collect();
+        let count = of.len();
+        let items: Vec<u32> = of.iter().flat_map(|&(e, _)| [e as u32, e as u32]).collect();
+        let mut toks = vec![u32::MAX; ITEM * count];
+        for (y, &(e, i)) in of.iter().enumerate() {
+            for r in 0..(picked[e] - ITEM * i).min(ITEM) {
+                toks[8 * (y + r / 8 * count) + r % 8] = ((e * 131 + (ITEM * i + r) * 7) % tokens) as u32;
+            }
+        }
+        let words = |len: usize, mask: u32| -> Buffer<u32> {
+            let mut h = 0x9e37_79b9u32;
+            let mut word = || {
+                h = h.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (h ^ h >> 15) & mask
+            };
+            cuda.upload(&(0..len).map(|_| word()).collect::<Vec<u32>>()).unwrap()
+        };
+        let (ib, tb) = (cuda.upload(&items).unwrap(), cuda.upload(&toks).unwrap());
+        let ones = cuda.upload(&vec![1.0f32; ITEM * count + tokens]).unwrap();
+        for (up, fp8) in [(true, false), (false, false), (true, true), (false, true)] {
+            let (rows, len, outs) = if up { (2 * nff, n, nff) } else { (n, nff, n) };
+            let (each, step) = if fp8 { (4, 32) } else { (8, 64) };
+            let (cells, inputs) = (slots * rows * len, if up { tokens } else { ITEM * count });
+            let (c, s) = (words(cells / each, 0x3f3f_3f3f), words(cells / if fp8 { 128 } else { 64 }, 0x3f3f_3f3f));
+            let (xc, xs) = (words(inputs * len / each, 0x3f3f_3f3f), words(inputs * len / step, 0x3f3f_3f3f));
+            let mut y = cuda.alloc::<f32>(ITEM * count * outs).unwrap();
+            let g = Grid::of([rows / 256, count, 1], BLOCK);
+            let p = [rows / 16, len / step, slots, outs / 4, tokens].map(|v| v as u32);
+            macro_rules! run {
+                ($up:literal, $fp8:literal) => {
+                    k.batch::<$up, $fp8>(
+                        g, &c, &s, &ones, &ib, &tb, &xc, &xs, &ones, &mut y, p[0], p[1], p[2], p[3], p[4], BETA, LB,
+                    )
+                };
+            }
+            let mut best = f64::MAX;
+            for _ in 0..12 {
+                cuda.sync().unwrap();
+                let from = std::time::Instant::now();
+                for _ in 0..8 {
+                    match (up, fp8) {
+                        (true, false) => run!(1, 0),
+                        (false, false) => run!(0, 0),
+                        (true, true) => run!(1, 1),
+                        (false, true) => run!(0, 1),
+                    }
+                    .unwrap();
+                }
+                cuda.sync().unwrap();
+                best = best.min(from.elapsed().as_secs_f64() / 8.0);
+            }
+            let flops = 2.0 * 16384.0 * (rows * len) as f64;
+            println!("BATCH up {up} fp8 {fp8}: {count} items, {:.0} us, {:.0} TFLOPS", best * 1e6, flops / best / 1e12);
         }
     }
 
