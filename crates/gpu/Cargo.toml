@@ -1,0 +1,26 @@
+[package]
+name = "ik-gpu"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "GPU kernels of the Inkling-2-Mini engine, safe kernels of kernite's for sm_120"
+
+# The GPUs the engine is built for: `sm_120`'s family, whose tensor cores multiply FP4 and FP8 as they are. `ampere` is
+# refused, as src/lib.rs says.
+[features]
+default = ["blackwell"]
+ampere = []
+blackwell = []
+
+[dependencies]
+kernite-macros.workspace = true
+kernite-cuda.workspace = true
+
+[dev-dependencies]
+ik-cpu = { path = "../cpu" }
+ik-model = { path = "../model" }
+kernite-cpu.workspace = true
+kernite-dense.workspace = true
+
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ik-kernels", "crates/ik-engine"]
+members = ["crates/model", "crates/gpu", "crates/cpu", "crates/engine", "crates/server"]
 
 [workspace.package]
 edition = "2024"
@@ -17,3 +17,22 @@ lto = "thin"
 
 [profile.dev]
 opt-level = 1
+
+# kernite's macros compile and prove the kernels: optimized, ik-gpu's take a sixth of the time.
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.release.build-override]
+opt-level = 3
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# kernite of the checkout beside this one, ahead of what crates.io has.
+[workspace.dependencies]
+kernite-macros = { path = "../kgen/crates/macros" }
+kernite-cuda = { path = "../kgen/crates/cuda" }
+kernite-cpu = { path = "../kgen/crates/cpu" }
+kernite-graph = { path = "../kgen/crates/graph" }
+kernite-graph-engine = { path = "../kgen/crates/graph-engine" }
+kernite-dense = { path = "../kgen/crates/dense" }
