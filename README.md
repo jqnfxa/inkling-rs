@@ -59,8 +59,8 @@ counts): `./run-inkling-rs.sh --tools` turns on the chat UI's tools (below), `--
 The server's engine flags: `--ctx N` the longest sequence (16384), or the longest whose caches the GPU's memory holds
 where that is shorter; `--nodes N` the NUMA nodes it takes, 1, 2, 4 or 8 (the machine's); `--batch N` the most tokens of
 a prompt a step takes at once, a multiple of 16 (by the GPU's free memory: 512 from 3 GiB, else 256); `--long N` the
-most of a prompt of more than 4 batches, with memory the cache of experts gives back until it ends (`--batch`'s where
-that is given, else 3072 from 12 GiB, 4096 from 3 GiB, a batch's under that); `--reserve MiB` the GPU's memory that the
+most of a prompt of more than a batch, with memory the cache of experts gives back until it ends (`--batch`'s where
+that is given, else 4096 from 3 GiB, a batch's under that); `--reserve MiB` the GPU's memory that the
 caches leave free (a 32nd of it, 64 to 512); `--slots N` the most experts of a layer the cache holds; `--draft N` the
 guesses the drafter makes each cycle, under 8, of which a cycle checks those it is sure of (0, none: below).
 
@@ -261,15 +261,17 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   move pages that it holds for movable memory off their node as it locks them. On this PC's RTX 5070 Ti, held to 1800
   MiB free, a 2K prompt reads at 267 t/s, and a 4K one at 267 with a batch of 256; with all its memory, in steps of
   512, an 8K one at 3225, and a 16K one at 3111.
-- Long prompts: a prompt of more than 4 batches takes steps of more tokens, by `--long`, with memory that the cache of
-  experts gives back, each layer's least used experts, and the sliding windows' rings made again for them, each window's
+- Long prompts: a prompt of more than a batch takes equal steps of more tokens, by `--long`, with memory that the cache
+  of experts gives back, each layer's least used experts, and the sliding windows' rings made again for them, each window's
   positions copied to the rows they go to; as the prompt ends, the cache takes back as many, the most used first, read
-  from the checkpoint as swaps are, and swaps as many more as the steps of a batch would have. A prompt of more than 4
+  from the checkpoint as swaps are, and swaps as many more as the steps of a batch would have. A prompt of more than 2
   such steps, where the GPU holds all of the vocabulary head and streams experts, lends the cache the head's memory too:
   the nodes hold the head as well, and the GPU copies it back from them beside the last step, whose logits it then works
   out (16K prompts 4.0% faster, 32K 6.0%, as measured when it came). A larger step gives each expert more tokens, and
-  does the work that does not grow with them fewer times. On this PC's RTX 5070 Ti, a 4K prompt reads at 5410 t/s, an 8K
-  one at 5720, a 16K one at 6120 and a 32K one at 5720.
+  does the work that does not grow with them fewer times. Equal
+  steps take less memory than a whole one and what is left: 5000 tokens read 1.19 times as fast. On this PC's RTX 5070
+  Ti, a 1K prompt reads at 3740 t/s, a 2K one at 5360, a 4K one at 5970, an 8K one at 6550, a 16K one at 6870 and a
+  32K one at 6510.
 - Long decodings: past 256 tokens decoded after a prompt, the steps take 16 tokens at most, and the cache takes the
   memory of the batch's, read as the long prompt's end reads them, or where the GPU streams experts copied from the
   nodes beside the steps as swaps are, until a prompt of more tokens takes it back. On this PC, the cache holds some 90

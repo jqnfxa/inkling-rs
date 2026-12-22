@@ -46,12 +46,11 @@ pub struct Options {
     /// streaming of those its cache does not hold, and the steps' work that does not grow with their tokens is done
     /// fewer times; on the smallest GPUs, its memory is the attention's ring's.
     pub batch: Option<usize>,
-    /// The most tokens of a step of a prompt of more than [`LONG`] batches, with memory that the cache of experts gives
+    /// The most tokens of a step of a prompt of more tokens than a batch, with memory that the cache of experts gives
     /// back until the prompt ends, as much as the memory holds beside the caches of K and V of the prompt's end, a
-    /// multiple of 16; where none, a batch's where that is given, else by the memory free at the start: 3072 from 12
-    /// GiB, as more would take experts that the cache holds the most often, 4096 from 3 GiB, as there the GPU streams
-    /// many, and a batch's under that. Of steps of 3072, prompts of 5000 and 32768 tokens took 0.88 and 5.25 s where
-    /// those of 2048 took 0.92 and 5.47; of 8192 and 16384, as long.
+    /// multiple of 16; where none, a batch's where that is given, else by the memory free at the start: 4096 from 3
+    /// GiB, and a batch's under that. Steps of up to 6144 took more of the cache than they saved: on this PC, 12288
+    /// tokens took 2.18 s where those of 4096 took 1.82.
     pub long: Option<usize>,
     /// How many layers' attention output projections the GPU holds, of the layers a token visits the most first, the
     /// nodes holding the others'; where none, as many as leave room for the caches of K and V of [`KEPT_CTX`] tokens,
@@ -92,9 +91,6 @@ impl Default for Options {
         }
     }
 }
-
-/// The batches past which a prompt takes steps of the most tokens of [`Options::batch`].
-pub const LONG: usize = 4;
 
 /// The engine of a sequence, a [`Decoder`]: a token fed gives the logits of the next, and joins the sequence.
 pub struct Engine {
@@ -264,9 +260,9 @@ const LONG_KEEP: usize = 64 << 20;
 /// A prompt of more steps than these, of more tokens than a batch's, lends them the GPU's vocabulary head as well as
 /// its sketch, where the nodes hold the head and the GPU streams experts: the cache takes its memory, and the GPU
 /// copies it back beside the last step. Of a prompt of 32768 tokens in 16 steps, the cache held 96.4% of the experts
-/// used where it held 94.8%, and the prompt took 6.03 s where it took 6.40; of 16384 in 8, 2.83 s where 2.95; of 8192
-/// in 4, as long, where the first 32 tokens decoded after took 11 ms more, as the cache took its experts back.
-const LEND: usize = 4;
+/// used where it held 94.8%, and the prompt took 6.03 s where it took 6.40; of 16384 in 4, 2.37 s where 2.54,
+/// and of 12288 in 3, 1.83 where 1.88; of 8192 in 2, longer.
+const LEND: usize = 2;
 
 /// The experts of a layer that the cache takes then at most: a round's reads and copies, of each layer at once, take
 /// some milliseconds, and a cache that starts cold holds most of what is used within some hundreds of tokens.
@@ -346,7 +342,6 @@ impl Engine {
             _ => 256,
         });
         let most = options.long.or(options.batch).unwrap_or(match free >> 30 {
-            12.. => 3072,
             3.. => 4096,
             _ => batch,
         });
@@ -776,12 +771,15 @@ impl Engine {
         Ok(logits.chunks(padded).take(tokens.len()).map(|l| l[..vocab].to_vec()).collect())
     }
 
-    /// The most tokens of the steps of `len` tokens after the sequence's: of more than [`LONG`] batches, the most of a
-    /// long prompt's, or half as many, again and again, until the memory holds them with what the cache of experts
-    /// gives back, beside the caches of K and V of the steps' end; else a batch's.
+    /// The most tokens of the steps of `len` tokens after the sequence's: of more than a batch, the most of a long
+    /// prompt's, or half as many, again and again, until the memory holds them with what the cache of experts gives
+    /// back, beside the caches of K and V of the steps' end; and then as many steps of as many tokens each, which take
+    /// the least memory; else a batch's. A prompt of 2048 tokens took 0.37 s in a step where it took 0.67 in 4 batches,
+    /// and 64 tokens decoded after it 0.03 s more, as the cache took its experts back; one of 5000 took 0.80 s in equal
+    /// steps where it took 0.95 in one of 4096 and the rest.
     pub(crate) fn long(&mut self, len: usize) -> Result<usize> {
         let most = self.memory.most().min(len.next_multiple_of(16));
-        if len <= LONG * self.batch || most <= self.batch || self.memory.ring().is_some() {
+        if most <= self.batch || self.memory.ring().is_some() {
             return Ok(self.batch);
         }
         let (cuda, hp, w) = (&self.graph.env().cuda, &self.hp, &self.graph.env().weights);
@@ -795,7 +793,7 @@ impl Engine {
         while b > self.batch && self.memory.bytes(hp, w, b, granule)?.saturating_sub(base) > room {
             b = (b / 2).next_multiple_of(16);
         }
-        Ok(b.max(self.batch))
+        Ok(len.div_ceil(len.div_ceil(b)).next_multiple_of(16).max(self.batch))
     }
 
     /// The GPU's memory that steps of `batch` tokens keep free: the reserve, or [`LONG_KEEP`] of a long prompt's.
@@ -1191,8 +1189,8 @@ impl Decoder for Engine {
         Ok((logits, reused))
     }
 
-    /// The tokens, in steps of a batch's most at once, the last one's logits: of more than [`LONG`] batches, in steps
-    /// of more, as [`long`](Engine::long) says, with memory that the cache of experts gives back until they end. Tokens
+    /// The tokens, in steps of a batch's most at once, the last one's logits: of more than a batch, in steps of more,
+    /// as [`long`](Engine::long) says, with memory that the cache of experts gives back until they end. Tokens
     /// that the steps' batch holds now, of a decoding's past [`SETTLE`] too, are its steps'.
     fn extend(&mut self, tokens: &[u32], progress: &mut dyn FnMut(usize)) -> Result<Vec<f32>> {
         self.settle()?;

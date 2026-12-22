@@ -1194,8 +1194,8 @@ mod tests {
         by_token(&mut engine, got);
     }
 
-    /// A prompt of more than [`LONG`](crate::engine::LONG) batches is taken in steps of the most tokens of a long one,
-    /// with memory that the cache of experts gives back, and the sliding windows' rings made again for them, of more
+    /// A prompt of more tokens than a batch is taken in equal steps, of the most tokens of a long one's at most, with
+    /// memory that the cache of experts gives back, and the sliding windows' rings made again for them, of more
     /// rows, and back, with the window's positions where they go: the logits are those of each token decoded alone, of the
     /// prompt, of a token decoded after it, of a few tokens more in steps of a batch, and of a
     /// long run of them after those, in steps of fewer. It runs where a GPU is.
@@ -1211,14 +1211,14 @@ mod tests {
         let tokens: Vec<u32> = (0..1000).map(|i| (i * 11 % 50) as u32).collect();
         let options = Options { ctx: 1024, nodes: Some(2), batch: Some(64), long: Some(512), ..Options::default() };
         let mut engine = Engine::load(&dir.0, &options).unwrap();
-        let steps = [600, 100, 300].map(|len| engine.long(len).unwrap());
-        assert_eq!(steps, [512, 64, 304], "the most tokens of a step");
+        let steps = [600, 43, 350].map(|len| engine.long(len).unwrap());
+        assert_eq!(steps, [304, 64, 352], "the most tokens of a step");
         let d = &mut engine;
-        let got = vec![fed(d, &tokens[..600]), decoded(d, 7), fed(d, &tokens[..700]), fed(d, &tokens)];
+        let got = vec![fed(d, &tokens[..600]), decoded(d, 7), fed(d, &tokens[..650]), fed(d, &tokens)];
         by_token(d, got);
     }
 
-    /// A prompt of more than 4 steps of more tokens than a batch's, of an engine that streams experts, lends its steps
+    /// A prompt of more than 2 steps of more tokens than a batch's, of an engine that streams experts, lends its steps
     /// the GPU's vocabulary head, which the nodes hold all of: the logits of its last token, which the GPU works out
     /// once it has the head again, are those of each token decoded alone, bit for bit, and so are those of the tokens
     /// decoded after it, and those of a second prompt that lends it. It runs where a GPU is.
@@ -1268,10 +1268,10 @@ mod tests {
         engine.cancel_on(Some(cancel.clone()));
         let stopped = engine.feed(&tokens, &mut |_, _| cancel.store(true, Ordering::Relaxed));
         assert!(stopped.is_err_and(|e| e.is::<Cancelled>()), "the feed stops with `Cancelled`");
-        assert_eq!(engine.tokens(), &tokens[..512], "the tokens of the first step");
+        assert_eq!(engine.tokens(), &tokens[..304], "the tokens of the first step");
         cancel.store(false, Ordering::Relaxed);
         let (logits, reused) = engine.feed(&tokens, &mut |_, _| {}).unwrap();
-        assert_eq!(reused, 512, "the prompt goes on from the tokens of the first step");
+        assert_eq!(reused, 304, "the prompt goes on from the tokens of the first step");
         let got = vec![(tokens, logits), decoded(&mut engine, 7)];
         by_token(&mut engine, got);
     }

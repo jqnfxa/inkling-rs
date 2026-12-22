@@ -240,8 +240,10 @@ impl Stream {
             swapping: VecDeque::new(),
             streamed: 0,
             slots: [bank(0)?, bank(1)?],
+            // Near what the first groups take, as the nodes' caches are cold: on this PC, 190 us of NVFP4 and 250 of MXFP8,
+            // and 65 and 190 once warm. From 100, the nodes kept the GPU waiting 43 ms of a first prompt of 8192 tokens.
             cost: Arc::new(Cost {
-                group: [AtomicU32::new(100f32.to_bits()), AtomicU32::new(100f32.to_bits())],
+                group: [AtomicU32::new(200f32.to_bits()), AtomicU32::new(200f32.to_bits())],
                 expert: [AtomicU32::new(0), AtomicU32::new(0)],
             }),
             head: None,
