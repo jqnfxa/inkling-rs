@@ -60,7 +60,7 @@ The server's engine flags: `--ctx N` the longest sequence (16384), or the longes
 where that is shorter; `--nodes N` the NUMA nodes it takes, 1, 2, 4 or 8 (the machine's); `--batch N` the most tokens of
 a prompt a step takes at once, a multiple of 16 (by the GPU's free memory: 512 from 3 GiB, else 256); `--long N` the
 most of a prompt of more than 4 batches, with memory the cache of experts gives back until it ends (`--batch`'s where
-that is given, else 2048 from 12 GiB, 4096 from 3 GiB, a batch's under that); `--reserve MiB` the GPU's memory that the
+that is given, else 3072 from 12 GiB, 4096 from 3 GiB, a batch's under that); `--reserve MiB` the GPU's memory that the
 caches leave free (a 32nd of it, 64 to 512); `--slots N` the most experts of a layer the cache holds; `--draft N` the
 guesses the drafter makes each cycle, under 8, of which a cycle checks those it is sure of (0, none: below).
 

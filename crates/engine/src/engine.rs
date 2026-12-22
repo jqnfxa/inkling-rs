@@ -48,9 +48,10 @@ pub struct Options {
     pub batch: Option<usize>,
     /// The most tokens of a step of a prompt of more than [`LONG`] batches, with memory that the cache of experts gives
     /// back until the prompt ends, as much as the memory holds beside the caches of K and V of the prompt's end, a
-    /// multiple of 16; where none, a batch's where that is given, else by the memory free at the start: 2048 from 12
+    /// multiple of 16; where none, a batch's where that is given, else by the memory free at the start: 3072 from 12
     /// GiB, as more would take experts that the cache holds the most often, 4096 from 3 GiB, as there the GPU streams
-    /// many, and a batch's under that.
+    /// many, and a batch's under that. Of steps of 3072, prompts of 5000 and 32768 tokens took 0.88 and 5.25 s where
+    /// those of 2048 took 0.92 and 5.47; of 8192 and 16384, as long.
     pub long: Option<usize>,
     /// How many layers' attention output projections the GPU holds, of the layers a token visits the most first, the
     /// nodes holding the others'; where none, as many as leave room for the caches of K and V of [`KEPT_CTX`] tokens,
@@ -345,7 +346,7 @@ impl Engine {
             _ => 256,
         });
         let most = options.long.or(options.batch).unwrap_or(match free >> 30 {
-            12.. => 2048,
+            12.. => 3072,
             3.. => 4096,
             _ => batch,
         });
