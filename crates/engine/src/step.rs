@@ -591,13 +591,26 @@ fn ring(hp: &Hp, batch: usize) -> usize {
     (hp.n_swa + T_MAX.max(batch)).next_multiple_of(CHUNK)
 }
 
+/// The rows of each sliding window's ring of `hp`, of steps of `batch` tokens, and of the one that the visits share,
+/// where the steps are of more than the `narrow` that a ring has room for at most.
+fn rings(hp: &Hp, batch: usize, narrow: usize) -> (usize, usize) {
+    (ring(hp, batch.min(narrow)), if batch > narrow { ring(hp, batch) } else { 0 })
+}
+
 /// The caches of K and V of each slot, `[rows][1024]` each, f16: a sliding window's hold its window, and a branch's
 /// tokens after it, or a batch's, the more; a full-attention slot's the sequence, as [`full_rows`] gives them, a
 /// multiple of 1024 rows, 2 MiB, which the GPU's memory is taken in. The windows' are parts of two buffers, of K and of
 /// V, that hold them all, as a window's alone would take 4 MiB. The calls at the GPU borrow each while they are made.
+///
+/// The steps of a long prompt, of more tokens than a batch's, find no room in a window's ring: each visit of a window
+/// works in one that they share, which its window is copied to and its last rows back from. Of steps of 4096 tokens,
+/// the 32 windows' rings would take 671 MB, where they take 201, and the one 21.
 pub struct Kv {
     /// The windows' K and V: each window's after those of the windows before it.
     windows: [RefCell<Buffer<u16>>; 2],
+    /// The K and V of the ring that the visits of a long prompt's steps share, and its rows, none of other steps.
+    shared: [RefCell<Buffer<u16>>; 2],
+    wide: usize,
     /// Of each slot of full attention, K and V.
     fulls: Vec<[RefCell<Buffer<u16>>; 2]>,
     /// Of each slot, its rows, and where they are.
@@ -632,10 +645,46 @@ impl Kv {
         }
     }
 
+    /// The caches that a visit of slot `il` works in, as [`caches`](Kv::caches) gives a slot's: of a sliding window,
+    /// the ring that the visits share, where there is one.
+    fn works(&self, il: usize) -> std::result::Result<(Caches<'_>, Range<usize>), &'static str> {
+        match self.at.get(il) {
+            Some(At::Window(_)) if self.wide > 0 => Ok((self.shared.each_ref(), 0..self.wide * KV)),
+            _ => self.caches(il),
+        }
+    }
+
+    /// Copies, by `cuda`, the rows of positions `at` of sliding window `il` to the ring that the visits share, or with
+    /// `back` from it.
+    fn share(&self, cuda: &Cuda, il: usize, at: Range<usize>, back: bool) -> Done {
+        let (own, from) = self.caches(il)?;
+        for (own, shared) in own.into_iter().zip(&self.shared) {
+            let (mut own, mut shared) = (own.borrow_mut(), shared.borrow_mut());
+            for (a, b, count) in moves(at.clone(), self.rows[il], self.wide) {
+                let (a, b, len) = (from.start + a * KV, b * KV, count * KV);
+                let (mut own, mut shared) = (own.part_mut(a..a + len)?, shared.part_mut(b..b + len)?);
+                match back {
+                    true => cuda.copy(&mut own, &shared)?,
+                    false => cuda.copy(&mut shared, &own)?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the ring that the visits share one of `rows` rows, by `cuda`, or none.
+    fn widen(&mut self, cuda: &Cuda, rows: usize) -> Result<()> {
+        if self.wide != rows {
+            for shared in &mut self.shared {
+                *shared.get_mut() = cuda.alloc((rows * KV).max(1))?;
+            }
+            self.wide = rows;
+        }
+        Ok(())
+    }
+
     /// Makes each sliding window's ring one of `cap` rows, by `cuda`, where it is not, with the `window` positions
-    /// before `pos` in the rows they are at in the new, those that the tokens after read, and the others zero. A ring
-    /// of `cap` rows has position `p` at row `cap - 1 - p % cap`, so the positions go in runs that neither ring wraps
-    /// within.
+    /// before `pos` in the rows they are at in the new, those that the tokens after read, and the others zero.
     fn rewindow(&mut self, cuda: &Cuda, cap: usize, pos: usize, window: usize) -> Result<()> {
         let windows: Vec<usize> = (0..self.at.len()).filter(|&il| matches!(self.at[il], At::Window(_))).collect();
         let Some(&old) = windows.first().map(|&il| &self.rows[il]).filter(|&&old| old != cap) else {
@@ -645,14 +694,11 @@ impl Kv {
             let (mut new, buffer) = (cuda.alloc::<u16>(windows.len() * cap * KV)?, buffer.get_mut());
             for (k, &il) in windows.iter().enumerate() {
                 let At::Window(from) = self.at[il] else { continue };
-                let mut a = pos.saturating_sub(window);
-                while a < pos {
-                    let b = pos.min(a + old - a % old).min(a + cap - a % cap);
-                    let (was, to) = (from + old - 1 - (b - 1) % old, k * cap + cap - 1 - (b - 1) % cap);
-                    let to = new.part_mut(to * KV..(to + b - a) * KV)?;
-                    let from = buffer.part(was * KV..(was + b - a) * KV)?;
+                for (was, to, count) in moves(pos.saturating_sub(window)..pos, old, cap) {
+                    let (was, to) = (from + was, k * cap + to);
+                    let to = new.part_mut(to * KV..(to + count) * KV)?;
+                    let from = buffer.part(was * KV..(was + count) * KV)?;
                     cuda.copy(&mut { to }, &from)?;
-                    a = b;
                 }
             }
             *buffer = new;
@@ -714,6 +760,8 @@ pub struct Memory {
     batch: usize,
     /// The most tokens of a step of any batch that the memory is made for again.
     most: usize,
+    /// The most tokens of a step that a sliding window's ring has room for past its window.
+    narrow: usize,
     stack: Mem<Buffer<f32>>,
     prelude: Mem<Buffer<f32>>,
     bank: Mem<Buffer<f32>>,
@@ -1030,7 +1078,16 @@ impl Memory {
             tiles = tiles.max(most.next_multiple_of(1024) / 16 + 1);
         }
         let windows = || cuda.alloc::<u16>(swa.len() * window * KV).map(RefCell::new);
-        let kv = Kv { windows: [windows()?, windows()?], fulls, rows: rows_of, at, full };
+        let shared = || cuda.alloc::<u16>(1).map(RefCell::new);
+        let kv = Kv {
+            windows: [windows()?, windows()?],
+            shared: [shared()?, shared()?],
+            wide: 0,
+            fulls,
+            rows: rows_of,
+            at,
+            full,
+        };
         let (nh, b) = (HEADS * HEAD, most);
         let qrows = w.layers.first().map_or(1, |l| l.q.rows);
         let kvrows = w.layers.iter().map(|l| l.k.rows.max(l.v.rows)).max().unwrap_or(KV);
@@ -1039,6 +1096,7 @@ impl Memory {
         let mut memory = Memory {
             batch: 0,
             most,
+            narrow: batch,
             stack: gf(g)?,
             prelude: gf(g)?,
             bank: gf(g)?,
@@ -1207,8 +1265,10 @@ impl Memory {
         }
         g.clear_pages();
         self.batched(&mut Empty { g, cuda }, hp, w, b)?;
+        let (own, wide) = rings(hp, b, self.narrow);
         let kv = Rc::get_mut(&mut self.kv).ok_or("the graph has calls that hold the caches of K and V")?;
-        kv.rewindow(cuda, ring(hp, b), pos, hp.n_swa)?;
+        kv.widen(cuda, wide)?;
+        kv.rewindow(cuda, own, pos, hp.n_swa)?;
         self.batched(&mut Make { g, cuda }, hp, w, b)?;
         self.batch = b;
         Ok(())
@@ -1219,8 +1279,9 @@ impl Memory {
     pub fn bytes(&mut self, hp: &Hp, w: &Weights, b: usize, granule: usize) -> Result<usize> {
         let mut count = Count { bytes: 0, granule };
         self.batched(&mut count, hp, w, b)?;
-        let rings = (self.swa.len() * ring(hp, b) * KV * size_of::<u16>()).next_multiple_of(granule);
-        Ok(count.bytes + 2 * rings)
+        let (own, wide) = rings(hp, b, self.narrow);
+        let bytes = |rows: usize| (rows * KV * size_of::<u16>()).next_multiple_of(granule);
+        Ok(count.bytes + 2 * (bytes(self.swa.len() * own) + bytes(wide)))
     }
 
     /// Makes the nodes hold the positions of the slots of full attention of sequences of `ctx` at most, in `g`, by
@@ -1549,6 +1610,21 @@ fn tiles(pos: usize, t: usize, cap: usize, window: usize) -> (usize, usize) {
     let last = pos + t.max(1) - 1;
     let oldest = (pos + 1).saturating_sub(window).max((last + 1).saturating_sub(cap));
     (last / 16, last / 16 - oldest / 16 + 1)
+}
+
+/// The copies of the rows of positions `at` of a ring of `old` rows to one of `cap`: of each run of them that neither
+/// ring wraps within, its first row in each, and how many. A ring of `cap` rows has position `p` at row `cap - 1 - p %
+/// cap`.
+fn moves(at: Range<usize>, old: usize, cap: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+    let mut a = at.start;
+    std::iter::from_fn(move || {
+        (a < at.end).then(|| {
+            let b = at.end.min(a + old - a % old).min(a + cap - a % cap);
+            let run = (old - 1 - (b - 1) % old, cap - 1 - (b - 1) % cap, b - a);
+            a = b;
+            run
+        })
+    })
 }
 
 /// The runs of a batch's `tokens`, at positions `pos` on, whose rows of a cache of `cap` rows, `tokens` at least, go
@@ -2199,7 +2275,17 @@ impl Memory {
         let (tn, nh) = (t * n, HEADS * HEAD);
         let l = &given.weights.layers[ip];
         let swa = l.swa;
-        let cap = m.kv.rows[il];
+        // A sliding window's visit of a long prompt's step works in the ring that they share: its window comes first.
+        let shared = swa && m.kv.wide > 0;
+        let cap = if shared { m.kv.wide } else { m.kv.rows[il] };
+        let window = hp.n_swa;
+        if shared {
+            let kv = m.kv.clone();
+            gpu.call(g, &m.pos, move |pos| {
+                let first = pos.first().map_or(0, |&p| p as usize);
+                kv.share(c, il, first.saturating_sub(window)..first, false)
+            });
+        }
         let (qk_clip, rel_clip) = (hp.qk_clip, hp.rel_clip);
         // K and V into the caches, and the queries and the relative states, clipped.
         let cscale = 1.0 / (((if swa { 1 } else { 2 }) * hp.n_conv + 1) as f32).sqrt();
@@ -2254,7 +2340,7 @@ impl Memory {
                     (post, qx, rx, mut q, mut r),
                 )|
                       -> Done {
-                    let (l, ([kc, vc], at), post) = (&w.layers[ip], kv.caches(il)?, post.part(posts(pos))?);
+                    let (l, ([kc, vc], at), post) = (&w.layers[ip], kv.works(il)?, post.part(posts(pos))?);
                     let (mut kc, mut vc) = (kc.borrow_mut(), vc.borrow_mut());
                     let (mut kc, mut vc) = (kc.part_mut(at.clone())?, vc.part_mut(at)?);
                     let none = || w.no_taps.part(..);
@@ -2292,7 +2378,7 @@ impl Memory {
                 let taps = taps.map_or(0..0, |p| 3 * stride + p.start..rows + stride);
                 let access = (&m.pos, proj.part(..rows), proj.part(taps));
                 gpu.call(g, access, move |(pos, proj, taps)| -> Done {
-                    let (l, (caches, at)) = (&w.layers[ip], kv.caches(il)?);
+                    let (l, (caches, at)) = (&w.layers[ip], kv.works(il)?);
                     let mut cache = caches.get(values as usize).ok_or("a cache past K and V")?.borrow_mut();
                     let cache = &mut cache.part_mut(at)?;
                     let conv = if values == 0 { &l.k_conv } else { &l.v_conv };
@@ -2352,7 +2438,7 @@ impl Memory {
             let (sinks, gates) = (sp.start as u32, (gp.start / 4) as u32);
             let tokens = (m.q_ffn.part(..t * nh), m.r.part(..t * HEADS * REL), m.qproj_act.part(..t * all));
             gpu.call(g, ((&m.pos, tokens), &mut m.scores), move |((pos, (q, r, qp)), mut s)| -> Done {
-                let ([kc, _], at) = kv.caches(il)?;
+                let ([kc, _], at) = kv.works(il)?;
                 let kc = kc.borrow();
                 let kc = kc.part(at)?;
                 let (newest, count) = tiles(first(pos), t, cap, window);
@@ -2380,7 +2466,7 @@ impl Memory {
             };
             let access = ((&m.pos, &m.scores, held), (m.qproj_act.part(..t * all), m.att_xn.part_mut(..t * nh)));
             gpu.call(g, access, move |((pos, s, held), (qp, mut att))| -> Done {
-                let ([_, vc], at) = kv.caches(il)?;
+                let ([_, vc], at) = kv.works(il)?;
                 let vc = vc.borrow();
                 let vc = vc.part(at)?;
                 let (newest, count) = tiles(first(pos), t, cap, window);
@@ -2427,7 +2513,7 @@ impl Memory {
                 m.att_xn.part_mut(..t * nh),
             );
             gpu.call(g, access, move |((pos, q, r, qp), (held, stats), mut out)| -> Done {
-                let ([kc, vc], at) = kv.caches(il)?;
+                let ([kc, vc], at) = kv.works(il)?;
                 let (kc, vc) = (kc.borrow(), vc.borrow());
                 let (kc, vc) = (kc.part(at.clone())?, vc.part(at)?);
                 let first = pos.first().map_or(0, |&p| p as usize);
@@ -2457,6 +2543,14 @@ impl Memory {
                     merged,
                     scale,
                 )?)
+            });
+        }
+        // And its last rows go back.
+        if shared {
+            let kv = m.kv.clone();
+            gpu.call(g, &m.pos, move |pos| {
+                let first = pos.first().map_or(0, |&p| p as usize);
+                kv.share(c, il, first + t.saturating_sub(window)..first + t, true)
             });
         }
         // The output's projection, and its convolution onto the stream: a visit that starts a block writes it to the
@@ -3500,7 +3594,8 @@ mod tests {
 
     /// A sliding window's ring made again of another size has the window's positions before the sequence's end at the
     /// rows of the new ring that they go to, `cap - 1 - p % cap`, where either ring wraps, and nothing else; and the
-    /// other windows', after it. It runs where a GPU is.
+    /// other windows', after it. So has the ring that the visits share, once a window is copied to it, and the window's
+    /// own once it is copied back. It runs where a GPU is.
     #[test]
     fn a_ring_made_again_has_the_windows_positions_at_their_rows_in_the_new() {
         let Ok(cuda) = Cuda::new() else {
@@ -3523,8 +3618,24 @@ mod tests {
             };
             let upload = |v| RefCell::new(cuda.upload(&rings(old, v)).unwrap());
             let at = vec![At::Window(0), At::Full(0), At::Window(old)];
-            let mut kv =
-                Kv { windows: [upload(0), upload(1)], fulls: vec![], rows: vec![old, 64, old], at, full: vec![1] };
+            let shared = [(); 2].map(|_| RefCell::new(cuda.alloc(1).unwrap()));
+            let windows = [upload(0), upload(1)];
+            let rows = vec![old, 64, old];
+            let mut kv = Kv { windows, shared, wide: 0, fulls: vec![], rows, at, full: vec![1] };
+            // The second window's in the ring that the visits share, of `cap` rows, and back in its own.
+            kv.widen(&cuda, cap).unwrap();
+            let positions = || pos.saturating_sub(window)..pos;
+            kv.share(&cuda, 2, positions(), false).unwrap();
+            for (v, shared) in kv.shared.iter().enumerate() {
+                assert_eq!(shared.borrow().read().unwrap(), rings(cap, v)[cap * KV..], "shared, of {cap} at {pos}");
+            }
+            for windows in &mut kv.windows {
+                windows.get_mut().part_mut(old * KV..).unwrap().write(&vec![0; old * KV]).unwrap();
+            }
+            kv.share(&cuda, 2, positions(), true).unwrap();
+            for (v, windows) in kv.windows.iter().enumerate() {
+                assert_eq!(windows.borrow().read().unwrap(), rings(old, v), "back, of {cap} rows to {old} at {pos}");
+            }
             kv.rewindow(&cuda, cap, pos, window).unwrap();
             for (v, buffer) in kv.windows.iter().enumerate() {
                 assert_eq!(buffer.borrow().read().unwrap(), rings(cap, v), "{old} rows to {cap} at {pos}");
