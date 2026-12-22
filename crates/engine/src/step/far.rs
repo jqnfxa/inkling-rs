@@ -2,23 +2,25 @@
 //! longer than the GPU's memory holds the caches of. Each node holds the K and V of its blocks of [`BLOCK`] positions,
 //! as many as another, in page-locked memory of its own, which the GPU writes each position's rows to as it writes them
 //! to its ring: of a block, each kv head's values of each row, a head's after another's, so that a node's threads read
-//! a head's keys in a run. A token's queries go to the nodes, which give the partials of the positions before its
-//! window, the GPU's first chunks, before those of its ring's; a batch's stay at the GPU, which takes copies of the
-//! nodes' blocks, a few at a time, and keeps the softmax of the positions before each query's window for `flash` to
-//! merge; and the GPU brings the window back from the nodes where a sequence goes back to a position whose window the
-//! ring has moved past.
+//! a head's keys in a run. A token's queries go to the nodes, which give the softmax of each block of the positions
+//! before its window, for `chain` to merge; a batch's stay at the GPU, which takes copies of the nodes' blocks, a few at
+//! a time, and keeps the softmax of the positions before each query's window, by `far`, for `flash` to merge. Both take
+//! the same sums in the same order, a node's blocks after another's, the oldest first, so that a token's attention is
+//! the same, bit for bit, of a step of it alone as of a batch's. Which positions the nodes have of a token is of its
+//! position alone, not of the ring's rows, which grow with the sequence. The GPU brings the window back from the nodes
+//! where a sequence goes back to a position whose window the ring has moved past.
 
 use std::ops::Range;
 use std::rc::Rc;
 
-use ik_cpu::far::{SCRATCH, partials};
+use ik_cpu::far::{STATE, partials};
 use kernite_cuda::{Buffer, Cuda, Grid};
 use kernite_graph::{Common, CpuPlace, Gpu, Mem, QueuePlace};
 use kernite_graph_engine::Node;
 
 use super::{Done, G, Kernels, Kv, W, buffer, common};
 use crate::Result;
-use crate::shape::{CHUNK, GROUP, HEAD, HEADS, KV, KV_HEADS};
+use crate::shape::{GROUP, HEAD, HEADS, KV, KV_HEADS};
 
 /// The positions of a node's block: the rows of a ring are a multiple, so that a block's rows are one run in a ring as
 /// in a node's memory.
@@ -41,8 +43,8 @@ pub fn gpu_bytes(batch: usize, granule: usize) -> usize {
 /// Where the positions are, and which a token's window has.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
-    /// The rows of each ring of full attention at most, and the positions of a token's window, its own the last, of a
-    /// ring of so many: the nodes have those before.
+    /// The rows of each ring of full attention at most, and the positions of a token's window, its own the last: the
+    /// nodes have those before.
     pub rows: usize,
     pub window: usize,
     /// The nodes, and the blocks of each: block `b` of positions is block `b / nodes` of node `b % nodes`.
@@ -51,15 +53,21 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// The positions before the window of a token at `pos`, of a ring of `cap` rows: none where the ring has not the
-    /// most rows, as it has all the positions.
-    pub fn before(&self, pos: usize, cap: usize) -> usize {
-        if cap == self.rows { (pos + 1).saturating_sub(self.window) } else { 0 }
+    /// The positions before the window of a token at `pos`.
+    pub fn before(&self, pos: usize) -> usize {
+        (pos + 1).saturating_sub(self.window)
     }
 
-    /// The window of a ring of `cap` rows: `all` where the ring has not the most rows.
-    pub fn window(&self, cap: usize, all: usize) -> usize {
-        if cap == self.rows { self.window } else { all }
+    /// The blocks of `before` positions that node `p` has: the first of them, as many as it has of its own.
+    fn blocks_of(&self, p: usize, before: usize) -> usize {
+        before.div_ceil(BLOCK).saturating_sub(p).div_ceil(self.nodes)
+    }
+
+    /// How `chain` finds the nodes' softmax of a token at `pos`: the nodes, the blocks of each that there is room for,
+    /// the blocks of the token's that each has, and how many of the nodes have one more.
+    pub fn found(&self, pos: usize) -> [usize; 4] {
+        let blocks = self.before(pos).div_ceil(BLOCK);
+        [self.nodes, self.blocks, blocks / self.nodes, blocks % self.nodes]
     }
 
     /// The rows of a node's K, or V, of each slot: the blocks', and one of no position, which a kernel of the nodes
@@ -109,11 +117,10 @@ pub struct Far {
     stores: Vec<Mem<Common<u16>>>,
     /// A token's queries, clipped, and then its sinks, `[HEADS HEAD + HEADS]`.
     q: Mem<Common<f32>>,
-    /// The nodes' partials of each query head of a kv head, and their most scores and sums, `[nodes][KV]` each, as
-    /// `acc` and `ml` have a chunk's.
-    parts: [Mem<Common<f32>>; 4],
-    /// Each node's threads' room, [`SCRATCH`] floats each.
-    scratch: Vec<Mem<[f32]>>,
+    /// Each node's softmax of each of its blocks of a token's positions, `[blocks][8][STATE]`, and the GPU's copies of
+    /// them, `[nodes][blocks][8][STATE]`.
+    states: Vec<Mem<Common<f32>>>,
+    pub(super) held: Mem<Buffer<f32>>,
     /// The GPU's copies of [`STAGED`] blocks of a node's K and V at a time, which a batch's queries take.
     staged: [Mem<Buffer<u16>>; 2],
     /// A batch's softmax of the positions before each query's window, as `far` keeps it and `flash` takes it: the sums
@@ -124,15 +131,14 @@ pub struct Far {
 
 impl Far {
     /// The memory of `fulls` slots of full attention of sequences of `ctx` positions at most, of rings of `rows` rows
-    /// at most and windows of `window` positions, and of batches of `batch` tokens at most, in `g`, at `nodes`, whose
-    /// places have `threads` each: each node's made by this thread on a CPU of the node's, so that the system gives it
-    /// pages of the node's, and the thread put back on `home` after, or on any CPU.
+    /// at most and windows of `window` positions, and of batches of `batch` tokens at most, in `g`, at `nodes`: each
+    /// node's made by this thread on a CPU of the node's, so that the system gives it pages of the node's, and the thread
+    /// put back on `home` after, or on any CPU.
     #[allow(clippy::too_many_arguments)]
     pub fn new<E>(
         g: &mut G<E>,
         cuda: &Cuda,
         nodes: &[Node],
-        threads: &[usize],
         fulls: usize,
         batch: usize,
         (ctx, rows, window): (usize, usize, usize),
@@ -154,13 +160,13 @@ impl Far {
             Some(cpu) => to(&[cpu])?,
             None => kernite_cpu::launch(kernite_cpu::Grid::new(1, 1), |_| ())?,
         }
-        let each = nodes.len() * KV;
-        let parts = [common(g, cuda, each)?, common(g, cuda, each)?, common(g, cuda, each)?, common(g, cuda, each)?];
-        let scratch: Result<Vec<_>> = threads.iter().map(|&t| Ok(g.memory(vec![0.0f32; t * SCRATCH])?)).collect();
+        let each = blocks * KV_HEADS * STATE;
+        let states = nodes.iter().map(|_| common(g, cuda, each)).collect::<Result<Vec<_>>>()?;
+        let held = buffer(g, cuda, nodes.len() * each)?;
         let staged = [buffer(g, cuda, STAGED * BLOCK * KV)?, buffer(g, cuda, STAGED * BLOCK * KV)?];
         let (acc, ml) = (buffer(g, cuda, batch * HEADS * HEAD)?, buffer(g, cuda, batch * STATS)?);
         let q = common(g, cuda, HEADS * HEAD + HEADS)?;
-        Ok(Far { layout, stores, q, parts, scratch: scratch?, staged, acc, ml })
+        Ok(Far { layout, stores, q, states, held, staged, acc, ml })
     }
 
     /// Writes to `g` the launches of `keep`, at `gpu`, that write the rows of K and V of slot `il` of `kv`, slot `j`
@@ -199,9 +205,10 @@ impl Far {
         }
     }
 
-    /// Writes to `g` the partials of a token's queries, the first `HEADS HEAD` floats of `q`, and sinks, `sinks` of
-    /// `qproj`, of the positions before its window, of slot `j` of full attention, whose ring has `cap` rows, at the
-    /// nodes, whose places and threads are `cpus`: the GPU copies them for the nodes, by `cuda`, where there are such.
+    /// Writes to `g` the softmax of a token's queries, the first `HEADS HEAD` floats of `q`, and sinks, `sinks` of
+    /// `qproj`, over the positions before its window, of slot `j` of full attention, at the nodes, whose places and
+    /// threads are `cpus`: the GPU copies the queries for the nodes, by `cuda`, and each node's softmax of its blocks to
+    /// `held`, where there are such positions.
     #[allow(clippy::too_many_arguments)]
     pub fn token<'e>(
         &mut self,
@@ -214,46 +221,57 @@ impl Far {
         qproj: &Mem<Buffer<f32>>,
         sinks: Range<usize>,
         j: usize,
-        cap: usize,
         scale: f32,
     ) {
-        let Far { layout, stores, q: host, parts, scratch, .. } = self;
+        let Far { layout, stores, q: host, states, held, .. } = self;
         let (layout, nh, c) = (*layout, HEADS * HEAD, cuda);
+        let before = move |pos: &[u32]| layout.before(pos.first().map_or(0, |&p| p as usize));
         let access = (pos, q.part(..nh), qproj.part(sinks), host.part_mut(..));
         gpu.call(g, access, move |(pos, q, sinks, mut host)| -> Done {
-            if layout.before(pos.first().map_or(0, |&p| p as usize), cap) == 0 {
+            if before(pos) == 0 {
                 return Ok(());
             }
             c.copy(&mut host.part_mut(..nh)?, &q)?;
             Ok(c.copy(&mut host.part_mut(nh..)?, &sinks)?)
         });
         let each = layout.rows_of_slot() * KV;
-        for (p, ((&(place, threads), store), scratch)) in cpus.iter().zip(&*stores).zip(scratch).enumerate() {
-            let node = p * KV..(p + 1) * KV;
-            let [a0, a1, a2, ml] = parts.each_mut().map(|part| part.part_mut(node.clone()));
-            let access = ((pos, host.part(..), store.part(layout.slot(j))), (a0, a1, a2, ml), scratch.part_mut(..));
-            place.call(g, access, move |((pos, q, kv), (a0, a1, a2, ml), scratch)| -> Done {
-                let before = layout.before(pos.first().map_or(0, |&p| p as usize), cap);
-                if before == 0 {
-                    return Ok(());
-                }
-                let chunks: Vec<Range<usize>> = blocks(0..before)
-                    .filter(|(b, _)| b % layout.nodes == p)
-                    .flat_map(|(b, x)| {
-                        let rows = layout.rows(b, &x);
-                        rows.clone().step_by(CHUNK).map(move |r| r..(r + CHUNK).min(rows.end))
+        for (p, ((&(place, threads), store), state)) in cpus.iter().zip(&*stores).zip(&mut *states).enumerate() {
+            let access = (pos, host.part(..), store.part(layout.slot(j)), state.part_mut(..));
+            place.call(g, access, move |(pos, q, kv, state)| -> Done {
+                let before = before(pos);
+                // Of each of the node's blocks, where it is in the node's memory, and the first of its rows whose
+                // position is before the window.
+                let blocks: Vec<(usize, usize)> = (0..layout.blocks_of(p, before))
+                    .map(|i| {
+                        let end = (i * layout.nodes + p + 1) * BLOCK;
+                        (layout.blocks - 1 - i, end.saturating_sub(before))
                     })
                     .collect();
+                if blocks.is_empty() {
+                    return Ok(());
+                }
                 let ((k, v), (q, sinks)) = (kv.split_at(each), q.split_at(nh));
-                Ok(partials(place.grid(1, threads), q, sinks, scale, [k, v], &chunks, scratch, [a0, a1, a2], ml)?)
+                let state = state.get_mut(..blocks.len() * KV_HEADS * STATE).ok_or("more blocks than a node has")?;
+                Ok(partials(place.grid(1, threads), q, sinks, scale, [k, v], &blocks, state)?)
+            });
+        }
+        let size = layout.blocks * KV_HEADS * STATE;
+        for (p, state) in states.iter().enumerate() {
+            let access = (pos, state.part(..), held.part_mut(p * size..(p + 1) * size));
+            gpu.call(g, access, move |(pos, state, mut held)| -> Done {
+                let floats = layout.blocks_of(p, before(pos)) * KV_HEADS * STATE;
+                match floats {
+                    0 => Ok(()),
+                    _ => Ok(c.copy(&mut held.part_mut(..floats)?, &state.part(..floats)?)?),
+                }
             });
         }
     }
 
     /// Writes to `g` the softmax, at `gpu`, of a batch's `t` queries `q` and their sinks, `sinks` of each token's
-    /// `qrows` floats of `qproj`, of the positions before their windows of slot `j` of full attention, whose ring has
-    /// `cap` rows, at `pos` on, that the nodes hold: each node's blocks, [`STAGED`] at a time, copied to the GPU by
-    /// `cuda`, and `far` of them, which keeps it for `flash`.
+    /// `qrows` floats of `qproj`, of the positions before their windows of slot `j` of full attention, at `pos` on, that
+    /// the nodes hold: each node's blocks, [`STAGED`] at a time, copied to the GPU by `cuda`, and `far` of each, the
+    /// oldest first, which keeps it for `flash`.
     #[allow(clippy::too_many_arguments)]
     pub fn batch<'e>(
         &mut self,
@@ -263,7 +281,7 @@ impl Far {
         pos: &Mem<[u32]>,
         (q, qproj): (&Mem<Buffer<f32>>, &Mem<Buffer<f32>>),
         (qrows, sinks): (usize, Range<usize>),
-        (j, cap, t, scale): (usize, usize, usize, f32),
+        (j, t, scale): (usize, usize, f32),
     ) {
         let Far { layout, stores, staged: [sk, sv], acc, ml, .. } = self;
         let (layout, nh, each) = (*layout, HEADS * HEAD, layout.rows_of_slot() * KV);
@@ -276,8 +294,7 @@ impl Far {
             gpu.call(g, access, move |((pos, kept, q, qp), (mut sk, mut sv, mut acc, mut ml))| -> Done {
                 let first = pos.first().map_or(0, |&p| p as usize);
                 // The node's blocks of the positions before the last token's window, from its first.
-                let blocks = layout.before(first + t - 1, cap).div_ceil(BLOCK);
-                let (mine, top) = (blocks.saturating_sub(p).div_ceil(layout.nodes), layout.blocks * BLOCK);
+                let (mine, top) = (layout.blocks_of(p, layout.before(first + t - 1)), layout.blocks * BLOCK);
                 for from in (0..mine).step_by(STAGED) {
                     let count = STAGED.min(mine - from);
                     let rows = (top - (from + count) * BLOCK) * KV..(top - from * BLOCK) * KV;
@@ -285,42 +302,33 @@ impl Far {
                         let rows = kept.part(values * each + rows.start..values * each + rows.end)?;
                         c.copy(&mut to.part_mut(..count * BLOCK * KV)?, &rows)?;
                     }
-                    let g = Grid::of([KV_HEADS, t.div_ceil(16), 1], [4, 8, 1]);
-                    let fresh = u32::from(p == 0 && from == 0);
-                    let last = from + count - 1;
-                    let [nodes, window] = [layout.nodes, layout.window];
-                    let [qstride, sinks] = [qrows / 4, sinks.start];
-                    for h in 0..GROUP as u32 {
+                    let g = Grid::of([KV_HEADS, t.div_ceil(16), GROUP], [4, 8, 4]);
+                    for i in from..from + count {
+                        // The staged blocks go down as a node's do.
+                        let (slot, block) = (from + count - 1 - i, i * layout.nodes + p);
+                        let (fresh, window) = (u32::from(p == 0 && i == 0), layout.window);
                         k.prefill.far(
-                            g, &q, &qp, &sk, &sv, &mut acc, &mut ml, t, first, count, last, nodes, p, window, qstride,
-                            sinks, h, fresh, scale,
+                            g,
+                            &q,
+                            &qp,
+                            &sk,
+                            &sv,
+                            &mut acc,
+                            &mut ml,
+                            t,
+                            first,
+                            slot,
+                            STAGED,
+                            block,
+                            window,
+                            qrows / 4,
+                            sinks.start,
+                            fresh,
+                            scale,
                         )?;
                     }
                 }
                 Ok(())
-            });
-        }
-    }
-
-    /// Writes to `g` the copies of the nodes' partials to the first chunks of `acc` and `ml`, at `gpu` by `cuda`, where
-    /// they gave any, of a token of a ring of `cap` rows.
-    pub fn merge<'e>(
-        &self,
-        g: &mut W<'e>,
-        gpu: QueuePlace<Gpu>,
-        cuda: &'e Cuda,
-        pos: &Mem<[u32]>,
-        to: [&mut Mem<Buffer<f32>>; 4],
-        cap: usize,
-    ) {
-        let (layout, each) = (self.layout, self.layout.nodes * KV);
-        for (from, to) in self.parts.iter().zip(to) {
-            let c = cuda;
-            gpu.call(g, (pos, from, to.part_mut(..each)), move |(pos, from, mut to)| -> Done {
-                if layout.before(pos.first().map_or(0, |&p| p as usize), cap) == 0 {
-                    return Ok(());
-                }
-                Ok(c.copy(&mut to, &from)?)
             });
         }
     }
@@ -383,6 +391,8 @@ mod tests {
         assert_eq!(ring_rows(4096, &(4096..4100)), 4092..4096);
         assert_eq!(ring_rows(4096, &(3072..4096)), 0..1024);
         assert_eq!(layout.slot(1), 2 * 3073 * KV..4 * 3073 * KV);
-        assert_eq!((layout.before(3839, 4096), layout.before(3840, 4096), layout.before(5000, 3072)), (0, 1, 0));
+        assert_eq!((layout.before(3839), layout.before(3840), layout.before(5000)), (0, 1, 1161));
+        // Of 2049 positions, blocks 0 to 2: node 0's 2, node 1's 1.
+        assert_eq!((layout.blocks_of(0, 2049), layout.blocks_of(1, 2049), layout.blocks_of(1, 1024)), (2, 1, 0));
     }
 }

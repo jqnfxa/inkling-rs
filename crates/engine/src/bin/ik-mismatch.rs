@@ -1,9 +1,12 @@
 //! Whether the engine's logits of a token are the same whichever way the engine gets to it:
-//! `ik-mismatch <checkpoint dir> [n_gen] [--draft N] [--slots N] [--nodes N]`. It decodes `n_gen` tokens (32) after a
-//! chat's question, the most likely each time, and keeps the logits of each step; then it makes the logits of the same
-//! positions again: by decoding the same tokens again, by prefilling each whole prefix in one prompt, by extending the
-//! prompt by runs of 4 and 16, and by steps of 8 tokens each alone, as a drafter's cycle checks its guesses. Of each
-//! way it says how many positions' logits are the same bit for bit, the largest difference of a logit, the mean and
+//! `ik-mismatch <checkpoint dir> [n_gen] [--prompt N] [--taps]`, and the engine's options `--draft`, `--slots`,
+//! `--nodes`, `--batch`, `--long`, `--outputs`, `--qkv`, `--head` and `--ring`, a number each. It decodes `n_gen` tokens
+//! (32) after a chat's question, or after the `N` tokens of the question again and again, the most likely each time,
+//! and keeps the logits of each step; then it makes the logits of the same positions again: by decoding the same tokens
+//! again, by prefilling whole prefixes in one prompt, 33 at most, by extending the prompt by runs of 4 and 16, by steps
+//! of 8 tokens each alone, as a drafter's cycle checks its guesses, and by a prompt fed in parts of other lengths. It
+//! prints a digest of the decoded logits' bits, which is the same of any options where the logits are. Of each way it
+//! says how many positions' logits are the same bit for bit, the largest difference of a logit, the mean and
 //! the largest KL divergence of the softmax of the decoded logits from the other's, and how many positions' most
 //! likely tokens differ, and maps the positions: `=` the same bits, `~` the same most likely token, `x` another.
 //! Sampling that trains on what the engine samples, as reinforcement learning does, wants all of them 0. With
@@ -95,16 +98,32 @@ fn taps(e: &mut Engine, prompt: &[u32], tokens: &[u32]) -> Result<()> {
 
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
-    let usage = "usage: ik-mismatch <checkpoint dir> [n_gen] [--draft N] [--slots N] [--nodes N] [--taps]";
+    let usage = "usage: ik-mismatch <checkpoint dir> [n_gen] [--prompt N] [--taps] [--draft | --slots | --nodes | \
+                 --batch | --long | --outputs | --qkv | --head | --ring N]";
     let dir = Path::new(a.get(1).ok_or(usage)?);
     let flag = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1));
     let n_gen = a.get(2).filter(|s| !s.starts_with("--")).map_or(Ok(32), |s| s.parse().map_err(|_| usage))?;
     let num = |k: &str| flag(k).map(|v| v.parse::<usize>().map_err(|_| format!("{k} {v}: not a number"))).transpose();
     let ck = Checkpoint::open(dir)?;
-    let prompt = ck.tokenizer()?.encode(QUESTION, true);
+    let mut prompt = ck.tokenizer()?.encode(QUESTION, true);
+    if let Some(len) = num("--prompt")? {
+        prompt = prompt.iter().cycle().take(len).copied().collect();
+    }
     let d = Options::default();
     let (ctx, draft) = (d.ctx.max(prompt.len() + n_gen + 64), num("--draft")?.unwrap_or(0));
-    let options = Options { ctx, draft, slots: num("--slots")?, nodes: num("--nodes")?, ..d };
+    let options = Options {
+        ctx,
+        draft,
+        slots: num("--slots")?,
+        nodes: num("--nodes")?,
+        batch: num("--batch")?,
+        long: num("--long")?,
+        outputs: num("--outputs")?,
+        qkv: num("--qkv")?,
+        head: num("--head")?,
+        ring: num("--ring")?,
+        ..d
+    };
     let mut e = Engine::load(dir, &options)?;
     if a.iter().any(|x| x == "--taps") {
         return taps(&mut e, &prompt, &[8, 8, 1, 2, 30, 5, 6, 7].map(|t| prompt[t]));
@@ -118,6 +137,12 @@ fn main() -> Result<()> {
         tokens.push(token);
         want.push(e.decode(token)?);
     }
+    // FNV-1a of the logits' bits.
+    let digest = want
+        .iter()
+        .flatten()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, v| (h ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01b3));
+    println!("{} tokens after {}: digest {digest:016x}", tokens.len(), prompt.len());
     // The same tokens decoded again.
     e.reset()?;
     let (first, _) = e.feed(&prompt, &mut |_, _| {})?;
@@ -128,7 +153,7 @@ fn main() -> Result<()> {
     compare("decoded again", &want, &got);
     // Each prefix prefilled in one prompt.
     let mut got = vec![];
-    for at in 0..=n_gen {
+    for at in (0..=n_gen).step_by(n_gen.div_ceil(32).max(1)) {
         e.reset()?;
         let whole: Vec<u32> = prompt.iter().chain(&tokens[..at]).copied().collect();
         got.push((at, e.feed(&whole, &mut |_, _| {})?.0));
@@ -148,11 +173,32 @@ fn main() -> Result<()> {
     e.reset()?;
     e.feed(&prompt, &mut |_, _| {})?;
     let mut got = vec![];
+    let mut refused = None;
     for (i, part) in tokens.as_chunks::<8>().0.iter().enumerate() {
-        for (j, logits) in e.alone(part)?.into_iter().enumerate() {
-            got.push((i * 8 + j + 1, logits));
+        match e.alone(part) {
+            Ok(logits) => got.extend(logits.into_iter().enumerate().map(|(j, logits)| (i * 8 + j + 1, logits))),
+            Err(error) => refused = Some(error),
         }
     }
-    compare("8 each alone", &want, &got);
+    match refused {
+        // Of weights or positions that the nodes hold, the engine takes no such step, and so no drafter's cycle does.
+        Some(error) => println!("8 each alone: not taken: {error}"),
+        None => compare("8 each alone", &want, &got),
+    }
+    // The prompt in parts, of a length that no batch's tiles end at, and the tokens after it.
+    if prompt.len() > 77 {
+        let mut got = vec![];
+        for part in [7, 77, prompt.len() / 2 + 3] {
+            e.reset()?;
+            let mut parts = prompt.chunks(part);
+            let mut last = e.feed(parts.next().ok_or("no prompt")?, &mut |_, _| {})?.0;
+            for part in parts.filter(|p| !p.is_empty()) {
+                last = e.extend(part, &mut |_| {})?;
+            }
+            got.push((0, last));
+            got.push((1, e.decode(tokens[0])?));
+        }
+        compare("prompt in parts", &want, &got);
+    }
     Ok(())
 }

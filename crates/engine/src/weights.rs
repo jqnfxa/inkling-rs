@@ -163,8 +163,7 @@ pub struct Weights {
     /// the head's rows of the tokens its guesses may be, in their order.
     pub sketch: Option<Sketch>,
     pub guessed: Option<Sketch>,
-    /// The weights of a norm that has none, 1s, `[n]`, and the taps of a layer that has none, 0s, `[8][4]`.
-    pub ones: Buffer<f32>,
+    /// The taps of a layer that has none, 0s, `[8][4]`.
     pub no_taps: Buffer<f32>,
     /// The rows of 0 before each layer's `profiles`: as many as `flash` takes of a batch's most tokens, and 16 more,
     /// as it reads from the end of the tile of 16 positions of a block's last token.
@@ -401,7 +400,6 @@ impl Loader<'_> {
             unembed: self.head(vec![])?,
             sketch: None,
             guessed: None,
-            ones: self.upload(&vec![1.0; n])?,
             no_taps: self.upload(&[0.0; KV_HEADS * 4])?,
             pad: self.pad,
         })

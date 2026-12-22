@@ -18,6 +18,13 @@ lto = "thin"
 [profile.dev]
 opt-level = 1
 
+# kernite's macros compile and prove the kernels: optimized, ik-gpu's take a sixth of the time.
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.release.build-override]
+opt-level = 3
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

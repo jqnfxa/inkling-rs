@@ -523,8 +523,7 @@ impl Engine {
         let ctx = match ring {
             Some(rows) => {
                 let window = rows.saturating_sub(T_MAX.max(batch));
-                let threads: Vec<usize> = cpus.iter().map(|&(_, threads)| threads).collect();
-                memory.far(&mut graph, &cuda, &nodes, &threads, (options.ctx, rows, window), spare)?;
+                memory.far(&mut graph, &cuda, &nodes, (options.ctx, rows, window), spare)?;
                 options.ctx
             }
             None => options.ctx.min(longest),

@@ -604,17 +604,13 @@ pub struct Memory {
     taus: Mem<Buffer<f32>>,
     ones: Mem<Buffer<f32>>,
     /// The queries and relative states clipped; of tokens each alone, the scores of each tile of 16 positions of their
-    /// keys, `[tiles][8][R][16]`, of the most `tiles` of a launch, `R` 3 of a token and 24 of more; the partials of
-    /// each query head of a kv head of the nodes' positions of a token's, and their most scores and sums, `[nodes][8]
-    /// [128]` each; and the attention's output, `[t][3072]`, and its projection, `[t][n]`, which the experts' sums take
-    /// after it, before their short convolution. The experts after have their input mixed, `ffn`, in `q_ffn`, and
-    /// normed, `xn`, in `att_xn`.
+    /// keys, `[tiles][8][R][16]`, of the most `tiles` of a launch, `R` 3 of a token and 24 of more; and the attention's
+    /// output, `[t][3072]`, and its projection, `[t][n]`, which the experts' sums take after it, before their short
+    /// convolution. The experts after have their input mixed, `ffn`, in `q_ffn`, and normed, `xn`, in `att_xn`.
     q_ffn: Mem<Buffer<f32>>,
     r: Mem<Buffer<f32>>,
     scores: Mem<Buffer<f32>>,
     tiles: usize,
-    acc: [Mem<Buffer<f32>>; GROUP],
-    ml: Mem<Buffer<f32>>,
     att_xn: Mem<Buffer<f32>>,
     a: Mem<Buffer<f32>>,
     /// The router's logits, the experts, their weights and their slots of the cache, `[t][8]`; the cache's experts'
@@ -915,8 +911,6 @@ impl Memory {
             r: gf(g)?,
             scores: f(g, tiles * 384)?,
             tiles,
-            acc: [f(g, nodes.max(1) * KV)?, f(g, nodes.max(1) * KV)?, f(g, nodes.max(1) * KV)?],
-            ml: f(g, nodes.max(1) * KV)?,
             att_xn: gf(g)?,
             a: gf(g)?,
             logits_r: gf(g)?,
@@ -1073,8 +1067,7 @@ impl Memory {
     }
 
     /// Makes the nodes hold the positions of the slots of full attention of sequences of `ctx` at most, in `g`, by
-    /// `cuda`, in the memory of each of `nodes`, whose places have `threads` each, of rings of `rows` rows at most and
-    /// windows of `window` positions: the GPU's rings hold the window of each token, and the nodes all positions. This
+    /// `cuda`, in the memory of each of `nodes`, of rings of `rows` rows at most and windows of `window` positions: the GPU's rings hold the window of each token, and the nodes all positions. This
     /// thread makes each node's memory on a CPU of the node's, and goes back to CPU `home` after, or to any.
     #[allow(clippy::too_many_arguments)]
     pub fn far<E>(
@@ -1082,12 +1075,11 @@ impl Memory {
         g: &mut G<E>,
         cuda: &Cuda,
         nodes: &[kernite_graph_engine::Node],
-        threads: &[usize],
         (ctx, rows, window): (usize, usize, usize),
         home: Option<usize>,
     ) -> Result<()> {
         let (fulls, batch) = (self.kv.full.len(), self.batch);
-        self.far = Some(Far::new(g, cuda, nodes, threads, fulls, batch, (ctx, rows, window), home)?);
+        self.far = Some(Far::new(g, cuda, nodes, fulls, batch, (ctx, rows, window), home)?);
         Ok(())
     }
 
@@ -2203,10 +2195,9 @@ impl Memory {
             // The scores of the tokens' keys, a tile of 16 positions a block, and their softmax, each tile in turn, a
             // warp for each kv head's 16 dimensions, gated: of a slot of full attention whose positions before the
             // token's window the nodes hold, of token 0, theirs last.
-            let window = if swa { hp.n_swa } else { host.map_or(usize::MAX, |h| h.window(cap, usize::MAX)) }.min(cap);
-            let shift = move |pos: &[u32]| host.map_or(0, |h| if h.before(first(pos), cap) > 0 { h.nodes } else { 0 });
+            let window = if swa { hp.n_swa } else { host.map_or(usize::MAX, |h| h.window) }.min(cap);
             if let (Some(far), Some(j)) = (&mut m.far, full) {
-                far.token(g, gpu, cpus, &given.cuda, &m.pos, &m.q_ffn, &m.qproj_act, sp.clone(), j, cap, scale);
+                far.token(g, gpu, cpus, &given.cuda, &m.pos, &m.q_ffn, &m.qproj_act, sp.clone(), j, scale);
             }
             let (kv, pad, one) = (m.kv.clone(), given.weights.pad, t == 1);
             let (sinks, gates) = (sp.start as u32, (gp.start / 4) as u32);
@@ -2233,47 +2224,48 @@ impl Memory {
                     ),
                 }?)
             });
-            if let Some(far) = &m.far.as_ref().filter(|_| full.is_some()) {
-                let [a0, a1, a2] = &mut m.acc;
-                far.merge(g, gpu, &given.cuda, &m.pos, [a0, a1, a2, &mut m.ml], cap);
-            }
             let kv = m.kv.clone();
-            let [a0, a1, a2] = &m.acc;
-            let access = (
-                (&m.pos, &m.scores, (a0.part(..), a1.part(..), a2.part(..), &m.ml)),
-                (m.qproj_act.part(..t * all), m.att_xn.part_mut(..t * nh)),
-            );
-            gpu.call(g, access, move |((pos, s, (a0, a1, a2, ml)), (qp, mut att))| -> Done {
+            let held = match (&m.far, full) {
+                (Some(far), Some(_)) => &far.held,
+                _ => &m.scores,
+            };
+            let access = ((&m.pos, &m.scores, held), (m.qproj_act.part(..t * all), m.att_xn.part_mut(..t * nh)));
+            gpu.call(g, access, move |((pos, s, held), (qp, mut att))| -> Done {
                 let ([_, vc], at) = kv.caches(il)?;
                 let vc = vc.borrow();
                 let vc = vc.part(at)?;
                 let (newest, count) = tiles(first(pos), t, cap, window);
                 let g = Grid::of([2, KV_HEADS, HEAD / 16], [4, 4, 2]);
-                let a = [t, first(pos), cap, newest, count, shift(pos), all / 4].map(|x| x as u32);
+                let [nodes, rows, blocks, more] = host.map_or([0; 4], |h| h.found(first(pos)));
+                let a = [t, first(pos), cap, newest, count, nodes, rows, blocks, more, all / 4].map(|x| x as u32);
                 let (c, v) = (&k.attention, &vc);
                 Ok(match (one, (3 * t).div_ceil(8)) {
                     (true, _) => c.chain::<1, 3>(
-                        g, v, &s, &a0, &a1, &a2, &ml, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], gates,
+                        g, v, &s, &held, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9],
+                        gates,
                     ),
                     (_, 1) => c.chain::<1, 24>(
-                        g, v, &s, &a0, &a1, &a2, &ml, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], gates,
+                        g, v, &s, &held, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9],
+                        gates,
                     ),
                     (_, 2) => c.chain::<2, 24>(
-                        g, v, &s, &a0, &a1, &a2, &ml, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], gates,
+                        g, v, &s, &held, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9],
+                        gates,
                     ),
                     _ => c.chain::<3, 24>(
-                        g, v, &s, &a0, &a1, &a2, &ml, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], gates,
+                        g, v, &s, &held, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9],
+                        gates,
                     ),
                 }?)
             });
         } else {
             // The query heads of each kv head's place, a launch of `flash`, a warp each: of a slot of full attention
             // whose positions before the queries' windows the nodes hold, after the softmax of those, which it merges.
-            let window = if swa { hp.n_swa } else { host.map_or(cap, |h| h.window(cap, cap)) };
+            let window = if swa { hp.n_swa } else { host.map_or(cap, |h| h.window) }.min(cap);
             let pad = given.weights.pad;
             if let (Some(far), Some(jf)) = (&mut m.far, full) {
                 let given = (&given.cuda, &given.kernels);
-                far.batch(g, gpu, given, &m.pos, (&m.q_ffn, &m.qproj_act), (qrows, sp.clone()), (jf, cap, t, scale));
+                far.batch(g, gpu, given, &m.pos, (&m.q_ffn, &m.qproj_act), (qrows, sp.clone()), (jf, t, scale));
             }
             let kv = m.kv.clone();
             let held = match (&m.far, full) {
@@ -2290,7 +2282,7 @@ impl Memory {
                 let (kc, vc) = (kc.borrow(), vc.borrow());
                 let (kc, vc) = (kc.part(at.clone())?, vc.part(at)?);
                 let first = pos.first().map_or(0, |&p| p as usize);
-                let merged = u32::from(host.is_some_and(|h| h.before(first + t - 1, cap) > 0));
+                let merged = u32::from(host.is_some_and(|h| h.before(first + t - 1) > 0));
                 let g = Grid::of([KV_HEADS, t.div_ceil(16), 1], [4, 8, GROUP]);
                 let [qstride, sinks, gates] = [qrows / 4, sp.start, gp.start / 4];
                 Ok(k.prefill.flash(

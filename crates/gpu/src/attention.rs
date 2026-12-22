@@ -544,9 +544,10 @@ pub mod kernels {
     /// bit: of each tile in turn, the newest first, each query's most score so far, the lanes' parts of the sum of the
     /// exps of the scores less it, and the output, of `mma`s of the f16s nearest the exps and of V, which give the bits
     /// of `flash`'s of V^T and the exps; then, as `flash` merges the softmax of the positions before its window that
-    /// the nodes hold, that of the nodes' partials `acc_0` to `acc_2` and `ml` of token 0, `shift` rows of each kv head
-    /// `[shift][8][128]`, the most score at 0 and the sum at 3 of a row of `ml`; and the term of score 0; times the
-    /// sigmoid of the gate, at `4 gates` of a token's `4 qstride` floats of `qp`, into `out` as `flash` lays it out.
+    /// the nodes hold, that of token 0's in `held`, `[nodes][rows_each][8][390]`, a node's blocks, `blocks` of them and
+    /// one more of the first `more` nodes, as `ik_cpu::far::partials` gives them, merged a node after another, as `far`
+    /// merges a batch's; and the term of score 0; times the sigmoid of the gate, at `4 gates` of a token's `4 qstride`
+    /// floats of `qp`, into `out` as `flash` lays it out.
     ///
     /// A block is a warp, `[4][4][2]`, lane `c + 4 g` of `g = tid.y + 4 tid.z`, of query `8 nn + g` of the `N` row
     /// tiles of 8 of the `mma`s, `3 tokens` at most, row `3 t + j` of token t's head `3 ctaid.y + j`, of its keys `2c`,
@@ -557,10 +558,7 @@ pub mod kernels {
     pub extern "ptx-kernel" fn chain<const N: usize, const R: usize>(
         v: *const u16,
         s: *const f32,
-        acc_0: *const f32,
-        acc_1: *const f32,
-        acc_2: *const f32,
-        ml: *const f32,
+        held: *const f32,
         qp: *const f32,
         out: *mut f32,
         tokens: u32,
@@ -568,7 +566,10 @@ pub mod kernels {
         cap: u32,
         newest: u32,
         tiles: u32,
-        shift: u32,
+        nodes: u32,
+        rows_each: u32,
+        blocks: u32,
+        more: u32,
         qstride: u32,
         gates: u32,
     ) {
@@ -906,63 +907,66 @@ pub mod kernels {
             mov.f32(oh[0], 0.0);
             mov.f32(oh[1], 0.0);
             if nn == 0 {
-                // The nodes' rows of token 0's head `q`, each merged in turn: one of l 0 has no keys.
-                let (f, fe, ftotal): (u32, u32, u32);
-                let (w0, w1, w2, some): (pred, pred, pred, pred);
+                // The nodes' blocks of token 0's head `q`, each node's in turn, merged as `far` merges a batch's: one of
+                // l 0 has no keys.
+                let (node, f, b, fe, ftotal): (u32, u32, u32, u32, u32);
                 let (cm, cl, best, y): (f32, f32, f32, f32);
                 let ch: [f32; 2];
-                setp.eq.u32(w0, q, 0);
-                setp.eq.u32(w1, q, 1);
-                setp.eq.u32(w2, q, 2);
-                mul.lo.u32(ftotal, shift, 1024);
+                let some: pred;
+                mul.lo.u32(ftotal, nodes, rows_each);
+                mul.lo.u32(ftotal, ftotal, 3120);
                 setp.ge.u32(past, q, 3);
                 if past {
                     bra(no_nodes);
                 }
-                mov.u32(f, 0);
+                mov.u32(node, 0);
                 label(each_node);
-                setp.ge.u32(past, f, shift);
+                setp.ge.u32(past, node, nodes);
                 if past {
                     bra(no_nodes);
                 }
+                mov.u32(b, 0);
+                label(each_block);
+                setp.ge.u32(past, b, rows_each);
+                if past {
+                    bra(node_done);
+                }
+                // A node has `blocks` of them, and each of the first `more` nodes one more.
+                setp.lt.u32(inside, node, more);
+                selp.u32(f, 1, 0, inside);
+                add.u32(f, f, blocks);
+                setp.ge.u32(past, b, f);
+                if past {
+                    bra(node_done);
+                }
+                mad.lo.u32(f, node, rows_each, b);
                 mad.lo.u32(fe, f, 8, kvh);
-                shl.b32(fe, fe, 7);
+                mul.lo.u32(fe, fe, 390);
                 mov.f32(cm, -1.0e30);
                 mov.f32(cl, 0.0);
                 mov.f32(ch[0], 0.0);
                 mov.f32(ch[1], 0.0);
                 add.u32(e, fe, q);
                 setp.lt.u32(inside, e, ftotal);
-                mad.wide.u32(at, e, 4, ml);
+                mad.wide.u32(at, e, 4, held);
                 if inside {
                     ld.global.nc.f32(cm, [at]);
                 }
                 add.u32(e, e, 3);
                 setp.lt.u32(inside, e, ftotal);
-                mad.wide.u32(at, e, 4, ml);
+                mad.wide.u32(at, e, 4, held);
                 if inside {
                     ld.global.nc.f32(cl, [at]);
                 }
                 for d in 0..2 {
-                    mad.lo.u32(e, dm, 16, fe);
+                    mad.lo.u32(e, q, 128, fe);
+                    mad.lo.u32(e, dm, 16, e);
                     mad.lo.u32(e, s2, 8, e);
                     mad.lo.u32(e, c, 2, e);
-                    add.u32(e, e, d as u32);
-                    let pick: pred;
+                    add.u32(e, e, 6 + d as u32);
                     setp.lt.u32(inside, e, ftotal);
-                    mad.wide.u32(at, e, 4, acc_0);
-                    and.pred(pick, w0, inside);
-                    if pick {
-                        ld.global.nc.f32(ch[d], [at]);
-                    }
-                    mad.wide.u32(at, e, 4, acc_1);
-                    and.pred(pick, w1, inside);
-                    if pick {
-                        ld.global.nc.f32(ch[d], [at]);
-                    }
-                    mad.wide.u32(at, e, 4, acc_2);
-                    and.pred(pick, w2, inside);
-                    if pick {
+                    mad.wide.u32(at, e, 4, held);
+                    if inside {
                         ld.global.nc.f32(ch[d], [at]);
                     }
                 }
@@ -983,7 +987,10 @@ pub mod kernels {
                     fma.rn.f32(oh[1], ch[1], y, oh[1]);
                     mov.f32(mh, best);
                 }
-                add.u32(f, f, 1);
+                add.u32(b, b, 1);
+                bra(each_block);
+                label(node_done);
+                add.u32(node, node, 1);
                 bra(each_node);
                 label(no_nodes);
             }
@@ -1086,6 +1093,7 @@ pub mod kernels {
 
 #[cfg(test)]
 mod tests {
+    use ik_cpu::far::{STATE, partials};
     use kernite_cuda::{Buffer, Cuda, Grid, f16};
 
     use super::kernels::Kernels;
@@ -1098,20 +1106,21 @@ mod tests {
     const GATES: usize = 32;
 
     /// A batch of `t` tokens at positions `pos` on, over a ring of `cap` rows, a window of `window` positions and
-    /// profiles of `extent` distances.
+    /// profiles of `extent` distances; and of as many of `nodes` as there are, the positions before the window of each.
     struct Case {
         cap: usize,
         window: usize,
         extent: usize,
         pos: usize,
         t: usize,
+        nodes: usize,
     }
 
     /// `flash`'s output of the batch of `case`, and that of `scores` and `chain` of each of `groups` of its tokens in
     /// turn, 8 at most, each alone: they are the same, bit for bit, and as an f64 softmax's of the f16s the scores and
     /// the weights are taken in.
     fn same(cuda: &Cuda, k: &Kernels, p: &Prefill, case: &Case, groups: &[&[usize]], seed: u64) {
-        let Case { cap, window, extent, pos, t } = *case;
+        let Case { cap, window, extent, pos, t, nodes } = *case;
         let mut s = seed;
         let mut u = move || {
             s ^= s << 13;
@@ -1139,9 +1148,59 @@ mod tests {
         let (qg, rg, qpg) = (up(&q), up(&r), up(&qp));
         let (kc, vc) = (cuda.upload(&bits(&keys)).unwrap(), cuda.upload(&bits(&values)).unwrap());
         let proj = cuda.upload(&words).unwrap();
-        let none = up(&[0.0; 1024]);
         let scale = 0.3f32;
-        let at = [t, pos, cap, window, extent, PAD, QSTRIDE, SINKS, GATES, 0].map(|x| x as u32);
+        // The positions before the windows, at the nodes: the blocks of node p, of 1024 rows, its first one last, and a
+        // row after them.
+        let blocks = |at: usize| (at + 1).saturating_sub(window).div_ceil(1024);
+        let each = if nodes > 0 { blocks(pos + t - 1).div_ceil(nodes) } else { 0 };
+        let far: Vec<[Vec<u16>; 2]> = (0..nodes)
+            .map(|_| [0, 1].map(|_| (0..(each * 1024 + 1) * 1024).map(|_| f16::from_f32(u()).to_bits()).collect()))
+            .collect();
+        let of_node = |p: usize, at: usize| (p..blocks(at)).step_by(nodes.max(1)).enumerate();
+        let (mut acc, mut ml) = (cuda.alloc::<f32>(t * 3072).unwrap(), cuda.alloc::<f32>(t * 192).unwrap());
+        for (node, [fk, fv]) in far.iter().enumerate() {
+            let [fk, fv] = [fk, fv].map(|x| cuda.upload(&x[..each * 1024 * 1024]).unwrap());
+            for (i, b) in of_node(node, pos + t - 1) {
+                let fresh = usize::from(node == 0 && i == 0);
+                let a = [t, pos, each - 1 - i, each, b, window, QSTRIDE, SINKS, fresh].map(|x| x as u32);
+                p.far(
+                    Grid::of([8, t.div_ceil(16), 3], [4, 8, 4]),
+                    &qg,
+                    &qpg,
+                    &fk,
+                    &fv,
+                    &mut acc,
+                    &mut ml,
+                    a[0],
+                    a[1],
+                    a[2],
+                    a[3],
+                    a[4],
+                    a[5],
+                    a[6],
+                    a[7],
+                    a[8],
+                    scale,
+                )
+                .unwrap();
+            }
+        }
+        // The nodes' softmax of a token at `at`, its queries and sinks `q` and `sinks`, as `chain` reads them, and how
+        // many blocks there are of it.
+        let held = |at: usize, q: &[f32], sinks: &[f32]| {
+            let mut held = vec![0.0; (nodes * each * 8 * STATE).max(1)];
+            for (p, [fk, fv]) in far.iter().enumerate() {
+                let before = (at + 1).saturating_sub(window);
+                let of: Vec<_> =
+                    of_node(p, at).map(|(i, b)| (each - 1 - i, ((b + 1) * 1024).saturating_sub(before))).collect();
+                let out = &mut held[p * each * 8 * STATE..][..of.len() * 8 * STATE];
+                partials(kernite_cpu::Grid::new(1, 1), q, sinks, scale, [fk, fv], &of, out).unwrap();
+            }
+            let n = nodes.max(1);
+            (up(&held), [nodes, each, blocks(at) / n, blocks(at) % n].map(|x| x as u32))
+        };
+        let merged = usize::from(nodes > 0 && blocks(pos + t - 1) > 0);
+        let at = [t, pos, cap, window, extent, PAD, QSTRIDE, SINKS, GATES, merged].map(|x| x as u32);
         let mut flashed = cuda.alloc::<f32>(t * 3072).unwrap();
         let g = Grid::of([8, t.div_ceil(16), 1], [4, 8, 3]);
         p.flash(
@@ -1152,8 +1211,8 @@ mod tests {
             &kc,
             &vc,
             &proj,
-            &none,
-            &none,
+            &acc,
+            &ml,
             &mut flashed,
             at[0],
             at[1],
@@ -1199,21 +1258,23 @@ mod tests {
                 .unwrap();
                 let mut o = out.part_mut(first * 3072..).unwrap();
                 let g = Grid::of([2, 8, 8], [4, 4, 2]);
-                let a = [count, at, cap, newest, tiles, 0, QSTRIDE, GATES].map(|x| x as u32);
-                let (n, h) = (&none, &qpp);
+                let a = [count, at, cap, newest, tiles, QSTRIDE, GATES].map(|x| x as u32);
+                let sinks = &qp[first * 4 * QSTRIDE + SINKS..][..24];
+                let (n, b) = held(at, &q[first * 3072..][..3072], sinks);
+                let (n, h) = (&n, &qpp);
                 let v = &vc;
                 match (one, (3 * count).div_ceil(8)) {
                     (true, _) => k.chain::<1, 3>(
-                        g, v, &sc, n, n, n, n, h, &mut o, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                        g, v, &sc, n, h, &mut o, a[0], a[1], a[2], a[3], a[4], b[0], b[1], b[2], b[3], a[5], a[6],
                     ),
                     (_, 1) => k.chain::<1, 24>(
-                        g, v, &sc, n, n, n, n, h, &mut o, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                        g, v, &sc, n, h, &mut o, a[0], a[1], a[2], a[3], a[4], b[0], b[1], b[2], b[3], a[5], a[6],
                     ),
                     (_, 2) => k.chain::<2, 24>(
-                        g, v, &sc, n, n, n, n, h, &mut o, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                        g, v, &sc, n, h, &mut o, a[0], a[1], a[2], a[3], a[4], b[0], b[1], b[2], b[3], a[5], a[6],
                     ),
                     _ => k.chain::<3, 24>(
-                        g, v, &sc, n, n, n, n, h, &mut o, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                        g, v, &sc, n, h, &mut o, a[0], a[1], a[2], a[3], a[4], b[0], b[1], b[2], b[3], a[5], a[6],
                     ),
                 }
                 .unwrap();
@@ -1237,9 +1298,20 @@ mod tests {
             let at = pos + tt;
             for h in 0..24 {
                 let kvh = h / 3;
-                let keys_of: Vec<usize> = ((at + 1).saturating_sub(window)..=at).collect();
+                let before = (at + 1).saturating_sub(window);
+                let keys_of: Vec<usize> = (if nodes > 0 { 0 } else { before }..=at).collect();
+                // The 128 values of position x, of K, 0, or V, 1: the ring's, or a node's.
+                let values_of = |x: usize, of: usize| -> Vec<f32> {
+                    if x >= before {
+                        return [&keys, &values][of][row(x) * 1024 + kvh * 128..][..128].to_vec();
+                    }
+                    let (b, r) = (x / 1024, 1023 - x % 1024);
+                    let slot = each - 1 - b / nodes;
+                    let at = ((slot * 8 + kvh) * 1024 + r) * 128;
+                    far[b % nodes][of][at..][..128].iter().map(|&h| f16::from_bits(h).to_f32()).collect()
+                };
                 let score = |x: usize| {
-                    let key = &keys[row(x) * 1024 + kvh * 128..][..128];
+                    let key = values_of(x, 0);
                     let dot: f64 =
                         (0..128).map(|d| f64::from(half(q[(tt * 24 + h) * 128 + d])) * f64::from(key[d])).sum();
                     let d = at - x;
@@ -1253,13 +1325,10 @@ mod tests {
                 };
                 let scores: Vec<f64> = keys_of.iter().map(|&x| score(x)).collect();
                 let most = scores.iter().copied().fold(0.0, f64::max);
+                let weigh: Vec<Vec<f32>> = keys_of.iter().map(|&x| values_of(x, 1)).collect();
                 let sum: f64 = (-most).exp() + scores.iter().map(|s| (s - most).exp()).sum::<f64>();
                 for d in 0..128 {
-                    let weighed: f64 = keys_of
-                        .iter()
-                        .zip(&scores)
-                        .map(|(&x, s)| (s - most).exp() * f64::from(values[row(x) * 1024 + kvh * 128 + d]))
-                        .sum();
+                    let weighed: f64 = weigh.iter().zip(&scores).map(|(v, s)| (s - most).exp() * f64::from(v[d])).sum();
                     let gate = f64::from(qp[tt * 4 * QSTRIDE + 4 * GATES + 128 * h + d]);
                     let want = weighed / sum / (1.0 + (-gate).exp());
                     let got = f64::from(flashed[tt * 3072 + 1024 * (h % 3) + 128 * (d / 16) + 16 * kvh + d % 16]);
@@ -1271,7 +1340,8 @@ mod tests {
 
     /// `scores` and `chain` of tokens each alone give `flash`'s output of their batch, bit for bit: of a ring that
     /// wraps, of a batch from a position not a multiple of 16, of distances past the profiles, of a window of all
-    /// positions, and of tokens past a block of 16. It runs where a GPU is.
+    /// positions, of tokens past a block of 16, and of positions before the window that nodes hold. It runs where a GPU
+    /// is.
     #[test]
     fn tokens_each_alone_give_flash_of_their_batch() {
         let Ok(cuda) = Cuda::new() else {
@@ -1282,19 +1352,28 @@ mod tests {
         let ones = [1usize; 32];
         let cases = [
             (
-                Case { cap: 256, window: 100, extent: 64, pos: 300, t: 32 },
+                Case { cap: 256, window: 100, extent: 64, pos: 300, t: 32, nodes: 0 },
                 [&ones[..32], &[8, 8, 8, 8], &[3, 5, 8, 2, 6, 7, 1]],
             ),
-            (Case { cap: 128, window: 64, extent: 1024, pos: 7, t: 20 }, [&ones[..20], &[8, 8, 4], &[2, 7, 5, 6]]),
             (
-                Case { cap: 1024, window: 1024, extent: 300, pos: 980, t: 24 },
+                Case { cap: 128, window: 64, extent: 1024, pos: 7, t: 20, nodes: 0 },
+                [&ones[..20], &[8, 8, 4], &[2, 7, 5, 6]],
+            ),
+            (
+                Case { cap: 1024, window: 1024, extent: 300, pos: 980, t: 24, nodes: 0 },
                 [&ones[..24], &[8, 8, 8], &[5, 3, 8, 7, 1]],
             ),
-            (Case { cap: 256, window: 200, extent: 300, pos: 31, t: 17 }, [&ones[..17], &[8, 8, 1], &[4, 4, 4, 5]]),
+            (
+                Case { cap: 256, window: 200, extent: 300, pos: 31, t: 17, nodes: 0 },
+                [&ones[..17], &[8, 8, 1], &[4, 4, 4, 5]],
+            ),
         ];
         for (i, (case, groups)) in cases.iter().enumerate() {
             same(&cuda, &k, &p, case, groups, 11 + i as u64);
         }
+        // Of the first tokens the nodes have 2 blocks, and of the others the first rows of a third.
+        let case = Case { cap: 512, window: 256, extent: 256, pos: 2300, t: 20, nodes: 2 };
+        same(&cuda, &k, &p, &case, &[&ones[..20]], 23);
     }
 
     /// The times of `scores` and `chain` of a token and of 8, after 1024 positions of a window and after 32768 of all.
@@ -1333,14 +1412,14 @@ mod tests {
                     }
                     .unwrap();
                     let g = Grid::of([2, 8, 8], [4, 4, 2]);
-                    let a = [count, pos, cap, newest, tiles, 0, QSTRIDE, GATES].map(|x| x as u32);
+                    let a = [count, pos, cap, newest, tiles, QSTRIDE, GATES].map(|x| x as u32);
                     let n = &none;
                     match count {
                         1 => k.chain::<1, 3>(
-                            g, &vc, &sc, n, n, n, n, &qp, &mut out, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                            g, &vc, &sc, n, &qp, &mut out, a[0], a[1], a[2], a[3], a[4], 0, 0, 0, 0, a[5], a[6],
                         ),
                         _ => k.chain::<3, 24>(
-                            g, &vc, &sc, n, n, n, n, &qp, &mut out, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+                            g, &vc, &sc, n, &qp, &mut out, a[0], a[1], a[2], a[3], a[4], 0, 0, 0, 0, a[5], a[6],
                         ),
                     }
                     .unwrap();
