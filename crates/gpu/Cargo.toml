@@ -3,10 +3,10 @@ name = "ik-gpu"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
-description = "GPU kernels of the Inkling-2-Mini engine, safe kernels of kernite's: a set for Ampere and one for sm_120"
+description = "GPU kernels of the Inkling-2-Mini engine, safe kernels of kernite's for sm_120"
 
-# The GPUs the engine is built for, one of the two: the tensor-core kernels of Ampere, or those of `sm_120`'s family,
-# which multiply FP4 and FP8 as they are.
+# The GPUs the engine is built for: `sm_120`'s family, whose tensor cores multiply FP4 and FP8 as they are. `ampere` is
+# refused, as src/lib.rs says.
 [features]
 default = ["blackwell"]
 ampere = []

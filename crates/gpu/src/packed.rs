@@ -902,7 +902,7 @@ mod tests {
         }
     }
 
-    /// PROBE: a token's products of a layer, of the matrix as it is and packed.
+    /// How long a token's products of a layer take, of the matrix as it is and packed: run alone, by `--ignored`.
     #[test]
     #[ignore = "a bench"]
     fn bench() {

@@ -5,8 +5,8 @@
 # Env:    MODEL (~/models/thinkingmachines/Inkling-2-Mini: the safetensors checkpoint, tools/fetch-safetensors.sh)
 #         CTX (131072)  PORT (8080)  HOST (127.0.0.1)
 #         RESERVE (40960)  compaction reserve: compaction starts at CTX - RESERVE tokens (90112 by default)
-#         GPU  the GPUs the kernels are built for: blackwell (sm_120 and sm_121) or ampere (sm_80 to sm_90, which
-#              take Ampere's kernels); by the first GPU's compute capability where it is not set
+#         GPU  the GPUs the kernels are built for: blackwell (sm_120 and sm_121); by the first GPU's compute capability
+#              where it is not set. Ampere to Hopper (sm_80 to sm_90) have no kernels in this version: their build says so
 #         MEM_MAX (28G)  the server's memory limit: it runs in a systemd scope of its own with this MemoryMax and no
 #                        swap, so that running out of memory stops the server, not the terminal it was started from.
 #                        The experts take 14.6 GiB, and where the GPU's memory does not hold the caches of K and V of
@@ -30,7 +30,7 @@ if [[ -z ${GPU:-} ]]; then
     12) GPU=blackwell ;;
     8 | 9) GPU=ampere ;;
     *)
-      echo "no GPU the engine is built for (compute capability '${cap:-none}'): Ampere or later; set GPU= to choose" >&2
+      echo "no GPU the engine is built for (compute capability '${cap:-none}'): Blackwell's sm_120; set GPU= to choose" >&2
       exit 1
       ;;
   esac

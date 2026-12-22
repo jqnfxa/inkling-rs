@@ -718,6 +718,27 @@ mod tests {
         assert_eq!(again, want[at..count]);
     }
 
+    /// A checkpoint of NVFP4 with a scale that is not 0 and under 2^-5 is refused as its layer is read, and one of 2^-5
+    /// is not: of a smaller, the GPU's products may drop a last bit that the nodes' keep.
+    #[test]
+    fn a_scale_too_small_for_the_same_products_everywhere_is_refused() {
+        let mut s = Synthetic::new(5);
+        let i = (0..s.hp.n_phys).find(|&i| super::format(&s.hp, i) == Format::Nvfp4).unwrap();
+        let name = format!("model.llm.layers.{i}.mlp.experts.w2_weight_scale");
+        let dir = Scratch::new("scales");
+        // Of an E4M3, exponent 2 is 2^-5, and 1.875 times 2^-6 the greatest below it.
+        for (scale, taken) in [(0x10, true), (0x0f, false), (0, true)] {
+            let bytes = &mut s.tensors.get_mut(&name).unwrap().bytes;
+            *bytes.last_mut().unwrap() = scale;
+            s.write(&dir.0).unwrap();
+            let ck = Checkpoint::open(&dir.0).unwrap();
+            let hp = Hp::from_config(&ck.config).unwrap();
+            let said = experts::read(&ck, &hp, i).err().map(|e| e.to_string());
+            assert_eq!(said.is_none(), taken, "a scale of {scale:#x}: {said:?}");
+            assert!(said.is_none_or(|e| e.contains(&name) && e.contains("under 2^-5")));
+        }
+    }
+
     /// The checkpoint has what the engine reads: each expert's codes and scales are the reference's values. And the
     /// nodes give the output of each pick of an expert that `ik_model::numerics` gives of the codes, bit for bit.
     #[test]

@@ -3041,16 +3041,17 @@ impl Memory {
             let fg = &w.layers[ip].controllers.as_ref().ok_or("no controllers")?.fg;
             let fg = fg.part(cs.start * fgs..cs.end * fgs)?;
             let quads = n / 4;
-            Ok(match alone {
+            match alone {
                 true => {
                     let grid = Grid::of([n / 8, 1, count], [4, 8, 1]);
-                    k.vector.control::<8, 1>(grid, &cur, &msg, &gates, &fg, &mut out, quads, t, apart)?
+                    k.vector.control::<8, 1>(grid, &cur, &msg, &gates, &fg, &mut out, quads, t, apart)?;
                 }
                 false => {
                     let grid = Grid::of([n.div_ceil(64), t.div_ceil(16), count], [4, 8, 1]);
-                    k.vector.control::<1, 8>(grid, &cur, &msg, &gates, &fg, &mut out, quads, t, apart)?
+                    k.vector.control::<1, 8>(grid, &cur, &msg, &gates, &fg, &mut out, quads, t, apart)?;
                 }
-            })
+            }
+            Ok(())
         });
     }
 }

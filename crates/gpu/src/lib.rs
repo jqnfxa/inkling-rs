@@ -2,14 +2,17 @@
 //! only the memory their launch lends them, and that no thread writes what another reaches; the launch checks what the
 //! proof leaves to it before any thread runs.
 //!
-//! The crate is built for Ampere, `sm_86`, by the feature `ampere`, or for the family of `sm_120` by `blackwell`, the
-//! default: the kernels of a decode step, which wait for memory, are the same for both, and those of the tensor cores
-//! are each GPU's own.
+//! The crate is built for the family of `sm_120`, by the feature `blackwell`, the default: the experts' products are what
+//! its tensor cores give in NVFP4 and MXFP8, which the nodes give too, bit for bit (`ik_model::numerics`). Ampere's GPUs
+//! have neither format, and no kernels here give those bits by arithmetic, so the feature `ampere` is refused.
 
-#[cfg(all(feature = "ampere", feature = "blackwell"))]
-compile_error!("ik-gpu is built for one set of GPUs: the feature `ampere` or `blackwell`, not both");
+#[cfg(feature = "ampere")]
+compile_error!(
+    "ik-gpu has no kernels for Ampere: its experts' products are the tensor cores' of sm_120, which every route of the \
+     engine gives bit for bit; build it with the feature `blackwell`"
+);
 #[cfg(not(any(feature = "ampere", feature = "blackwell")))]
-compile_error!("ik-gpu is built for one set of GPUs: the feature `ampere` or `blackwell`");
+compile_error!("ik-gpu is built for one set of GPUs: the feature `blackwell`");
 
 pub mod attention;
 pub mod dense;

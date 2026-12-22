@@ -16,6 +16,7 @@ use ik_cpu::{Experts, Format, Source};
 use ik_gpu::experts::tile;
 use ik_model::checkpoint::{Checkpoint, Dtype};
 use ik_model::config::Hp;
+use ik_model::numerics::weighs;
 use kernite_cuda::{Buffer, Cuda, Unified};
 use kernite_graph_engine::{Near, Node};
 use zerocopy::IntoBytes;
@@ -559,7 +560,8 @@ fn bytes(ck: &Checkpoint, name: &str, dtype: Dtype, shape: &[usize]) -> Result<V
     Ok(all)
 }
 
-/// The experts of layer `i` as the checkpoint has them.
+/// The experts of layer `i` as the checkpoint has them: an error where they are not such that the GPU and the nodes
+/// give the same products, bit for bit, as [`weighs`] says.
 pub fn read(ck: &Checkpoint, hp: &Hp, i: usize) -> Result<Checkpointed> {
     let (format, factors) = kind(ck, hp, i)?;
     let (qt, st) = dtypes(format);
@@ -569,6 +571,10 @@ pub fn read(ck: &Checkpoint, hp: &Hp, i: usize) -> Result<Checkpointed> {
         let [qw, sw] = format.row(k);
         let codes = bytes(ck, &format!("{name}_weight"), qt, &[hp.n_expert, rows, qw])?;
         let scales = bytes(ck, &format!("{name}_weight_scale"), st, &[hp.n_expert, rows, sw])?;
+        if format == Format::Nvfp4 && !weighs(&scales) {
+            let why = "scales under 2^-5, of which the GPU's products and the nodes' may differ in their last bits";
+            return Err(format!("{name}_weight_scale has {why}").into());
+        }
         parts.push((codes, scales));
     }
     let [(gq, gs), (dq, ds)]: [_; 2] = parts.try_into().map_err(|_| "two matrices")?;
