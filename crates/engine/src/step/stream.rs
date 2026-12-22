@@ -20,10 +20,10 @@ use std::time::Instant;
 use ik_cpu::Format::{Mxfp8, Nvfp4};
 use ik_cpu::{Experts, Format, Matrix};
 use ik_model::config::Hp;
-use kernite_cuda::{Beside, Buffer, Cuda, Frozen, Grid, Part, Plain};
+use kernite_cuda::{Beside, Buffer, Cuda, Frozen, Grid, Part};
 use kernite_graph_engine::Near;
 
-use super::{Done, Kernels, ReadTerms, Scales, Terms, products, quantize, set_words};
+use super::{Done, Kernels, QuantizedMut, QuantizedRef, Writes, products, quantize, set_words, step};
 use crate::Result;
 use crate::experts::{self, Bank, Cached, NONE};
 use crate::shape::EXPERTS;
@@ -181,11 +181,8 @@ pub struct Stream {
     swapping: VecDeque<Swaps>,
     /// How many experts it has streamed.
     pub streamed: usize,
-    /// The slots of a round's experts, of gate and up and of down, as a bank of either format has them: the codes,
-    /// and the scales of NVFP4 and of MXFP8.
-    codes: [Buffer<u32>; 2],
-    halves: [Buffer<u16>; 2],
-    bytes: [Buffer<u8>; 2],
+    /// The slots of a round's experts, of gate and up and of down, with room for either format.
+    slots: [Bank; 2],
     pub cost: Arc<Cost>,
     /// The vocabulary head that it copies back beside a long prompt's last step.
     head: Option<Returning>,
@@ -222,15 +219,13 @@ impl Stream {
         let formats = [Nvfp4, Mxfp8];
         let most = |m: usize, p: usize| formats.map(|f| laid(hp, f, m, p, nodes)).into_iter().max().unwrap_or(0);
         let room: Vec<usize> = (0..2 * nodes).map(|mp| round * most(mp / nodes, mp % nodes)).collect();
-        let each = |m: usize, f: Format, of: usize| {
+        let bank = |m: usize| -> Result<Bank> {
             let (rows, k) = shape(hp, m);
-            round * rows * f.row(k)[of]
+            let [codes, scales] =
+                [0, 1].map(|of| formats.map(|f| round * rows * f.row(k)[of] / 4).into_iter().max().unwrap_or(0));
+            Ok(Bank { codes: cuda.alloc(codes.max(1))?, scales: cuda.alloc(scales.max(1))? })
         };
-        fn alloc<T: Plain>(cuda: &Cuda, len: usize) -> Result<Buffer<T>> {
-            Ok(cuda.alloc(len.max(1))?)
-        }
-        let codes = [0, 1].map(|m| formats.map(|f| each(m, f, 0) / 4).into_iter().max().unwrap_or(0));
-        let stage = || room.iter().map(|&bytes| alloc(cuda, bytes)).collect::<Result<Vec<_>>>();
+        let stage = || room.iter().map(|&bytes| Ok(cuda.alloc(bytes.max(1))?)).collect::<Result<Vec<_>>>();
         Ok(Stream {
             frozen: vec![],
             stages: (0..STAGES).map(|_| stage()).collect::<Result<_>>()?,
@@ -244,9 +239,7 @@ impl Stream {
             waiting: VecDeque::new(),
             swapping: VecDeque::new(),
             streamed: 0,
-            codes: [alloc(cuda, codes[0])?, alloc(cuda, codes[1])?],
-            halves: [alloc(cuda, each(0, Nvfp4, 1) / 2)?, alloc(cuda, each(1, Nvfp4, 1) / 2)?],
-            bytes: [alloc(cuda, each(0, Mxfp8, 1))?, alloc(cuda, each(1, Mxfp8, 1))?],
+            slots: [bank(0)?, bank(1)?],
             cost: Arc::new(Cost {
                 group: [AtomicU32::new(100f32.to_bits()), AtomicU32::new(100f32.to_bits())],
                 expert: [AtomicU32::new(0), AtomicU32::new(0)],
@@ -426,10 +419,10 @@ impl Stream {
                     let each = frozen.get(p).ok_or("a node past the frozen experts")?[m].len() / EXPERTS;
                     let (g, p) = node(hp, format, m, p, nodes, each, 1);
                     let laid = laid.part(z * each..(z + 1) * each)?;
-                    let [words, scales] = slot_each[m];
-                    let (words, scales) = (slot * words..(slot + 1) * words, slot * scales..(slot + 1) * scales);
+                    let [codes, scales] = slot_each[m].map(|each| slot * each..(slot + 1) * each);
                     let bank = if m == 0 { &mut c.gate_up } else { &mut c.down };
-                    put(k, format, m, g, &laid, bank, (words, scales), p)?;
+                    let mut to = (bank.codes.part_mut(codes)?, bank.scales.part_mut(scales)?);
+                    unlay(k, format, g, &laid, (&mut to.0, &mut to.1), p)?;
                 }
                 c.put_in((out, e), place);
             }
@@ -525,8 +518,8 @@ impl Stream {
 
     /// Streams the experts of `order` of layer `ip`, whose cache is `c`, a round at a time, and works out their
     /// pairs: those of round `r`'s experts are its `counts[r]` items, after those of the rounds before, from item
-    /// `first` on of `items` and `toks`, as `group` gives them, of the tokens of `x` `[tokens][n]`, into their rows of
-    /// `act` and `y`. The copies of the experts are those that [`begin`](Stream::begin) started, begun now where it was
+    /// `first` on of `items` and `toks`, as `group` gives them, of the tokens' inputs quantized, `x`, into their rows of
+    /// `act` and `y`, by `q`, the memory of a round's activations quantized. The copies of the experts are those that [`begin`](Stream::begin) started, begun now where it was
     /// not called for them: each round's work waits for its copies, and the copies of the round a stage's after start
     /// then.
     #[allow(clippy::too_many_arguments)]
@@ -537,8 +530,8 @@ impl Stream {
         ip: usize,
         (order, counts, first): (&[usize], &[u32], usize),
         (items, toks): (&Part<&Buffer<u32>>, &Part<&Buffer<u32>>),
-        (x, x_terms): (&Part<&Buffer<f32>>, ReadTerms<'_, '_>),
-        (act, y, terms): (&mut Part<&mut Buffer<f32>>, &mut Part<&mut Buffer<f32>>, Terms<'_, '_>),
+        x: QuantizedRef<'_, '_>,
+        (act, y, q): (&mut Part<&mut Buffer<f32>>, &mut Part<&mut Buffer<f32>>, QuantizedMut<'_, '_>),
         tokens: usize,
     ) -> Done {
         // Begun where its rounds are queued, none joined yet.
@@ -546,7 +539,7 @@ impl Stream {
         if (layer, queued.as_slice(), rounds) != (ip, order, self.copying.len()) || rounds == 0 {
             self.begin(cuda, ip, order)?;
         }
-        let (qc, qs, qg) = terms;
+        let (qc, qs, qg) = q;
         let (n, nff) = (hp.n_embd, hp.n_ff_exp);
         // An expert's bytes of each matrix at each node in the layer's format, as the copies lay them in a stage: less
         // than the stage's room for one, which is for either format.
@@ -565,8 +558,8 @@ impl Stream {
                 let each = eaches[p][m];
                 let (g, p) = node(hp, c.format, m, p, nodes, each, round.len());
                 let laid = laid.part(..round.len() * each)?;
-                let into = (&mut self.codes[m], &mut self.halves[m], &mut self.bytes[m]);
-                unlay(k, c.format, m, g, &laid, into, p)?;
+                let Bank { codes, scales } = &mut self.slots[m];
+                unlay(k, c.format, g, &laid, (codes, scales), p)?;
             }
             // The round [`STAGES`] after is copied to this stage once the GPU has put this round's experts back.
             self.stages.push(stage);
@@ -574,18 +567,13 @@ impl Stream {
             let count = count as usize;
             let (to, end) = (first, first + count);
             let mine = (&items.part(2 * to..2 * end)?, &toks.part(32 * to..32 * end)?);
-            let scales = |m: usize| match c.format {
-                Nvfp4 => Scales::Nvfp4(&self.halves[m]),
-                Mxfp8 => Scales::Mxfp8(&self.bytes[m]),
-            };
-            // Of halves two a word, 32 pairs an item.
-            let mut a = act.part_mut(16 * to * nff..16 * end * nff)?;
-            let (gu, down) = ((&self.codes[0], scales(0)), (&self.codes[1], scales(1)));
-            products::<1>(k, hp, gu, &c.factors[0], self.round, mine, x, &mut a, count, tokens, x_terms)?;
-            let mut out = y.part_mut(16 * to * n..16 * end * n)?;
-            quantize::<0>(k, hp, c.format, &a, 32 * count, (&mut *qc, &mut *qs, &mut *qg))?;
-            let q = (&*qc, &*qs, &*qg);
-            products::<0>(k, hp, down, &c.factors[1], self.round, mine, &a, &mut out, count, tokens, q)?;
+            // 32 pairs an item.
+            let mut a = act.part_mut(32 * to * nff..32 * end * nff)?;
+            let (of, [gate_up, down]) = ((c.format, count, tokens), &self.slots);
+            products::<1>(k, hp, (gate_up, self.round), &c.factors[0], mine, x, &mut a, of)?;
+            quantize(k, c.format, &a, (32 * count, nff), (&mut *qc, &mut *qs, &mut *qg))?;
+            let (q, mut out) = ((&*qc, &*qs, &*qg), y.part_mut(32 * to * n..32 * end * n)?);
+            products::<0>(k, hp, (down, self.round), &c.factors[1], mine, q, &mut out, of)?;
             (first, self.streamed) = (end, self.streamed + round.len());
         }
         Ok(())
@@ -593,36 +581,28 @@ impl Stream {
 }
 
 /// The grid of [`unlay`] of `many` experts' matrix `m` of node `p` of `nodes`, of `each` bytes an expert, and the
-/// kernel's numbers: the groups of 64 values of a row, the node's rows, a slot's groups and the node's first, from
-/// row [`part`]'s first. Of NVFP4 a thread takes a row of a block's tile of 8 rows, as the bank has them,
-/// [`ik_gpu::experts::nvfp4_run`].
+/// kernel's numbers: the steps of a row, the node's tiles of 16 rows, a slot's steps and the node's first, from row
+/// [`part`]'s first.
 fn node(hp: &Hp, format: Format, m: usize, p: usize, nodes: usize, each: usize, many: usize) -> (Grid, [u32; 6]) {
     let ((rows, k), part) = (shape(hp, m), part(hp, m, p, nodes));
-    let groups = k / 64;
-    let g = match format {
-        Nvfp4 => Grid::of([groups.div_ceil(32), part.len() / 8, many], [32, 8, 1]),
-        Mxfp8 => Grid::of([groups.div_ceil(32), part.len(), many], [32, 1, 1]),
-    };
-    (g, [groups, part.len(), rows * groups, part.start * groups, each, many].map(|x| x as u32))
+    let (steps, tiles) = (k / step(format), part.len() / 16);
+    let g = Grid::of([steps, tiles, many], [4, 8, 1]);
+    (g, [steps, tiles, rows / 16 * steps, part.start / 16 * steps, each, many].map(|x| x as u32))
 }
 
-/// Puts back a round's experts of matrix `m`, gate and up where 0, else down, as the bank has them: from `laid`,
-/// in ik-cpu's layout of `format`, into `codes` and the format's scales, `halves` or `bytes`, by `unlay_nvfp4` or
-/// `unlay_mxfp8` on `g`, `p` the kernel's numbers of [`node`].
+/// Puts back experts of a matrix as the bank has them, from `laid`, in ik-cpu's layout of `format`, into slots of
+/// `codes` and `scales`, on `g`, of the kernel's numbers `p` of [`node`].
 fn unlay(
     k: &Kernels,
     format: Format,
-    m: usize,
     g: Grid,
     laid: &Part<&Buffer<u8>>,
-    (codes, halves, bytes): (&mut Buffer<u32>, &mut Buffer<u16>, &mut Buffer<u8>),
-    p: [u32; 6],
+    (codes, scales): (&mut impl Writes<u32>, &mut impl Writes<u32>),
+    [steps, tiles, slot, base, each, many]: [u32; 6],
 ) -> Done {
-    let ([groups, rows, slot, base, each, many], ex) = (p, &k.experts);
-    match (format, m) {
-        (Nvfp4, _) => ex.unlay_nvfp4(g, laid, codes, halves, groups, rows, slot, base, each, many)?,
-        (Mxfp8, 0) => ex.unlay_mxfp8::<1>(g, laid, codes, bytes, groups, rows, rows / 8, slot, base, each, many)?,
-        (Mxfp8, _) => ex.unlay_mxfp8::<0>(g, laid, codes, bytes, groups, rows, rows / 8, slot, base, each, many)?,
+    match format {
+        Nvfp4 => k.experts.unlay::<0>(g, laid, codes, scales, steps, tiles, slot, base, each, many)?,
+        Mxfp8 => k.experts.unlay::<1>(g, laid, codes, scales, steps, tiles, slot, base, each, many)?,
     }
     Ok(())
 }
@@ -632,37 +612,6 @@ fn unlay(
 fn retable(k: &Kernels, table: &mut Buffer<u32>, before: &[u32; EXPERTS], held: &[u32; EXPERTS]) -> Done {
     let changed: Vec<[u32; 2]> = (0..EXPERTS).filter(|&e| before[e] != held[e]).map(|e| [e as u32, held[e]]).collect();
     set_words(k, table, EXPERTS, &changed)
-}
-
-/// Puts back an expert's matrix `m` from `laid` into a slot of `bank`, its codes `words` and its scales `scales`, as
-/// [`unlay`] does a round's.
-#[allow(clippy::too_many_arguments)]
-fn put(
-    k: &Kernels,
-    format: Format,
-    m: usize,
-    g: Grid,
-    laid: &Part<&Buffer<u8>>,
-    bank: &mut Bank,
-    (words, scales): (Range<usize>, Range<usize>),
-    p: [u32; 6],
-) -> Done {
-    let ([groups, rows, slot, base, each, many], ex) = (p, &k.experts);
-    match (bank, format, m) {
-        (Bank::Nvfp4(codes, halves), Nvfp4, _) => {
-            let (codes, halves) = (&mut codes.part_mut(words)?, &mut halves.part_mut(scales)?);
-            ex.unlay_nvfp4(g, laid, codes, halves, groups, rows, slot, base, each, many)?
-        }
-        (Bank::Mxfp8(codes, bytes), Mxfp8, _) => {
-            let (codes, bytes) = (&mut codes.part_mut(words)?, &mut bytes.part_mut(scales)?);
-            match m {
-                0 => ex.unlay_mxfp8::<1>(g, laid, codes, bytes, groups, rows, rows / 8, slot, base, each, many)?,
-                _ => ex.unlay_mxfp8::<0>(g, laid, codes, bytes, groups, rows, rows / 8, slot, base, each, many)?,
-            }
-        }
-        _ => return Err("a bank of another format".into()),
-    }
-    Ok(())
 }
 
 #[cfg(test)]

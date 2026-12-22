@@ -22,8 +22,6 @@ pub const USED: usize = 8;
 pub const CHUNK: usize = 128;
 /// Rows of a warp of a dense product, which the matrices' row counts are rounded up to.
 pub const WARP_ROWS: usize = 32;
-/// Rows of a block of the GPU's experts: 4 warps of 8.
-pub const EXPERT_ROWS: usize = 32;
 /// The most states that a mix takes.
 pub const STATES: usize = 6;
 /// The context that the GPU keeps room for the caches of before it gives the nodes rows of its vocabulary head: a
@@ -62,7 +60,7 @@ pub fn check(hp: &Hp) -> Result<(), String> {
         }
     }
     let multiples = [
-        ("hidden size", hp.n_embd, EXPERT_ROWS),
+        ("hidden size", hp.n_embd, 64),
         ("experts' intermediate size", hp.n_ff_exp, 64),
         ("padded vocabulary", hp.n_vocab_padded, WARP_ROWS),
     ];
