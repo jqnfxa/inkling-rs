@@ -1012,9 +1012,9 @@ pub mod kernels {
 
     /// The products of tokens each alone, as `ik_model::numerics` works them out, bit for bit: of each token, those of
     /// its 8 experts that the cache holds, expert `ids[t][k]` in slot `places[t][k]`, below `slots`, as [`route`]
-    /// writes them, times its input quantized, row `t tx + k xstride` of `xc`, `xs` and `xg`; with `UP` its gate and up
-    /// rows into the SITU of each pair, else its rows, into row `k` of `y` `[8][outs]`, `8 outs` floats a token.
-    /// `factors` `[128]` are the layer's experts' factors.
+    /// writes them, times its input quantized, row `t tx + k xstride` of `xc`, `xs` and `xg`, which with `FP8` is not
+    /// read; with `UP` its gate and up rows into the SITU of each pair, else its rows, into row `k` of `y` `[8][outs]`,
+    /// `8 outs` floats a token. `factors` `[128]` are the layer's experts' factors.
     ///
     /// A block is `[4][8][warps]` and the grid `[tokens][8][blocks]`: block `(t, k, b)` is block `b` of token `t`'s
     /// expert `k`, so that the tokens' blocks of a block of rows run together. A warp has a tile of 16 rows of the
@@ -1114,9 +1114,11 @@ pub mod kernels {
         }
         mad.lo.u32(xrow, token, tx, 0);
         mad.lo.u32(xrow, k, xstride, xrow);
-        mad.wide.u32(at, xrow, 4, xg);
-        ld.global.nc.f32(gx, [at]);
-        mul.rn.f32(f, f, gx);
+        if FP8 == 0 {
+            mad.wide.u32(at, xrow, 4, xg);
+            ld.global.nc.f32(gx, [at]);
+            mul.rn.f32(f, f, gx);
+        }
         // The lane's row of scales, of the tile's `[8][2]`: row `g` for its even `c`, and `g + 8` for its odd.
         and.b32(half, c, 1);
         mad.lo.u32(lane, g, 4, c);
@@ -2041,33 +2043,37 @@ pub mod kernels {
         bra(top);
         label(done);
         cp.r#async.wait_all();
-        // Each sum times the factor and its pair's g: of tile n, pairs 2c and 2c + 1.
+        // Each sum times the factor, and of NVFP4 its pair's global scale: of tile n, pairs 2c and 2c + 1.
         let gp: [f32; 8];
         for n in 0..4 {
             for q in 0..2 {
-                mov.f32(gp[2 * n + q], 0.0);
-                mov.u32(tile, ctaid.y);
-                mad.lo.u32(tile, nby, n as u32, tile);
-                shl.b32(pr, tile, 3);
-                mad.lo.u32(pr, c, 2, pr);
-                add.u32(pr, pr, q as u32);
-                setp.ge.u32(past, pr, pairs);
-                if past {
-                    bra(gained);
-                }
-                if UP == 1 {
-                    mad.wide.u32(at, pr, 4, toks);
-                    ld.global.nc.u32(r, [at]);
+                if FP8 == 1 {
+                    mov.f32(gp[2 * n + q], f);
                 } else {
-                    mov.u32(r, pr);
+                    mov.f32(gp[2 * n + q], 0.0);
+                    mov.u32(tile, ctaid.y);
+                    mad.lo.u32(tile, nby, n as u32, tile);
+                    shl.b32(pr, tile, 3);
+                    mad.lo.u32(pr, c, 2, pr);
+                    add.u32(pr, pr, q as u32);
+                    setp.ge.u32(past, pr, pairs);
+                    if past {
+                        bra(gained);
+                    }
+                    if UP == 1 {
+                        mad.wide.u32(at, pr, 4, toks);
+                        ld.global.nc.u32(r, [at]);
+                    } else {
+                        mov.u32(r, pr);
+                    }
+                    setp.lt.u32(inside, r, xrows);
+                    mad.wide.u32(at, r, 4, xg);
+                    if inside {
+                        ld.global.nc.f32(gp[2 * n + q], [at]);
+                    }
+                    label(gained);
+                    mul.rn.f32(gp[2 * n + q], f, gp[2 * n + q]);
                 }
-                setp.lt.u32(inside, r, xrows);
-                mad.wide.u32(at, r, 4, xg);
-                if inside {
-                    ld.global.nc.f32(gp[2 * n + q], [at]);
-                }
-                label(gained);
-                mul.rn.f32(gp[2 * n + q], f, gp[2 * n + q]);
             }
             for m in 0..4 {
                 for i in 0..4 {
@@ -2386,7 +2392,7 @@ mod tests {
     }
 
     /// A row quantized as the kernels take it: its codes, of each step's 8 words `q` and `q + 4` together, a word of
-    /// scales a step, and its global scale, of MXFP8 1.
+    /// scales a step, and its global scale, of MXFP8 a NaN, which no kernel reads.
     struct Row {
         codes: Vec<u32>,
         scales: Vec<u32>,
@@ -2407,7 +2413,7 @@ mod tests {
                 Format::Mxfp8 => {
                     let q = numerics::mxfp8(x);
                     let scales = q.scales.iter().map(|&s| u32::from(s)).collect();
-                    Row { codes: laid(&q.codes), scales, g: 1.0, of: Quantized::Mxfp8(q) }
+                    Row { codes: laid(&q.codes), scales, g: f32::NAN, of: Quantized::Mxfp8(q) }
                 }
             }
         }
@@ -2893,7 +2899,7 @@ mod tests {
                 let xb = cuda.upload(&x).unwrap();
                 let mut codes = cuda.alloc::<u32>(count * steps * 8).unwrap();
                 let mut scales = cuda.alloc::<u32>(count * steps).unwrap();
-                let mut gs = cuda.upload(&vec![1f32; count]).unwrap();
+                let mut gs = cuda.upload(&vec![f32::NAN; count]).unwrap();
                 let [r, s] = [count, steps].map(|v| v as u32);
                 match format {
                     Format::Nvfp4 => {
