@@ -1177,9 +1177,9 @@ mod tests {
     }
 
     /// A prompt of more than 4 steps of more tokens than a batch's, of an engine that streams experts, lends its steps
-    /// the GPU's vocabulary head, which the nodes hold all of: the logits of its last step, which the nodes work out,
-    /// are those of each token decoded alone, and so are those of the tokens decoded after it, of the head
-    /// that the GPU copied back beside that step, and those of a second prompt that lends it. It runs where a GPU is.
+    /// the GPU's vocabulary head, which the nodes hold all of: the logits of its last token, which the GPU works out
+    /// once it has the head again, are those of each token decoded alone, bit for bit, and so are those of the tokens
+    /// decoded after it, and those of a second prompt that lends it. It runs where a GPU is.
     #[test]
     fn a_prompt_that_lends_its_steps_the_vocabulary_head_gives_the_logits_of_tokens_alone() {
         if kernite_cuda::Cuda::new().is_err() {

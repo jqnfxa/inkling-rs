@@ -24,7 +24,7 @@ use crate::experts::{self, Cached, Uses};
 use crate::pace::Pace;
 use crate::shape::{self, ALONE, EXPERTS, HEAD, HEADS, KEPT_CTX, T_MAX, WARP_ROWS};
 use crate::step::stream::{HeadPart, ROUND, Stream};
-use crate::step::{G, Given, Kernels, MMA_ROWS, Memory, Saved, Want, full_rows, node_rows};
+use crate::step::{G, Given, Kernels, MMA_ROWS, Memory, Saved, Want, full_rows, head_of, node_rows};
 use crate::vision::Tower;
 use crate::weights::{Loader, SKETCH_COLS, SKETCH_STEP, Sketch};
 
@@ -510,6 +510,8 @@ impl Engine {
             true => head.iter().map(|m| Ok(Rc::new(cuda.freeze(m.clone(), |m| m.words())?))).collect::<Result<_>>()?,
             false => vec![],
         };
+        // The threads of the nodes multiply none that the GPU lends: it has them again by the logits' time.
+        let head = if lends { vec![] } else { head };
         // A sequence longer than the GPU's memory holds the caches of full attention of: each is a ring of the window
         // of a token's last positions, with room for a batch's after them, as a sliding window's is, and the nodes
         // hold all the positions.
@@ -814,9 +816,9 @@ impl Engine {
             self.save_windows()?;
         }
         // A long prompt's steps want no token alone, which the sketch of the vocabulary head is for, and the last of
-        // them the last token's logits alone, which the nodes work out where they hold the head: they take the memory
-        // of the sketch, and of the head where they lend it, before the cache's, and the GPU has them again as they
-        // end. Of a prompt of 8192 tokens in steps of 2048, the cache then held 94.9% of the experts used where it held
+        // them the last token's logits alone, which the GPU works out after them where it lent them the head: they take
+        // the memory of the sketch, and of the head where they lend it, before the cache's, and the GPU has them again
+        // as they end. Of a prompt of 8192 tokens in steps of 2048, the cache then held 94.9% of the experts used where it held
         // 94.1% with the sketch.
         let long = b > self.batch;
         if long {
@@ -862,9 +864,9 @@ impl Engine {
     }
 
     /// Before the last of a long prompt's steps, where the GPU lent them its vocabulary head, has it copy the head back
-    /// from the nodes beside the step, into memory that the cache gives back, as [`Stream::return_head`] does: the
-    /// step's logits are the nodes' still. Of a prompt of 8192 tokens, the copy of its 883 MB after the steps took 74
-    /// ms, and the last step 26 ms more with it beside, its bus busy: of 32768, the prompt took 6.03 s where 6.06.
+    /// from the nodes beside the step, into memory that the cache gives back, as [`Stream::return_head`] does: it works
+    /// out the step's logits after both. Of a prompt of 8192 tokens, the copy of its 883 MB after the steps took 74 ms,
+    /// and the last step 26 ms more with it beside, its bus busy: of 32768, the prompt took 6.03 s where 6.06.
     fn return_head(&mut self) -> Result<()> {
         let (vocab, n) = (self.hp.n_vocab_padded, self.hp.n_embd);
         if self.lent.is_empty() || self.graph.env().weights.unembed.rows == vocab {
@@ -1224,6 +1226,11 @@ impl Decoder for Engine {
                 break;
             }
         }
+        // Of steps that the GPU lent its head to, the last token's output, whose logits it works out as it has it again.
+        let output = match head && stepped.is_ok() && fed == tokens.len() {
+            true => Some(self.memory.head_x.host(&self.graph)?.to_vec()),
+            false => None,
+        };
         let back = if batch == now { Ok(()) } else { self.rebatch(self.batch, false) };
         stepped.and(back)?;
         // The cache takes as many experts as it would have after the steps of a batch's tokens, the last's too.
@@ -1236,8 +1243,12 @@ impl Decoder for Engine {
         if tokens.is_empty() {
             return Ok(vec![]);
         }
-        let logits = self.memory.logits_host.host(&self.graph)?;
-        Ok(logits[..self.hp.n_vocab].to_vec())
+        let mut logits = match output {
+            Some(x) => head_of(self.graph.env(), &x)?,
+            None => self.memory.logits_host.host(&self.graph)?.to_vec(),
+        };
+        logits.truncate(self.hp.n_vocab);
+        Ok(logits)
     }
 
     fn snapshot_pos(&self) -> Option<usize> {

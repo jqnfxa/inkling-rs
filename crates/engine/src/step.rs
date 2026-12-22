@@ -86,8 +86,8 @@ pub struct Given {
     pub cached: Vec<RefCell<experts::Cached>>,
     /// Each layer's experts at each node.
     pub at_nodes: Vec<Vec<Arc<Experts<Near<u8>>>>>,
-    /// The rows of the vocabulary head that the nodes hold, a part at each: those past the GPU's, or all of them, where
-    /// the GPU lends its own to a long prompt's steps; none else. A step's nodes multiply the rows past the GPU's.
+    /// The rows of the vocabulary head past the GPU's, a part at each node, whose threads multiply them; none where the
+    /// GPU holds them all, or lent its own to a long prompt's steps.
     pub head: Vec<Arc<Matrix<Near<u32>>>>,
     /// Of each layer, the attention's q, k and v projections at each node, as its `qkv` has their rows, and its output
     /// projection: none where the GPU has them.
@@ -357,6 +357,18 @@ fn normed_product<X: Reads<f32> + Writes<f32>>(
     }
     k.products.norm(norms(count), x, g, xn, (d.k / 4) as u32, count as u32, eps)?;
     tokens_product::<0>(k, d, (&*xn, &*xn), y, 0.0, [0, xs, ONE, ONE, 0, 0], tokens, keep)
+}
+
+/// The logits of a token whose output is `x`, as a step gives them where the GPU has all of the vocabulary head: of a
+/// long prompt's last token, whose steps the GPU lent the head to, once it has the head again.
+pub fn head_of(given: &Given, x: &[f32]) -> Result<Vec<f32>> {
+    let (k, w, c) = (&given.kernels, &given.weights, &given.cuda);
+    let (n, vocab) = (given.hp.n_embd, given.hp.n_vocab_padded);
+    let (mut xn, mut y) = (c.alloc::<f32>(n)?, c.alloc::<f32>(vocab)?);
+    let tokens = Tokens::of(1, n, vocab);
+    normed_product(k, &w.unembed, (&c.upload(x)?, &w.out_norm), &mut xn, &mut y, given.hp.eps, tokens, ALL)?;
+    k.dense.softcap(each(vocab, 1), &mut y, vocab, given.hp.softcap)?;
+    Ok(y.read()?)
 }
 
 /// The screen's buffers of [`screened_head`]: each token's input in two parts and their scales, the bounds of each
@@ -706,7 +718,7 @@ pub struct Memory {
     picks_host: Mem<Common<u32>>,
     pub logits_host: Mem<Common<f32>>,
     /// The last token's output normed, which the nodes' rows of the vocabulary head take, and their logits.
-    head_x: Mem<Common<f32>>,
+    pub head_x: Mem<Common<f32>>,
     head_y: Mem<Common<f32>>,
     /// The attention's inputs normed, which the nodes' q, k and v projections take, and their products.
     normed_host: Mem<Common<f32>>,
@@ -1886,7 +1898,16 @@ impl Memory {
                 Ok(k.dense.softcap(each(heads * vocab, 1), &mut y, heads * vocab, cap)?)
             },
         );
-        if rows < vocab {
+        if rows < vocab && nodes == 0 {
+            // The GPU lent its head to a long prompt's steps, and works out the last one's logits as it has it again,
+            // of the output, which the host keeps.
+            gpu.call(g, (&m.want, m.out.part(tn - n..tn), &mut m.head_x), move |(want, x, mut y)| -> Done {
+                if nothing(want) {
+                    return Ok(());
+                }
+                Ok(c.copy(&mut y, &x)?)
+            });
+        } else if rows < vocab {
             gpu.call(g, (&m.want, m.out.part(tn - n..tn), &mut m.head_x), move |(want, x, mut y)| -> Done {
                 if nothing(want) {
                     return Ok(());
