@@ -352,7 +352,7 @@ impl Engine {
         let round = if free >> 30 >= 3 { ROUND } else { ROUND / 2 };
         let reserve = options.reserve.unwrap_or((free / 32).clamp(64 << 20, 512 << 20));
         let kernels = Rc::new(Kernels::load(&cuda)?);
-        let loader = Loader { ck: &ck, hp: &hp, cuda: &cuda, pad: most };
+        let loader = Loader { ck: &ck, hp: &hp, cuda: &cuda, pad: most + 16 };
         let mut weights = loader.weights()?;
         let embed = ck.bf16("model.llm.embed.weight", &[hp.n_vocab_padded, hp.n_embd])?;
         // A node has whole groups of 64 of each expert's pairs, one at least.

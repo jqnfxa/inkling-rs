@@ -603,17 +603,18 @@ pub struct Memory {
     /// What a full-attention layer's clips are times, of each position of a sequence, and a sliding window's, 1s.
     taus: Mem<Buffer<f32>>,
     ones: Mem<Buffer<f32>>,
-    /// The queries and relative states clipped; of each token alone, the relative biases `[extent][24]`, the partials
-    /// of each query head of a kv head and their most scores and sums, `[partials][8][128]` each, the nodes' first
-    /// where they hold positions of the token's, one each; and the attention's output, `[t][3072]`, and its
-    /// projection, `[t][n]`, which the experts' sums take after it, before their short convolution. The experts after
-    /// have their input mixed, `ffn`, in `q_ffn`, and normed, `xn`, in `att_xn`.
+    /// The queries and relative states clipped; of tokens each alone, the scores of each tile of 16 positions of their
+    /// keys, `[tiles][8][R][16]`, of the most `tiles` of a launch, `R` 3 of a token and 24 of more; the partials of
+    /// each query head of a kv head of the nodes' positions of a token's, and their most scores and sums, `[nodes][8]
+    /// [128]` each; and the attention's output, `[t][3072]`, and its projection, `[t][n]`, which the experts' sums take
+    /// after it, before their short convolution. The experts after have their input mixed, `ffn`, in `q_ffn`, and
+    /// normed, `xn`, in `att_xn`.
     q_ffn: Mem<Buffer<f32>>,
     r: Mem<Buffer<f32>>,
-    bias: Mem<Buffer<f32>>,
+    scores: Mem<Buffer<f32>>,
+    tiles: usize,
     acc: [Mem<Buffer<f32>>; GROUP],
     ml: Mem<Buffer<f32>>,
-    partials: usize,
     att_xn: Mem<Buffer<f32>>,
     a: Mem<Buffer<f32>>,
     /// The router's logits, the experts, their weights and their slots of the cache, `[t][8]`; the cache's experts'
@@ -845,10 +846,10 @@ impl Memory {
     ) -> Result<Memory> {
         let n = hp.n_embd;
         let sixteens = |b: usize| b > 0 && b.is_multiple_of(16);
-        if batch > most || !sixteens(batch) || !sixteens(most) || most > w.pad {
+        if batch > most || !sixteens(batch) || !sixteens(most) || most + 16 > w.pad {
             return Err(format!(
                 "batches of {batch} to {most} tokens; the engine takes multiples of 16, {} at most",
-                w.pad
+                w.pad - 16
             )
             .into());
         }
@@ -865,9 +866,9 @@ impl Memory {
         let taus = g.memory(cuda.upload(&(0..ctx).map(|p| hp.tau(p)).collect::<Vec<_>>())?)?;
         let ctx = ctx.min(holds);
         let (mut swa, mut fulls, mut rows_of, mut at, mut full) = (vec![], vec![], vec![], vec![], vec![]);
-        // A window's ring has room for a batch's tokens after the window, and the partials of a token for those of the
-        // largest batch's, and of tokens each alone, for the chunks of a window before the ring's end and after it.
-        let (window, mut chunks) = (ring(hp, batch), 1);
+        // A window's ring has room for a batch's tokens after the window, and the scores of tokens each alone for the
+        // tiles of the most rows of a ring, a full slot's as many as it grows to.
+        let (window, mut tiles) = (ring(hp, batch), 1);
         for il in 0..slots {
             let (rows, most) = match swa_of(il) {
                 true => {
@@ -884,11 +885,10 @@ impl Memory {
                 }
             };
             rows_of.push(rows);
-            chunks = chunks.max(most.div_ceil(CHUNK) + 1).max(2 * hp.n_swa.div_ceil(CHUNK));
+            tiles = tiles.max(most.next_multiple_of(1024) / 16 + 1);
         }
         let windows = || cuda.alloc::<u16>(swa.len() * window * KV).map(RefCell::new);
         let kv = Kv { windows: [windows()?, windows()?], fulls, rows: rows_of, at, full };
-        let extent = w.layers.iter().map(|l| l.extent).max().unwrap_or(1);
         let (nh, b) = (HEADS * HEAD, most);
         let qrows = w.layers.first().map_or(1, |l| l.q.rows);
         let kvrows = w.layers.iter().map(|l| l.k.rows.max(l.v.rows)).max().unwrap_or(KV);
@@ -913,10 +913,10 @@ impl Memory {
             ones: gf(g)?,
             q_ffn: gf(g)?,
             r: gf(g)?,
-            bias: f(g, ALONE * extent * HEADS)?,
-            acc: [f(g, (nodes + chunks) * KV)?, f(g, (nodes + chunks) * KV)?, f(g, (nodes + chunks) * KV)?],
-            ml: f(g, (nodes + chunks) * KV)?,
-            partials: nodes + chunks,
+            scores: f(g, tiles * 384)?,
+            tiles,
+            acc: [f(g, nodes.max(1) * KV)?, f(g, nodes.max(1) * KV)?, f(g, nodes.max(1) * KV)?],
+            ml: f(g, nodes.max(1) * KV)?,
             att_xn: gf(g)?,
             a: gf(g)?,
             logits_r: gf(g)?,
@@ -1120,19 +1120,15 @@ impl Memory {
         self.batched(&mut Make { g, cuda }, hp, w, self.batch)
     }
 
-    /// Makes room in `g`, by `cuda`, for the partials of the attention of [`ALONE`] tokens each alone, where it has
+    /// Makes room in `g`, by `cuda`, for the scores of the attention of [`ALONE`] tokens each alone, where it has
     /// none: it drops the calls of each page of the graph then.
     pub fn alone<E>(&mut self, g: &mut G<E>, cuda: &Cuda) -> Result<()> {
-        let partials = ALONE * self.partials * KV;
-        if self.ml.len() >= partials {
+        let scores = self.tiles * 3072;
+        if self.scores.len() >= scores {
             return Ok(());
         }
         g.clear_pages();
-        let make = &mut Make { g, cuda };
-        for acc in &mut self.acc {
-            make.gpu(acc, partials)?;
-        }
-        make.gpu(&mut self.ml, partials)
+        Make { g, cuda }.gpu(&mut self.scores, scores)
     }
 
     /// Makes room for a drafter's cycles in `g`, by `cuda`: of each ring, its history after each token of a step of
@@ -1427,22 +1423,13 @@ fn keys(pos: usize, cap: usize, window: usize) -> [(usize, usize); 2] {
     [(row, first), (0, total - first)]
 }
 
-/// The chunks of `partials` of the keys of `t` tokens each alone at positions `pos` on, of a cache of `cap` rows, a
-/// multiple of [`CHUNK`], and a window of `window`: the row the first starts at, and how many, one after another round
-/// the ring's end, hold the keys of any. The last token's row is the first of all, and a token's keys reach as many
-/// rows on as it is before the last, and its keys' count. Keys that the ring's end does not part end where the last
-/// chunk does, or the first starts at row 0; those that it parts are in the ring's own chunks, which none runs past.
-fn chunks(pos: usize, t: usize, cap: usize, window: usize) -> (usize, usize) {
+/// The tiles of 16 positions of the keys of `t` tokens each alone at positions `pos` on, of a cache of `cap` rows and a
+/// window of `window`, as `scores` and `chain` take them: the last token's, and how many from it down, to that of the
+/// first token's first key, or of the position of the ring's last row, the oldest it holds.
+fn tiles(pos: usize, t: usize, cap: usize, window: usize) -> (usize, usize) {
     let last = pos + t.max(1) - 1;
-    let start = cap - 1 - last % cap;
-    let span = (pos..=last).map(|p| last - p + (p + 1).min(window).min(cap)).max().unwrap_or(0).min(cap);
-    let end = start + span;
-    if end <= cap {
-        let count = span.div_ceil(CHUNK);
-        return (end.saturating_sub(count * CHUNK), count);
-    }
-    let base = start / CHUNK * CHUNK;
-    (base, (end - base).div_ceil(CHUNK).min(cap / CHUNK))
+    let oldest = (pos + 1).saturating_sub(window).max((last + 1).saturating_sub(cap));
+    (last / 16, last / 16 - oldest / 16 + 1)
 }
 
 /// The runs of a batch's `tokens`, at positions `pos` on, whose rows of a cache of `cap` rows, `tokens` at least, go
@@ -1656,11 +1643,10 @@ impl Memory {
                 format!("{tokens} tokens each alone; the engine takes {ALONE} at most, of the GPU's weights").into()
             );
         }
-        if alone && m.ml.len() < tokens * m.partials * KV {
-            return Err(format!(
-                "{tokens} tokens each alone, of room for the partials of one: `Memory::alone` makes it"
-            )
-            .into());
+        if alone && tokens > 1 && m.scores.len() < m.tiles * 3072 {
+            return Err(
+                format!("{tokens} tokens each alone, of room for the scores of one: `Memory::alone` makes it").into()
+            );
         }
         let hp = &given.hp;
         let (n, eps, t) = (hp.n_embd, hp.eps, tokens);
@@ -2065,9 +2051,9 @@ impl Memory {
     }
 
     /// The attention of a visit: K and V of the tokens into its slot's caches, the queries and relative states clipped,
-    /// the attention, and the output's projection and convolution onto the stream. Of a token, the relative biases,
-    /// the partials of its keys and their merge, and of tokens `alone` each so, the K and V of each after the one's
-    /// before; of a batch, `flash`.
+    /// the attention, and the output's projection and convolution onto the stream. Of tokens `alone`, the K and V of
+    /// each after the one's before, and `scores` and `chain`, which give what `flash` gives of a batch, bit for bit;
+    /// of a batch, `flash`.
     fn attention<'e>(
         &mut self,
         g: &mut W<'e>,
@@ -2101,12 +2087,12 @@ impl Memory {
             At::Window(_) => None,
         };
         let host = m.far.as_ref().map(|far| far.layout).filter(|_| full.is_some());
-        let (all, eh) = (l.qkv.rows, extent * HEADS);
+        let all = l.qkv.rows;
         // A token's projections, k's and v's after q's, and of tokens each alone, each token's after the one's before.
         let of = |i: usize, r: &Range<usize>| i * all + r.start..i * all + r.end;
         if alone {
-            // The tokens' in one launch, which takes the relative biases straight from the relative states, and the K
-            // and V of each token after the one's before, as the rings of K and V go on, and their history.
+            // The tokens' in one launch, of the queries and the relative states, and the K and V of each token after
+            // the one's before, as the rings of K and V go on, and their history.
             let (drafts, lk) = (m.drafts(), m.rings_k.len());
             let kv = m.kv.clone();
             let tokens = |r: &Range<usize>| of(0, r).start..of(t - 1, r).end;
@@ -2126,8 +2112,8 @@ impl Memory {
                 false => (0..ring.len(), 0),
             };
             let hists = (m.hist_k.part_mut(hist.clone()), m.hist_v.part_mut(hist));
-            let (q, bias) = (m.q_ffn.part_mut(..t * nh), m.bias.part_mut(..t * eh));
-            let queries = (post(), m.qproj_act.part(tokens(&qp)), m.qproj_act.part(tokens(&rp)), q, bias);
+            let (q, r) = (m.q_ffn.part_mut(..t * nh), m.r.part_mut(..t * HEADS * REL));
+            let queries = (post(), m.qproj_act.part(tokens(&qp)), m.qproj_act.part(tokens(&rp)), q, r);
             let access = ((heads, rings), hists, queries);
             let strides = [all, if has_kt { all } else { 0 }, if has_vt { all } else { 0 }, slots].map(|s| s as u32);
             gpu.call(
@@ -2136,29 +2122,23 @@ impl Memory {
                 move |(
                     ((pos, (kh, kt), (vh, vt)), (mut kr, mut vr)),
                     (mut kd, mut vd),
-                    (post, qx, rx, mut q, mut bias),
+                    (post, qx, rx, mut q, mut r),
                 )|
                       -> Done {
-                    if extent > 1024 {
-                        return Err(
-                            format!("relative biases of {extent} distances; the engine takes 1024 at most").into()
-                        );
-                    }
                     let (l, ([kc, vc], at), post) = (&w.layers[ip], kv.caches(il)?, post.part(posts(pos))?);
                     let (mut kc, mut vc) = (kc.borrow_mut(), vc.borrow_mut());
                     let (mut kc, mut vc) = (kc.part_mut(at.clone())?, vc.part_mut(at)?);
                     let none = || w.no_taps.part(..);
                     let kt = if has_kt { kt } else { none()? };
                     let vt = if has_vt { vt } else { none()? };
-                    let g = Grid::of([11, HEADS, t], [128, 1, 1]);
+                    let g = Grid::of([4, HEADS, t], [128, 1, 1]);
                     let row = (cap - 1 - pos.first().map_or(0, |&p| p as usize) % cap) as u32;
                     let (kc, vc, (kw, vw)) = (&mut kc, &mut vc, (&l.k_conv, &l.v_conv));
-                    let (qs, rs, rproj) = (&l.q_clip, &l.rel_clip, &l.rel_proj);
+                    let (qs, rs) = (&l.q_clip, &l.rel_clip);
                     let ([stride, ks, vs, hs], clips) = (strides, (qk_clip, rel_clip));
                     k.vector.prep(
                         g, &kh, &kt, kw, &mut kr, &mut kd, kc, &vh, &vt, vw, &mut vr, &mut vd, vc, &qx, qs, &rx, rs,
-                        &post, &mut q, rproj, &mut bias, t, stride, ks, vs, hs, row, cap, extent, cscale, clips.0,
-                        clips.1, eps,
+                        &post, &mut q, &mut r, t, stride, ks, vs, hs, row, cap, cscale, clips.0, clips.1, eps,
                     )?;
                     Ok(())
                 },
@@ -2232,51 +2212,71 @@ impl Memory {
         let scale = 1.0 / (HEAD as f32).sqrt();
         let first = |pos: &[u32]| pos.first().map_or(0, |&p| p as usize);
         if alone {
-            // The partials of the tokens' keys, in one launch, and their merge, gated, in another: of a slot of full
-            // attention whose positions before the token's window the nodes hold, of a token, theirs first.
+            // The scores of the tokens' keys, a tile of 16 positions a block, and their softmax, each tile in turn, a
+            // warp for each kv head's 16 dimensions, gated: of a slot of full attention whose positions before the
+            // token's window the nodes hold, of token 0, theirs last.
             let window = if swa { hp.n_swa } else { host.map_or(usize::MAX, |h| h.window(cap, usize::MAX)) }.min(cap);
             let shift = move |pos: &[u32]| host.map_or(0, |h| if h.before(first(pos), cap) > 0 { h.nodes } else { 0 });
             if let (Some(far), Some(j)) = (&mut m.far, full) {
                 far.token(g, gpu, cpus, &given.cuda, &m.pos, &m.q_ffn, &m.qproj_act, sp.clone(), j, cap, scale);
             }
-            let of_all = |p: &Range<usize>| p.start..(t - 1) * all + p.end;
-            let (kv, rows) = (m.kv.clone(), m.partials);
-            let [a0, a1, a2] = &mut m.acc;
-            let access = (
-                (&m.pos, m.q_ffn.part(..t * nh), m.bias.part(..t * eh)),
-                (m.qproj_act.part(of_all(&sp)), a0.part_mut(..), a1.part_mut(..), a2.part_mut(..), &mut m.ml),
-            );
-            gpu.call(g, access, move |((pos, q, bias), (sink, mut a0, mut a1, mut a2, mut ml))| -> Done {
-                let ([kc, vc], at) = kv.caches(il)?;
-                let (kc, vc) = (kc.borrow(), vc.borrow());
-                let (kc, vc) = (kc.part(at.clone())?, vc.part(at)?);
-                let ((base, count), shift) = (chunks(first(pos), t, cap, window), shift(pos));
-                if shift + count > rows || !cap.is_multiple_of(CHUNK) {
-                    return Err(
-                        format!("{} chunks of partials, of room for {rows}, of {cap} rows", shift + count).into()
-                    );
+            let (kv, pad, one) = (m.kv.clone(), given.weights.pad, t == 1);
+            let (sinks, gates) = (sp.start as u32, (gp.start / 4) as u32);
+            let tokens = (m.q_ffn.part(..t * nh), m.r.part(..t * HEADS * REL), m.qproj_act.part(..t * all));
+            gpu.call(g, ((&m.pos, tokens), &mut m.scores), move |((pos, (q, r, qp)), mut s)| -> Done {
+                let ([kc, _], at) = kv.caches(il)?;
+                let kc = kc.borrow();
+                let kc = kc.part(at)?;
+                let (newest, count) = tiles(first(pos), t, cap, window);
+                if count * if one { 384 } else { 3072 } > s.len() {
+                    return Err(format!("the scores of {count} tiles, of room for {}", s.len()).into());
                 }
-                let g = Grid::of([t, KV_HEADS, count], [32, 8, 1]);
-                let at = [first(pos), cap, window, extent, shift, base, all, rows].map(|x| x as u32);
-                let quads = (KV / 8) as u32;
-                Ok(k.attention.partials(
-                    g, &kc, &vc, &q, &bias, &sink, &mut a0, &mut a1, &mut a2, &mut ml, quads, at[0], at[1], at[2],
-                    at[3], at[4], at[5], scale, t, at[6], at[7],
-                )?)
+                let g = Grid::of([count, KV_HEADS, 1], [4, 8, 1]);
+                let a = [t, first(pos), cap, window, extent, pad, all / 4, newest, count].map(|x| x as u32);
+                let (scores, p) = (&k.attention, &w.layers[ip].profiles);
+                Ok(match one {
+                    true => scores.scores::<3>(
+                        g, &kc, &q, &r, &qp, p, &mut s, a[0], a[1], a[2], a[3], a[4], a[5], a[6], sinks, a[7], a[8],
+                        scale,
+                    ),
+                    false => scores.scores::<24>(
+                        g, &kc, &q, &r, &qp, p, &mut s, a[0], a[1], a[2], a[3], a[4], a[5], a[6], sinks, a[7], a[8],
+                        scale,
+                    ),
+                }?)
             });
             if let Some(far) = &m.far.as_ref().filter(|_| full.is_some()) {
                 let [a0, a1, a2] = &mut m.acc;
                 far.merge(g, gpu, &given.cuda, &m.pos, [a0, a1, a2, &mut m.ml], cap);
             }
+            let kv = m.kv.clone();
             let [a0, a1, a2] = &m.acc;
             let access = (
-                (&m.pos, a0.part(..), a1.part(..), a2.part(..)),
-                (&m.ml, m.qproj_act.part(of_all(&gp)), m.att_xn.part_mut(..t * nh)),
+                (&m.pos, &m.scores, (a0.part(..), a1.part(..), a2.part(..), &m.ml)),
+                (m.qproj_act.part(..t * all), m.att_xn.part_mut(..t * nh)),
             );
-            gpu.call(g, access, move |((pos, a0, a1, a2), (ml, gate, mut att))| -> Done {
-                let chunks = shift(pos) + chunks(first(pos), t, cap, window).1;
-                let g = Grid::of([4 * KV_HEADS, GROUP, t], [4, 16, 2]);
-                Ok(k.attention.reduce(g, &a0, &a1, &a2, &ml, &gate, &mut att, chunks, rows, all)?)
+            gpu.call(g, access, move |((pos, s, (a0, a1, a2, ml)), (qp, mut att))| -> Done {
+                let ([_, vc], at) = kv.caches(il)?;
+                let vc = vc.borrow();
+                let vc = vc.part(at)?;
+                let (newest, count) = tiles(first(pos), t, cap, window);
+                let g = Grid::of([2, KV_HEADS, HEAD / 16], [4, 4, 2]);
+                let a = [t, first(pos), cap, newest, count, shift(pos), all / 4].map(|x| x as u32);
+                let (c, v) = (&k.attention, &vc);
+                Ok(match (one, (3 * t).div_ceil(8)) {
+                    (true, _) => c.chain::<1, 3>(
+                        g, v, &s, &a0, &a1, &a2, &ml, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], gates,
+                    ),
+                    (_, 1) => c.chain::<1, 24>(
+                        g, v, &s, &a0, &a1, &a2, &ml, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], gates,
+                    ),
+                    (_, 2) => c.chain::<2, 24>(
+                        g, v, &s, &a0, &a1, &a2, &ml, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], gates,
+                    ),
+                    _ => c.chain::<3, 24>(
+                        g, v, &s, &a0, &a1, &a2, &ml, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], gates,
+                    ),
+                }?)
             });
         } else {
             // The query heads of each kv head's place, a launch of `flash`, a warp each: of a slot of full attention
@@ -3306,26 +3306,22 @@ mod tests {
         assert_eq!(keys(1, 5, 5), [(3, 2), (0, 0)]);
     }
 
-    /// The chunks of `partials` of keys that the ring's end does not part end where the keys do, or start at row 0;
-    /// of keys that it parts they are the ring's, from the one of the last token's row on, as many as hold any keys.
+    /// The tiles of tokens each alone go from the last token's down to that of the first token's first key, or of the
+    /// oldest position a ring holds.
     #[test]
-    fn the_chunks_of_the_partials_end_with_the_keys_or_are_the_ring_s() {
-        // Position 0 of 1024 rows: row 1023, of the last chunk.
-        assert_eq!(chunks(0, 1, 1024, usize::MAX), (896, 1));
-        // Positions 0 to 299: rows 1023 to 724, of the last 3 chunks.
-        assert_eq!(chunks(0, 300, 1024, usize::MAX), (640, 3));
-        // A window of 1024 in a ring of 1280 rows: position 5000 at row 1279 - 5000 % 1280 = 119, rows 119 to 1142,
-        // 8 chunks from row 119; position 4819 at row 300, rows 300 to 1279 and 0 to 43, the ring's chunks 2 to 9 and
-        // 0; position 5180 at row 1219, rows 1219 to 1279 and 0 to 962, chunks 9 and 0 to 7.
-        assert_eq!(chunks(5000, 1, 1280, 1024), (119, 8));
-        assert_eq!(chunks(4819, 1, 1280, 1024), (256, 9));
-        assert_eq!(chunks(5180, 1, 1280, 1024), (1152, 9));
-        // Tokens at 5179 and 5180: from the last's row on, to the first's last key's, a row further.
-        assert_eq!(chunks(5179, 2, 1280, 1024), (1152, 9));
-        // A window as long as the ring, which its keys fill: all its chunks, each once.
-        assert_eq!(chunks(2000, 1, 1024, 1024), (0, 8));
-        // Position 1270 at row 9, of a window of 1000: rows 9 to 1008, which 8 chunks from row 0 hold.
-        assert_eq!(chunks(1270, 1, 1280, 1000), (0, 8));
+    fn the_tiles_go_from_the_last_token_s_to_the_first_key_s() {
+        // Position 0: its own tile alone.
+        assert_eq!(tiles(0, 1, 1024, usize::MAX), (0, 1));
+        // Positions 0 to 299 of a ring of 1024 rows: tiles 18 down to 0.
+        assert_eq!(tiles(0, 300, 1024, usize::MAX), (18, 19));
+        // A window of 1024 in a ring of 1280 rows: position 5000's keys from 3977, tiles 312 down to 248.
+        assert_eq!(tiles(5000, 1, 1280, 1024), (312, 65));
+        // Tokens at 5179 and 5180: from 5180's tile, 323, to 5179's first key's, 4156's, 259.
+        assert_eq!(tiles(5179, 2, 1280, 1024), (323, 65));
+        // A window as long as the ring: position 2000's keys from 977, the ring's oldest, tiles 125 down to 61.
+        assert_eq!(tiles(2000, 1, 1024, 1024), (125, 65));
+        // Tokens 1000 to 1007 of a ring of 1004 rows past them: the ring's oldest, 4, of tile 0.
+        assert_eq!(tiles(1000, 8, 1004, usize::MAX), (62, 63));
     }
 
     /// A batch's tokens go into a cache's rows down from the first one's, and on from the cache's last row where they

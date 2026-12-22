@@ -74,22 +74,24 @@ pub mod kernels {
     /// `q` `[tokens][24][128]` are the queries, `r` `[tokens][24][16]` their relative states, and `qp` `[tokens][4
     /// qstride]` has the sinks at `sinks` and the gates at `4 gates` of each token's floats. The caches `k` and `v`
     /// `[cap][8][128]` are f16, the row of position `p` `cap - 1 - p % cap`, which hold the batch's keys and those
-    /// before. A block reads the keys back from that of its last token, `P = pos + 16 ctaid.y + 15`, to its first
-    /// token's window or to position 0, `cap` at most, from P's row to the cache's end and then from its start: the
-    /// cache holds them, `window + 15` or `P + 1`. `window` is a sliding window's, or `cap` for one of all positions. A
-    /// key at distance `d` from a query, 0 to `window - 1`, scores `scale q . k - sink`, plus `r . proj[pad + d]`,
-    /// `proj` the f16 profiles `[pad + extent][16]` as words, those of dimensions `2i` and `2i + 1` at `2 (i % 4) + i
-    /// / 4`, the first `pad` rows 0, `16 nctaid.y` at least, and 0 past them; the others none, as the keys of the
-    /// positions after the batch's that a block reads. The products of `r` and the profiles are `mma`s of the f16s
-    /// nearest each state's, of the 32 distances of a tile's 16 keys and 16 queries, as near as the queries' and the
-    /// keys' f16s leave the scores. A
-    /// term of score 0 joins each softmax, and where `merged` is 1, the softmax of the keys before each query's window
-    /// that `far` keeps in `held` and `stats`, which a launch of 0 does not read. The output, times the sigmoid of its
-    /// gate, goes to `out` `[tokens][3072]`, dimension `16 m + i` of head `3 ctaid.x + j` at `1024 j + 128 m + 16
-    /// ctaid.x + i`, as `reduce` writes it. Rows past the keys written may be read, so the caches are zeros before.
-    /// Of 168 registers at most, 4 blocks an SM, as many as its shared memory holds: a prefill of 8192 tokens takes 125
-    /// ms of flash, where of the BF16 pairs nearest the states and what was left of them it took 134; of 200 registers,
-    /// before the stages' addresses were constants, 160, and of 224, 3 blocks an SM, 162.
+    /// before. A block reads the keys back from the last of the tile of 16 positions of its last token's, `P` of `16
+    /// ctaid.y + 15` past `pos` and as many as take it to a multiple of 16 less 1, to its first token's window or to
+    /// position 0, `cap` at most, from P's row to the cache's end and then from its start, 16 a tile: the cache holds
+    /// them, `window + 30` or `P + 1`, P below `cap`. Its tiles are of the same positions as `chain`'s of a token
+    /// alone, which gives the same output, bit for bit. `window` is a sliding window's, or `cap` for one of all
+    /// positions. A key at distance `d` from a query, 0 to `window - 1`, scores `scale q . k - sink`, plus `r .
+    /// proj[pad + d]`, `proj` the f16 profiles `[pad + extent][16]` as words, those of dimensions `2i` and `2i + 1` at
+    /// `2 (i % 4) + i / 4`, the first `pad` rows 0, `16 nctaid.y + 15` at least, and 0 past them; the others none, as
+    /// the keys of the positions after the batch's that a block reads. The products of `r` and the profiles are `mma`s
+    /// of the f16s nearest each state's, of the 32 distances of a tile's 16 keys and 16 queries, as near as the
+    /// queries' and the keys' f16s leave the scores. A term of score 0 joins each softmax, and where `merged` is 1, the
+    /// softmax of the keys before each query's window that `far` keeps in `held` and `stats`, which a launch of 0 does
+    /// not read. The output, times the sigmoid of its gate, goes to `out` `[tokens][3072]`, dimension `16 m + i` of
+    /// head `3 ctaid.x + j` at `1024 j + 128 m + 16 ctaid.x + i`, as `chain` writes it. Rows past the keys written may
+    /// be read, so the caches are zeros before. Of 168 registers at most, 4 blocks an SM, as many as its shared memory
+    /// holds: a prefill of 8192 tokens takes 125 ms of flash, where of the BF16 pairs nearest the states and what was
+    /// left of them it took 134; of 200 registers, before the stages' addresses were constants, 160, and of 224, 3
+    /// blocks an SM, 162.
     #[maxnreg(168)]
     pub extern "ptx-kernel" fn flash(
         q: *const f32,
@@ -214,16 +216,28 @@ pub mod kernels {
         add.u32(qt[1], qt[0], 8);
         shl.b32(tmax, y, 4);
         add.u32(tmax, tmax, 15);
-        setp.gt.u32(past, tmax, pad);
+        // The keys are of the block's last token's tile of 16 positions on back, `P = pos + lead` the tile's last:
+        // `lead` is the block's last token's, `tmax`, and the `delta` to the tile's end, as the decode's are.
+        let (lead, delta, newest): (u32, u32, u32);
+        add.u32(newest, pos, tmax);
+        and.b32(e, newest, 15);
+        setp.gt.u32(past, e, 15);
         if past {
             ret();
         }
-        // A key's row of `proj` is its distance from the block's last token, plus the query's token, plus `pk`.
+        sub.u32(delta, 15, e);
+        add.u32(lead, tmax, delta);
+        setp.gt.u32(past, lead, pad);
+        if past {
+            ret();
+        }
+        add.u32(newest, newest, delta);
+        // A key's row of `proj` is its distance from P, plus the query's token, plus `pk`.
         let pk: u32;
-        sub.u32(pk, pad, tmax);
+        sub.u32(pk, pad, lead);
         for w in 0..2 {
             let d: s32;
-            sub.s32(d, tmax, qt[w]);
+            sub.s32(d, lead, qt[w]);
             cvt.rn.f32.s32(off[w], d);
         }
         // The queries, as the first operands of the scores' products: of 8 runs of 16 dimensions, rows g and g + 8,
@@ -314,12 +328,11 @@ pub mod kernels {
         for i in 0..64 {
             mov.f32(o[i], 0.0);
         }
-        // P's row, `t - 1 - P` for the least multiple `t` of `cap` past P: key `i` back from P is at row `row0 + i`, less
-        // `cap` past the cache's end. The keys go back to the first query's window, `pos + 16 ctaid.y + 1 - window`, or
-        // to position 0, `cap` at most: `ft` of them, as a float.
-        let (row0, newest, kb, cv16, lap, wide, known): (u32, u32, u32, u32, u32, u32, u32);
+        // P's row, `t - 1 - P` for the least multiple `t` of `cap` past P: key `i` back from P is at row `row0 + i`,
+        // less `cap` past the cache's end. The keys go back to the first query's window, `pos + 16 ctaid.y + 1 -
+        // window`, or to position 0, `cap` at most: `ft` of them, as a float.
+        let (row0, kb, cv16, lap, wide, known): (u32, u32, u32, u32, u32, u32);
         let (ft, fo, fw): (f32, f32, f32);
-        add.u32(newest, pos, tmax);
         mov.u32(lap, cap);
         label(lapping);
         setp.gt.u32(past, lap, newest);
@@ -353,8 +366,9 @@ pub mod kernels {
         cvt.rn.f32.u32(fw, cap);
         min.f32(ft, ft, fw);
         mul.lo.u32(cv16, cap, 128);
-        // The keys of the first query's window, `15 + window`, and of the positions to P's.
-        add.u32(wide, window, 15);
+        // The keys of the first query's window and more, `window + 30` past its `15 + delta` from P, of tiles of none
+        // where past those; and of the positions to P's.
+        add.u32(wide, window, 30);
         add.u32(known, newest, 1);
         // Two runs of rows: from P's to the cache's end, `ca` of them, keys 0 on; then from its start to P's, keys `ca`
         // on. A run's keys past it are -inf.
@@ -446,13 +460,13 @@ pub mod kernels {
                 cp.r#async.commit_group();
                 // The biases of distance d, row `ki + qt + pk` of `proj`: none where the tile's nearest key and query,
                 // its first key and the warp's first query, are further apart than the profiles go, `first + 16 y -
-                // tmax >= extent`, as most are of a long prompt's later batches. Their profiles load before the scores'
+                // lead >= extent`, as most are of a long prompt's later batches. Their profiles load before the scores'
                 // products, which they wait for no longer: of the 32 distances from the tile's least, rows `first + 16
                 // y + pk` on, lane `c + 4 g` loads of row `8 nt + g` on dimensions 2c and 2c + 1 and 8 after, `pw[2
                 // nt]` and `pw[2 nt + 1]`.
                 let (nearest, far): (u32, pred);
                 mad.lo.u32(nearest, y, 16, first);
-                add.u32(e, extent, tmax);
+                add.u32(e, extent, lead);
                 setp.ge.u32(far, nearest, e);
                 let pw: [u32; 8];
                 for i in 0..8 {

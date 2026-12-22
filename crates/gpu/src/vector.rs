@@ -686,10 +686,10 @@ pub mod kernels {
         st.global.u32([to], v);
     }
 
-    /// The words `at_j` of `x` `[n]` that are below `n` set to `to_j`, of the 8 pairs, the last where two name one word,
-    /// in the order of the queue's work: so the host writes a few words with no copy, which waits behind the copies
-    /// over the bus that run beside the kernels. A thread a word, `ctaid.x ntid.x + tid.x`, which it writes where a
-    /// pair names it.
+    /// The words `at_j` of `x` `[n]` that are below `n` set to `to_j`, of the 8 pairs, the last where two name one
+    /// word, in the order of the queue's work: so the host writes a few words with no copy, which waits behind the
+    /// copies over the bus that run beside the kernels. A thread a word, `ctaid.x ntid.x + tid.x`, which it writes
+    /// where a pair names it.
     pub extern "ptx-kernel" fn set_words(
         x: *mut u32,
         n: u32,
@@ -1118,20 +1118,19 @@ pub mod kernels {
         st.global.f32([at], y);
     }
 
-    /// The attention's inputs of `tokens` tokens each alone, a launch of a grid `[11][24][tokens]` of blocks of 128,
+    /// The attention's inputs of `tokens` tokens each alone, a launch of a grid `[4][24][tokens]` of blocks of 128,
     /// each `ctaid.x` a part of the work for head `ctaid.y`, of token `ctaid.z` where the work is a token's. A token's
     /// rows of `kproj`, `vproj`, `qx` and `rx` are `stride` floats past the one's before, and of `ktaps` and `vtaps`
-    /// `kstride` and `vstride`, 0 where the tokens share their taps. Blocks `ctaid.x < 8` the relative bias of each
-    /// distance `d` from `128 ctaid.x` below `extent`, at most 1024, and head `h`, `bias[d][h] = r[h] . rproj[.][d]`:
-    /// `r` the head's 16 floats of `rx` times `rs`, clipped to the norm `rclip`, times the token's `post`, and `rproj`
-    /// the BF16 profiles `[16][extent]`, a token's biases `24 extent` floats past the one's before. Block 8 the head's
-    /// 128 floats of `qx` times `qs`, clipped to the norm `clip`, times `post`, into the token's of `q`,
-    /// `[tokens][24][128]`. Block 9 of token 0 the K of kv head `ctaid.y < 8` of each token in turn, a thread a channel
-    /// of its 128: the short convolution of `kproj` `[1024]` with its ring `kring` and weights `kw`, `[1024][4]`, and
-    /// the head's 4 taps `ktaps` `[8][4]`, times `cscale`, clipped to the norm `clip`, into the row of `kcache`
-    /// `[rows][1024]` of the token's position as f16: token 0's `row`, and down, round from `rows - 1` past row 0. The
-    /// token's input joins the ring, which `khist` is given as well, `[tokens][slots][1024][4]` of rings, or the last
-    /// token's alone where `slots` is 0. Block 10 its V so, over its rms with `eps`.
+    /// `kstride` and `vstride`, 0 where the tokens share their taps. Block 0 the head's relative state, its 16 floats
+    /// of `rx` times `rs`, clipped to the norm `rclip`, times the token's `post`, into the token's of `r`,
+    /// `[tokens][24][16]`, as `clip_r` has it. Block 1 the head's 128 floats of `qx` times `qs`, clipped to the norm
+    /// `clip`, times `post`, into the token's of `q`, `[tokens][24][128]`, as `clip_q` has them. Block 2 of token 0 the
+    /// K of kv head `ctaid.y < 8` of each token in turn, a thread a channel of its 128: the short convolution of
+    /// `kproj` `[1024]` with its ring `kring` and weights `kw`, `[1024][4]`, and the head's 4 taps `ktaps` `[8][4]`,
+    /// times `cscale`, clipped to the norm `clip`, into the row of `kcache` `[rows][1024]` of the token's position as
+    /// f16: token 0's `row`, and down, round from `rows - 1` past row 0. The token's input joins the ring, which
+    /// `khist` is given as well, `[tokens][slots][1024][4]` of rings, or the last token's alone where `slots` is 0.
+    /// Block 3 its V so, over its rms with `eps`.
     pub extern "ptx-kernel" fn prep(
         kproj: *const f32,
         ktaps: *const f32,
@@ -1151,8 +1150,7 @@ pub mod kernels {
         rs: *const f32,
         post: *const f32,
         q: *mut f32,
-        rproj: *const u16,
-        bias: *mut f32,
+        r: *mut f32,
         tokens: u32,
         stride: u32,
         kstride: u32,
@@ -1160,7 +1158,6 @@ pub mod kernels {
         slots: u32,
         row: u32,
         rows: u32,
-        extent: u32,
         cscale: f32,
         clip: f32,
         rclip: f32,
@@ -1184,26 +1181,23 @@ pub mod kernels {
         if role {
             ret();
         }
-        // The relative bias of distance `d` and head `by`, of the head's relative state clipped, which each thread
-        // works out for itself, its norm summed in the order of `clip_r`'s lanes.
-        setp.ge.u32(role, bx, 8);
+        // The relative state of head `by`, clipped: each of 16 threads works out the norm for itself, summed in the
+        // order of `clip_r`'s lanes, and its own float.
+        setp.ge.u32(role, bx, 1);
         if role {
             bra(queries);
         }
         {
-            let (d, bits, own): (u32, u32, u32);
             let past: pred;
-            mad.lo.u32(d, bx, 128, t);
-            setp.ge.u32(past, d, extent);
+            setp.ge.u32(past, t, 16);
             if past {
                 ret();
             }
-            let (rv, sq, sv, f, p, sum, pv): ([f32; 16], [f32; 16], f32, f32, f32, f32, f32);
-            let pr: u16;
+            let (rv, sq, sv, f, p, own): ([f32; 16], [f32; 16], f32, f32, f32, f32);
             for j in 0..16 {
                 mad.lo.u32(e, by, 16, j as u32);
-                mad.lo.u32(own, bz, stride, e);
-                mad.wide.u32(at, own, 4, rx);
+                mad.lo.u32(k, bz, stride, e);
+                mad.wide.u32(at, k, 4, rx);
                 ld.global.nc.f32(rv[j], [at]);
                 mad.wide.u32(at, e, 4, rs);
                 ld.global.nc.f32(sv, [at]);
@@ -1223,28 +1217,22 @@ pub mod kernels {
             mad.wide.u32(at, bz, 4, post);
             ld.global.nc.f32(p, [at]);
             mul.rn.f32(f, f, p);
-            mov.f32(sum, 0.0);
-            for j in 0..16 {
-                mov.u32(k, j as u32);
-                mad.lo.u32(e, k, extent, d);
-                mad.wide.u32(at, e, 2, rproj);
-                ld.global.nc.u16(pr, [at]);
-                cvt.u32.u16(bits, pr);
-                shl.b32(bits, bits, 16);
-                mov.b32(pv, bits);
-                mul.rn.f32(sv, rv[j], f);
-                fma.rn.f32(sum, sv, pv, sum);
-            }
-            mad.lo.u32(e, d, 24, by);
-            mul.lo.u32(own, extent, 24);
-            mad.lo.u32(e, bz, own, e);
-            mad.wide.u32(at, e, 4, bias);
-            st.global.f32([at], sum);
+            mad.lo.u32(e, by, 16, t);
+            mad.lo.u32(k, bz, stride, e);
+            mad.wide.u32(at, k, 4, rx);
+            ld.global.nc.f32(own, [at]);
+            mad.wide.u32(at, e, 4, rs);
+            ld.global.nc.f32(sv, [at]);
+            mul.rn.f32(own, own, sv);
+            mul.rn.f32(own, own, f);
+            mad.lo.u32(e, bz, 384, e);
+            mad.wide.u32(at, e, 4, r);
+            st.global.f32([at], own);
             ret();
         }
         // The queries of head `by`, clipped.
         label(queries);
-        setp.gt.u32(role, bx, 8);
+        setp.gt.u32(role, bx, 1);
         if role {
             bra(keys);
         }
@@ -1293,7 +1281,7 @@ pub mod kernels {
         }
         // K and V, of each token in turn, by the blocks of token 0.
         label(keys);
-        setp.gt.u32(role, bx, 10);
+        setp.gt.u32(role, bx, 3);
         if role {
             ret();
         }
@@ -1305,7 +1293,7 @@ pub mod kernels {
         if role {
             ret();
         }
-        setp.gt.u32(role, bx, 9);
+        setp.gt.u32(role, bx, 2);
         if role {
             bra(values);
         }
@@ -2128,7 +2116,8 @@ mod tests {
 
     /// `prep` of 11 tokens, whose rows of the caches go down past row 0, gives what it gives of each token alone in
     /// turn, each after the one before has its ring: the caches, the rings after each token and after the last, the
-    /// queries and the relative biases, bit for bit. It runs where a GPU is.
+    /// queries and the relative states, bit for bit; and its queries and states are `clip_q`'s and `clip_r`'s of the
+    /// batch, bit for bit. It runs where a GPU is.
     #[test]
     fn prep_of_tokens_gives_each_tokens_alone() {
         let Ok(cuda) = Cuda::new() else {
@@ -2136,7 +2125,7 @@ mod tests {
             return;
         };
         let k = Kernels::load(&cuda).unwrap();
-        let (tokens, stride, rows, row, extent) = (11usize, 3072usize, 32usize, 5usize, 64usize);
+        let (tokens, stride, rows, row) = (11usize, 3072usize, 32usize, 5usize);
         let mut seed = 7u64;
         let mut floats = |n: usize, scale: f32| -> Vec<f32> {
             (0..n)
@@ -2151,13 +2140,11 @@ mod tests {
         let (kw, vw, kring, vring) = (floats(4096, 1.0), floats(4096, 1.0), floats(4096, 2.0), floats(4096, 2.0));
         let (qx, rx) = (floats(tokens * stride, 4.0), floats(tokens * stride, 4.0));
         let (qs, rs, post) = (floats(3072, 2.0), floats(384, 2.0), floats(tokens, 2.0));
-        let rproj: Vec<u16> = floats(16 * extent, 1.0).iter().map(|f| (f.to_bits() >> 16) as u16).collect();
         let up = |x: &Vec<f32>| cuda.upload(x).unwrap();
         let (kp, vp, kt, vt, kwb, vwb) = (up(&kproj), up(&vproj), up(&ktaps), up(&vtaps), up(&kw), up(&vw));
-        let (qxb, rxb, qsb, rsb, pb, rpb) =
-            (up(&qx), up(&rx), up(&qs), up(&rs), up(&post), cuda.upload(&rproj).unwrap());
+        let (qxb, rxb, qsb, rsb, pb) = (up(&qx), up(&rx), up(&qs), up(&rs), up(&post));
         let (cscale, clip, rclip, eps) = (0.5f32, 3.0f32, 2.0f32, 1e-6f32);
-        // Each run: its rings, its rings after each token, caches, queries and biases.
+        // Each run: its rings, its rings after each token, caches, queries and states.
         let mut runs = vec![];
         for alone in [false, true] {
             let (mut kr, mut vr) = (up(&kring), up(&vring));
@@ -2165,13 +2152,13 @@ mod tests {
             let (mut kc, mut vc) =
                 (cuda.upload(&vec![0u16; rows * 1024]).unwrap(), cuda.upload(&vec![0u16; rows * 1024]).unwrap());
             let mut q = up(&vec![0.0; tokens * 24 * 128]);
-            let mut bias = up(&vec![0.0; tokens * 24 * extent]);
+            let mut r = up(&vec![0.0; tokens * 24 * 16]);
             let launches: Vec<(usize, usize)> = match alone {
                 false => vec![(0, tokens)],
                 true => (0..tokens).map(|j| (j, 1)).collect(),
             };
             for (first, count) in launches {
-                let g = Grid::of([11, 24, count], [128, 1, 1]);
+                let g = Grid::of([4, 24, count], [128, 1, 1]);
                 fn f(b: &kernite_cuda::Buffer<f32>, at: usize) -> kernite_cuda::Part<&kernite_cuda::Buffer<f32>> {
                     b.part(at..).unwrap()
                 }
@@ -2196,8 +2183,7 @@ mod tests {
                     &rsb,
                     &f(&pb, first),
                     &mut q.part_mut(first * 24 * 128..).unwrap(),
-                    &rpb,
-                    &mut bias.part_mut(first * 24 * extent..).unwrap(),
+                    &mut r.part_mut(first * 24 * 16..).unwrap(),
                     count as u32,
                     stride as u32,
                     32,
@@ -2205,7 +2191,6 @@ mod tests {
                     1,
                     at,
                     rows as u32,
-                    extent as u32,
                     cscale,
                     clip,
                     rclip,
@@ -2216,13 +2201,17 @@ mod tests {
             let bits =
                 |b: &kernite_cuda::Buffer<f32>| b.read().unwrap().iter().map(|f| f.to_bits()).collect::<Vec<_>>();
             let halves = |b: &kernite_cuda::Buffer<u16>| b.read().unwrap();
-            runs.push((
-                [bits(&kr), bits(&vr), bits(&kh), bits(&vh), bits(&q), bits(&bias)],
-                [halves(&kc), halves(&vc)],
-            ));
+            runs.push(([bits(&kr), bits(&vr), bits(&kh), bits(&vh), bits(&q), bits(&r)], [halves(&kc), halves(&vc)]));
         }
         assert_eq!(runs[0].0, runs[1].0);
         assert_eq!(runs[0].1, runs[1].1);
+        let (mut q, mut r) = (up(&vec![0.0; tokens * 24 * 128]), up(&vec![0.0; tokens * 24 * 16]));
+        let (n, t) = (tokens as u32, stride as u32);
+        k.clip_q(Grid::of([24, tokens, 1], [128, 1, 1]), &qxb, &qsb, &pb, &mut q, 24, n, t, clip).unwrap();
+        k.clip_r(Grid::of([3, tokens, 1], [128, 1, 1]), &rxb, &rsb, &pb, &mut r, 384, n, t, rclip).unwrap();
+        let bits = |b: &kernite_cuda::Buffer<f32>| b.read().unwrap().iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        assert_eq!(runs[0].0[4], bits(&q));
+        assert_eq!(runs[0].0[5], bits(&r));
         // Each token has a row of its own: none of the rows is all 0.
         for cache in &runs[0].1 {
             let written = cache.chunks(1024).filter(|r| r.iter().any(|&h| h != 0)).count();

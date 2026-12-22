@@ -111,9 +111,8 @@ pub struct Layer {
     /// The clips' scales, `[heads][128]` and `[heads][16]`.
     pub q_clip: Buffer<f32>,
     pub rel_clip: Buffer<f32>,
-    /// The relative bias profiles, BF16 `[16][extent]`, and the extent; and the same as `flash` reads them, f16 `[pad +
+    /// The extent of the relative bias profiles, and the profiles as `flash` and `scores` read them, f16 `[pad +
     /// extent][16]` as words, the first `pad` rows 0.
-    pub rel_proj: Buffer<u16>,
     pub extent: usize,
     pub profiles: Buffer<u32>,
     /// Of a layer of the loop's core: its controllers.
@@ -167,7 +166,8 @@ pub struct Weights {
     /// The weights of a norm that has none, 1s, `[n]`, and the taps of a layer that has none, 0s, `[8][4]`.
     pub ones: Buffer<f32>,
     pub no_taps: Buffer<f32>,
-    /// The rows of 0 before each layer's `profiles`: as many as `flash` takes of a batch's most tokens.
+    /// The rows of 0 before each layer's `profiles`: as many as `flash` takes of a batch's most tokens, and 16 more,
+    /// as it reads from the end of the tile of 16 positions of a block's last token.
     pub pad: usize,
 }
 
@@ -384,7 +384,6 @@ impl Loader<'_> {
             q_clip: self.vector(&name("attn.q_l2_clip.scale"), &[HEADS, HEAD])?,
             rel_clip: self.vector(&name("attn.rel_l2_clip.scale"), &[HEADS, REL])?,
             profiles: self.upload(&profiles(&rel, extent, self.pad))?,
-            rel_proj: self.upload(&rel)?,
             extent,
             controllers,
         })
