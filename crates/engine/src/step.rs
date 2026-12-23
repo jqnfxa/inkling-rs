@@ -1187,7 +1187,7 @@ impl Memory {
             (&mut self.stack, rows * b * n),
             (&mut self.prelude, b * n),
             (&mut self.bank, bank * b * n),
-            (&mut self.ins_y, (Row::ALL * b * n).max(rows_of * n / 2)),
+            (&mut self.ins_y, (Row::ALL[0] * b).max(Row::ALL[1] * b.min(ALONE)).max(rows_of / 2) * n),
             (&mut self.inv, Inv::ROWS * b),
             (&mut self.gates, 3 * b.max(8 * b.min(ALONE)) * GATES),
             (&mut self.x_panels.1, x_panels.1),
@@ -1424,15 +1424,26 @@ pub type G<E = Given> = Graph<'static, Gpu, E>;
 /// The engine's graph as [`Graph::write`] lends it, whose calls borrow the [`Given`], `&'e`.
 pub type W<'e> = Writing<'e, 'static, Gpu, Given>;
 
-/// The rows of [`Memory::ins_y`], `[t][n]` each, before the experts' outputs take their place: the mixes of the
-/// attention's inputs, 3; the controllers' outputs, 3; and the messages of the pass before, 4.
+/// The rows of [`Memory::ins_y`], `[t][n]` each, before the experts' outputs take their place: the controllers'
+/// outputs, 3; the mixes of the attention's inputs, 3 or 1; and the messages of the pass before, 4. Of a batch, 3
+/// inputs are from row 1 on, so that each controller's output takes the place of the input of the one before, in a
+/// launch of its own; of tokens each alone, of a few rows, they are apart, for one launch.
 struct Row;
 
 impl Row {
-    const INS: usize = 0;
-    const CTL: usize = 3;
-    const MSGS: usize = 6;
-    const ALL: usize = 10;
+    const CTL: usize = 0;
+    /// The rows of a batch, and of tokens each alone.
+    const ALL: [usize; 2] = [8, 10];
+
+    /// The first of the attention's inputs, of which there are so many.
+    fn ins(inputs: usize, alone: bool) -> usize {
+        if inputs == 3 && !alone { 1 } else { 3 }
+    }
+
+    /// The first of the messages.
+    fn msgs(alone: bool) -> usize {
+        Row::ALL[usize::from(alone)] - 4
+    }
 }
 
 /// Where an input of the attention is: the current stream, a row of `t` tokens of the stack, or a [`Row`] of the
@@ -1927,7 +1938,7 @@ impl Memory {
                 let access = (
                     m.bank.part(..s * tn),
                     (
-                        m.ins_y.part_mut(Row::MSGS * tn..(Row::MSGS + 4) * tn),
+                        m.ins_y.part_mut(Row::msgs(alone) * tn..(Row::msgs(alone) + 4) * tn),
                         m.inv.part_mut(Inv::MSGS * t..(Inv::MSGS + 4) * t),
                     ),
                 );
@@ -1940,12 +1951,14 @@ impl Memory {
             let mut inputs = [Input::Stack(v.x); 3];
             if let Some((_, queries)) = &l.attn_q {
                 let (s, queries) = (v.x + 1, *queries);
-                let outs = (m.ins_y.part_mut(..queries * tn), m.inv.part_mut(Inv::INS * t..(Inv::INS + queries) * t));
+                let ins = Row::ins(queries, alone);
+                let to = m.ins_y.part_mut(ins * tn..(ins + queries) * tn);
+                let outs = (to, m.inv.part_mut(Inv::INS * t..(Inv::INS + queries) * t));
                 gpu.call(g, (m.stack.part(..s * tn), outs), move |(stack, (mut ins, mut inv))| {
                     let aq = &w.layers[ip].attn_q.as_ref().ok_or("no queries")?.0;
                     mix(k, s, &stack, aq, (&mut ins, &mut inv), (n, eps), queries, (t, true))
                 });
-                inputs = [0, 1, 2].map(|j| Input::Own(Row::INS + j.min(queries - 1)));
+                inputs = [0, 1, 2].map(|j| Input::Own(ins + j.min(queries - 1)));
             }
             if lp {
                 // Of a sliding window's, the one mix; of full attention, a mix each.
@@ -2000,7 +2013,7 @@ impl Memory {
             } else {
                 // Else the inputs normed, in the place of the messages, which the attention's controllers are done
                 // with; and their projections at the nodes, or, of tokens each alone, at once, as a token's are.
-                let normed = Row::MSGS * tn;
+                let normed = Row::msgs(alone) * tn;
                 for (j, &at) in inputs.iter().enumerate().take(nin) {
                     let (own, to) = m.ins_y.part_mut(..normed + (j + 1) * tn).split_at(normed + j * tn);
                     let src = match at {
@@ -2014,7 +2027,7 @@ impl Memory {
                     });
                 }
                 if !at_nodes.is_empty() {
-                    m.qkv_at_nodes(g, given, gpu, cpus, ip, nin, t)?;
+                    m.qkv_at_nodes(g, given, gpu, cpus, ip, nin, (t, alone))?;
                 } else {
                     let (all, x) = (l.qkv.rows, m.ins_y.part(normed..normed + nin * tn));
                     let access = (x, (&mut m.x_panels.0, &mut m.x_panels.1), m.qproj_act.part_mut(..t * all));
@@ -2593,13 +2606,14 @@ impl Memory {
         cpus: &[(CpuPlace, usize)],
         ip: usize,
         nin: usize,
-        t: usize,
+        (t, alone): (usize, bool),
     ) -> Result<()> {
         let c = &given.cuda;
         let m = self;
         let (n, l) = (given.hp.n_embd, &given.weights.layers[ip]);
         let tn = t * n;
-        let normed = m.ins_y.part(Row::MSGS * tn..(Row::MSGS + nin) * tn);
+        let msgs = Row::msgs(alone);
+        let normed = m.ins_y.part(msgs * tn..(msgs + nin) * tn);
         gpu.call(g, (normed, m.normed_host.part_mut(..nin * tn)), move |(x, mut y)| c.copy(&mut y, &x));
         let (ats, inputs) = ([&l.q.at, &l.k.at, &l.v.at].map(Range::clone), [0, 1.min(nin - 1), 2.min(nin - 1)]);
         let copies = given.qkv.get(ip).ok_or("a layer past the projections")?;
@@ -3151,8 +3165,8 @@ impl Memory {
     }
 
     /// Controllers `cs` of layer `ip`'s visit, of each of `t` tokens: of their inputs, at `at`, and their messages, into
-    /// the rows of `ins_y` from [`Row::CTL`] on. Their gates are of the input and the message normed, by the inverses of their rms, which
-    /// `mix` wrote. Of tokens `alone` the kernels are others, whose sums are in the same order.
+    /// the rows of `ins_y` from [`Row::CTL`] on. Their gates are of the input and the message normed, by the inverses of
+    /// their rms, which `mix` wrote. Of tokens `alone` the kernels are others, whose sums are in the same order.
     #[allow(clippy::too_many_arguments)]
     fn control<'e>(
         &mut self,
@@ -3174,12 +3188,13 @@ impl Memory {
             Cur::Ins(rows) => (Inv::INS, rows),
             Cur::Ffn => (Inv::FFN, 1),
         };
+        let (ins, msgs) = (Row::ins(held, alone), Row::msgs(alone));
         let x = match at {
-            Cur::Ins(_) => m.ins_y.part(Row::INS * tn..(Row::INS + held) * tn),
+            Cur::Ins(_) => m.ins_y.part(ins * tn..(ins + held) * tn),
             Cur::Ffn => m.q_ffn.part(..tn),
         };
         let access = (
-            (x, m.ins_y.part((Row::MSGS + cs.start) * tn..(Row::MSGS + cs.end) * tn)),
+            (x, m.ins_y.part((msgs + cs.start) * tn..(msgs + cs.end) * tn)),
             (
                 m.inv.part(first * t..(first + held) * t),
                 m.inv.part((Inv::MSGS + cs.start) * t..(Inv::MSGS + cs.end) * t),
@@ -3202,34 +3217,41 @@ impl Memory {
             let grid = Grid::of([GATES / 16, 8, count], [4, 8, 2]);
             Ok(k.vector.gates_alone(grid, &down, &x, &msg, &ix, &im, &mut y, quads, runs, t, apart)?)
         });
-        // Of the visit's rows, the inputs and the messages to read, and the outputs' to write.
-        let (ins, after) = m.ins_y.part_mut(..(Row::MSGS + cs.end) * tn).split_at(Row::CTL * tn);
-        let (out, after) = after.split_at(count * tn);
-        let (_, msgs) = after.split_at((Row::MSGS + cs.start - Row::CTL - count) * tn);
-        let x = match at {
-            Cur::Ins(_) => Read::from(ins.split_at(held * tn).0),
-            Cur::Ffn => m.q_ffn.part(..tn),
-        };
-        let access = ((x, Read::from(msgs)), m.gates.part(..count * t * sums * GATES), out);
-        gpu.call(g, access, move |((cur, msg), gates, mut out)| -> Done {
-            if !n.is_multiple_of(8) {
-                return Err(format!("controllers of {n} channels, not of 8 each").into());
-            }
-            let fg = &w.layers[ip].controllers.as_ref().ok_or("no controllers")?.fg;
-            let fg = fg.part(cs.start * fgs..cs.end * fgs)?;
-            let quads = n / 4;
-            match alone {
-                true => {
-                    let grid = Grid::of([n / 8, 1, count], [4, 8, 1]);
-                    k.vector.control::<8, 1>(grid, &cur, &msg, &gates, &fg, &mut out, quads, t, apart)?;
+        // Each controller's, or all of them at once where no output is in an input's place.
+        let each = if held > 1 && !alone { 1 } else { count };
+        for of in (0..count).step_by(each).map(|c| c..c + each) {
+            // Of the visit's rows, the outputs' to write, and the inputs and the messages to read, one after another.
+            let first = if held > 1 { of.start } else { 0 };
+            let (rows, _) = m.ins_y.part_mut(..).split_at((msgs + cs.start + of.end) * tn);
+            let (rows, msg) = rows.split_at((msgs + cs.start + of.start) * tn);
+            let (rows, cur) = rows.split_at((ins + first) * tn);
+            let out = rows.split_at((Row::CTL + of.end) * tn).0.split_at((Row::CTL + of.start) * tn).1;
+            let x = match at {
+                Cur::Ins(_) => Read::from(cur.split_at(held.min(each) * tn).0),
+                Cur::Ffn => m.q_ffn.part(..tn),
+            };
+            let gate = t * sums * GATES;
+            let access = ((x, Read::from(msg)), m.gates.part(of.start * gate..of.end * gate), out);
+            let fg = (cs.start + of.start) * fgs..(cs.start + of.end) * fgs;
+            gpu.call(g, access, move |((cur, msg), gates, mut out)| -> Done {
+                if !n.is_multiple_of(8) {
+                    return Err(format!("controllers of {n} channels, not of 8 each").into());
                 }
-                false => {
-                    let grid = Grid::of([n.div_ceil(64), t.div_ceil(16), count], [4, 8, 1]);
-                    k.vector.control::<1, 8>(grid, &cur, &msg, &gates, &fg, &mut out, quads, t, apart)?;
+                let fg = w.layers[ip].controllers.as_ref().ok_or("no controllers")?.fg.part(fg.clone())?;
+                let quads = n / 4;
+                match alone {
+                    true => {
+                        let grid = Grid::of([n / 8, 1, each], [4, 8, 1]);
+                        k.vector.control::<8, 1>(grid, &cur, &msg, &gates, &fg, &mut out, quads, t, apart)?;
+                    }
+                    false => {
+                        let grid = Grid::of([n.div_ceil(64), t.div_ceil(16), each], [4, 8, 1]);
+                        k.vector.control::<1, 8>(grid, &cur, &msg, &gates, &fg, &mut out, quads, t, apart)?;
+                    }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
+        }
     }
 }
 
