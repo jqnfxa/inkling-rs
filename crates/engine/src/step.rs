@@ -541,35 +541,27 @@ fn part_of<'a>(
 
 /// `y[t] = d x[t]` of rows `at` of the matrix packed `d`, a part of it, and each of a batch's `tokens` rows of `x`, as
 /// [`packed_token`] has them: of [`FEW`] tokens at most by [`packed_tokens`], and of more by `kernite_dense::packed`'s
-/// `gemm`, of the rows as [`unpack`] writes them, `plain`, which are packed into `rows`. Its inputs are packed.
-#[allow(clippy::too_many_arguments)]
+/// `gemm`, whose rows [`panels`](ik_gpu::packed::kernels) packs into `rows`. Its inputs are packed.
 fn packed_rows(
     k: &Kernels,
     d: &Packed,
     at: &Range<usize>,
     x: (&impl Reads<u32>, &impl Reads<f32>),
     y: &mut impl Writes<f32>,
-    plain: &impl Reads<u32>,
     rows: (&mut impl Writes<u32>, &mut impl Writes<f32>),
     tokens: usize,
 ) -> Done {
     if tokens <= FEW {
         return packed_tokens(k, d, at, x, y, (0, [ONE; 2]), tokens);
     }
-    let (runs, rounds, n) = ((d.k / 8) as u32, d.k.div_ceil(ROUND) as u32, at.len());
+    let ((codes, marks, words), [nt, ns]) = part_of(d, at)?;
+    let (rounds, n) = (d.k.div_ceil(ROUND), at.len());
     let (wide, long) = (n.div_ceil(PANEL), tokens.div_ceil(PANEL));
-    let grid = Grid::of([8, 16, wide], [packers(d.k), 2, 1]);
-    k.many.pack_rows(grid, plain, rows.0, rows.1, runs, rounds, n as u32)?;
+    let grid = Grid::of([(rounds * ROUND).div_ceil(STEP), 16, wide], [4, 8, 1]);
+    let (sides, rounds) = (&d.sides, rounds as u32);
+    k.packed.panels(grid, &codes, &marks, sides, &words, rows.0, rows.1, nt, ns, d.base, d.count, rounds)?;
     let grid = Grid::of([wide, long, 1], [4, 32, 2]).with_shared(24576);
     Ok(k.many.gemm(grid, &*rows.0, &*rows.1, x.0, x.1, y, rounds, (n / 4) as u32, tokens as u32)?)
-}
-
-/// The matrix packed `d` as it was, two values a word, into `plain`.
-fn unpack(k: &Kernels, d: &Packed, plain: &mut impl Writes<u32>) -> Done {
-    let (tiles, steps) = (d.rows / TILE, d.k / STEP);
-    let grid = Grid::of([steps, tiles, 1], [4, 2, 4]);
-    let (c, m, s) = (&d.codes, &d.marks, &d.sides);
-    Ok(k.packed.unpack(grid, c, m, s, plain, tiles as u32, steps as u32, d.base, d.count)?)
 }
 
 /// The rows of a full-attention slot's caches for a sequence of `len` tokens, of `ctx` at most: the sequence's, and the
@@ -772,9 +764,6 @@ pub struct Memory {
     ins_y: Mem<Buffer<f32>>,
     inv: Mem<Buffer<f32>>,
     gates: Mem<Buffer<f32>>,
-    /// A layer's projections as they were before they were packed, for a batch's products of more than [`FEW`] tokens:
-    /// first q, k and v's, then the output's.
-    plain: Mem<Buffer<u32>>,
     /// The inputs of the projections and the rows of one, as `kernite_dense::packed` packs them, and their scales.
     x_panels: (Mem<Buffer<u32>>, Mem<Buffer<f32>>),
     w_panels: (Mem<Buffer<u32>>, Mem<Buffer<f32>>),
@@ -1093,7 +1082,6 @@ impl Memory {
             ins_y: gf(g)?,
             inv: gf(g)?,
             gates: gf(g)?,
-            plain: gu(g)?,
             x_panels: (gu(g)?, gf(g)?),
             w_panels: (gu(g)?, gf(g)?),
             qproj_act: gf(g)?,
@@ -1184,7 +1172,6 @@ impl Memory {
         let qrows = w.layers.first().map_or(1, |l| l.q.rows);
         let kvrows = w.layers.iter().map(|l| l.k.rows.max(l.v.rows)).max().unwrap_or(KV);
         let qkv = w.layers.iter().map(|l| l.qkv.rows).max().unwrap_or(0);
-        let plain = (qkv * n).max(n * nh) / 2;
         // The panels of a batch's inputs, or of three each of tokens each alone, and of the rows of the largest part.
         let largest = |a: (usize, usize), b: (usize, usize)| (a.0.max(b.0), a.1.max(b.1));
         let inputs = b.max(3 * ALONE);
@@ -1229,7 +1216,6 @@ impl Memory {
             (&mut self.act_q.0, ac),
             (&mut self.act_q.1, a_s),
             (&mut self.items, 2 * most_items(b)),
-            (&mut self.plain, if b > FEW { plain } else { 0 }),
             (&mut self.x_panels.0, x_panels.0),
             (&mut self.w_panels.0, w_panels.0),
             (&mut self.toks, pairs),
@@ -1987,10 +1973,6 @@ impl Memory {
             } else if at_nodes.is_empty() && !alone {
                 // A batch's projections, each of its input normed and packed, or all of the one input of a sliding
                 // window's, k's and v's after the rows of their rings.
-                if t > FEW {
-                    let plain = m.plain.part_mut(..l.qkv.rows * n / 2);
-                    gpu.call(g, plain, move |mut plain| unpack(k, &w.layers[ip].qkv, &mut plain));
-                }
                 for (which, p) in [&l.q, &l.k, &l.v].into_iter().enumerate() {
                     if which < nin {
                         let (x, _) = inputs_of(&m.stack, &m.ins_y, tn, [inputs[which]; 3])?;
@@ -2009,11 +1991,10 @@ impl Memory {
                         1 => m.kproj.part_mut(3 * rows..(3 + t) * rows),
                         _ => m.vproj.part_mut(3 * rows..(3 + t) * rows),
                     };
-                    let plain = m.plain.part(if t > FEW { at.start * n / 2..at.end * n / 2 } else { 0..0 });
                     let (wp, ws) = &mut m.w_panels;
-                    let access = ((&m.x_panels.0, &m.x_panels.1, plain), y, (wp, ws));
-                    gpu.call(g, access, move |((xp, xs, plain), mut y, (mut wp, mut ws))| {
-                        packed_rows(k, &w.layers[ip].qkv, at, (&xp, &xs), &mut y, &plain, (&mut wp, &mut ws), t)
+                    let access = ((&m.x_panels.0, &m.x_panels.1), y, (wp, ws));
+                    gpu.call(g, access, move |((xp, xs), mut y, (mut wp, mut ws))| {
+                        packed_rows(k, &w.layers[ip].qkv, at, (&xp, &xs), &mut y, (&mut wp, &mut ws), t)
                     });
                 }
             } else {
@@ -2557,21 +2538,16 @@ impl Memory {
         // a batch's tokens so, of the attention's output in page-locked memory, and the GPU takes their products back.
         let at_nodes = given.wo.get(ip).ok_or("a layer past the projections")?;
         if at_nodes.is_empty() {
-            if t > FEW {
-                let plain = m.plain.part_mut(..n * nh / 2);
-                gpu.call(g, plain, move |mut plain| unpack(k, &w.layers[ip].wo, &mut plain));
-            }
-            let plain = m.plain.part(..if t > FEW { n * nh / 2 } else { 0 });
             let (xp, wp) = (&mut m.x_panels, &mut m.w_panels);
             let panels = ((&mut xp.0, &mut xp.1), (&mut wp.0, &mut wp.1));
-            let access = ((m.att_xn.part(..t * nh), plain), panels, m.a.part_mut(..t * n));
-            gpu.call(g, access, move |((x, plain), ((mut xp, mut xs), (mut wp, mut ws)), mut y)| {
+            let access = (m.att_xn.part(..t * nh), panels, m.a.part_mut(..t * n));
+            gpu.call(g, access, move |(x, ((mut xp, mut xs), (mut wp, mut ws)), mut y)| {
                 let d = &w.layers[ip].wo;
                 if t == 1 {
                     return packed_token::<0>(k, d, &(0..n), (&x, &x), &mut y, 0.0, [0, nh, ONE, ONE, 0, nh]);
                 }
                 pack_inputs(k, &x, (&mut xp, &mut xs), (t, nh))?;
-                packed_rows(k, d, &(0..n), (&xp, &xs), &mut y, &plain, (&mut wp, &mut ws), t)
+                packed_rows(k, d, &(0..n), (&xp, &xs), &mut y, (&mut wp, &mut ws), t)
             });
         } else {
             gpu.call(g, (m.att_xn.part(..t * nh), m.att_host.part_mut(..t * nh)), move |(x, mut y)| c.copy(&mut y, &x));

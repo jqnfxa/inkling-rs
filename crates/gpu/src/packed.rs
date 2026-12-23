@@ -785,52 +785,90 @@ pub mod kernels {
         st.global.v2.f32([at], (acc[0], acc[1]));
     }
 
-    /// A matrix packed, of `tiles` tiles of `steps` steps, `base` and `count` sides, as it was: into `w`, `[8 tiles][64
-    /// steps]`, two values a word, the first in the low half. A block of one warp a tile and a step, `[4][2][4]`: the
-    /// step `ctaid.x`, the tile `ctaid.y`. The 4 lanes of a row trade their words `4 u + c`, u to 16, so that each writes
-    /// 4 runs of 4.
-    pub extern "ptx-kernel" fn unpack(
+    /// A matrix packed, of `tiles` tiles of `steps` steps, `base` and `count` sides, and its `rows`' words, as
+    /// `pack_rows` of `kernite_dense::packed` packs the matrix that it was, the same bits, into `packed` and `scales`:
+    /// panels of `rounds` rounds of 192 values of 128 rows, by a grid of `[(1.5 rounds).ceil(), 16, panels]` blocks of
+    /// `[4, 8]` threads, a warp each. A block is a step, `ctaid.x`, of the 8 rows of group `ctaid.y` of panel
+    /// `ctaid.z`: thread y has the row's codes, 4 lanes, which trade words so that each writes 4 runs of 8 values side
+    /// by side.
+    pub extern "ptx-kernel" fn panels(
         codes: *const u32,
         marks: *const u32,
         sides: *const u32,
-        w: *mut u32,
+        rows: *const u32,
+        packed: *mut u32,
+        scales: *mut f32,
         tiles: u32,
         steps: u32,
         base: u32,
         count: u32,
+        rounds: u32,
     ) {
         let stream: b64;
         createpolicy.fractional.L2__evict_first.b64(stream, 1.0);
-        let (c, h, i, lane, tile, e, k, most, s, high, row): (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
+        let (c, i, s, j, panel, row, tile, lane): (u32, u32, u32, u32, u32, u32, u32, u32);
+        let (e, k, n, most, high): (u32, u32, u32, u32, u32);
         let (past, more, swap): (pred, pred, pred);
         let at: u64;
         mov.u32(c, tid.x);
-        mov.u32(h, tid.y);
-        mov.u32(i, tid.z);
-        mad.lo.u32(lane, h, 4, c);
-        mad.lo.u32(lane, i, 8, lane);
+        mov.u32(i, tid.y);
         mov.u32(s, ctaid.x);
-        mov.u32(tile, ctaid.y);
+        mov.u32(j, ctaid.y);
+        mov.u32(panel, ctaid.z);
+        // Row `i = 2 a + k` of group `j = 2 (4 z + p) + h` is row `4 a + 2 h + k + 16 z + 32 (ctaid.z + p nctaid.z)`.
+        mov.u32(n, nctaid.z);
+        shl.b32(n, n, 4);
+        shl.b32(row, panel, 5);
+        and.b32(e, j, 6);
+        mad.lo.u32(row, e, n, row);
+        and.b32(e, j, 9);
+        mad.lo.u32(row, e, 2, row);
+        and.b32(e, i, 6);
+        mad.lo.u32(row, e, 2, row);
+        and.b32(e, i, 1);
+        add.u32(row, row, e);
+        shr.u32(tile, row, 3);
+        and.b32(lane, row, 7);
+        mad.lo.u32(lane, lane, 4, c);
+        // The row's scale, and its values of the step: 0 past the last row, whose scale is that of a row of zeros, and
+        // past the last step.
+        let (scale, inverse): (f32, f32);
+        let a: [bf16x2; 16];
+        mov.b32(inverse, 0x0880_0000);
+        for u in 0..16 {
+            mov.b32(a[u], 0);
+        }
+        shl.b32(k, tiles, 3);
+        setp.ge.u32(past, row, k);
+        if past {
+            bra(decoded);
+        }
+        mad.wide.u32(at, row, 8, rows);
+        ld.global.nc.f32(inverse, [at]);
         setp.ge.u32(past, tile, tiles);
         if past {
-            ret();
+            bra(decoded);
         }
         setp.ge.u32(past, s, steps);
         if past {
-            ret();
+            bra(decoded);
         }
         mul.lo.u32(most, tiles, steps);
         mul.lo.u32(most, most, 96);
         setp.lt.u32(past, most, 65);
         if past {
-            ret();
+            bra(decoded);
         }
         sub.u32(most, most, 64);
-        mul.lo.u32(e, tile, steps);
-        add.u32(e, e, s);
+        mad.lo.u32(e, tile, steps, s);
         mad.lo.u32(e, e, 96, lane);
         let (mask, own): (u32, u32);
         mad.lo.u32(k, tile, 32, lane);
+        shl.b32(high, tiles, 5);
+        setp.ge.u32(past, k, high);
+        if past {
+            bra(decoded);
+        }
         mad.wide.u32(at, k, 8, marks);
         ld.global.nc.v2.u32((mask, own), [at]);
         // A matrix has fewer than 2^24 sides.
@@ -845,21 +883,22 @@ pub mod kernels {
         mul.lo.u32(high, base, 0x0101_0101);
         setp.lt.u32(more, s, steps);
         fetch::<1, 0>(q, d, words, table, e, most, more, mask, s, own, count, stream);
-        let a: [bf16x2; 16];
         decode::<1, 0>(a, q, d, high);
-        // Lane c has words `4 u + c`, and is to have words `4 c + t` of each 16: a transpose of each 4 words of the 4
-        // lanes, by a trade with the lane 1 apart, then with that 2 apart.
+        label(decoded);
+        // Lane c has words `4 u + c` of the step, and is to have words `16 c + 4 r + t`, those of runs `4 c + r`: a
+        // transpose of words `4 q + r`, q to 4, of the 4 lanes, by a trade with the lane 1 apart, then with that 2
+        // apart.
         for half in [1usize, 2] {
             and.b32(k, c, half as u32);
             setp.ne.u32(swap, k, 0);
             for u in 0..16 {
-                if u % (2 * half) < half {
+                if u / 4 % (2 * half) < half {
                     // The lane's word that it gives up: the later of the two of the lower lane, the first of the other's.
                     let (gives, got): (bf16x2, bf16x2);
-                    selp.b32(gives, a[u], a[u + half], swap);
+                    selp.b32(gives, a[u], a[u + 4 * half], swap);
                     shfl.sync.bfly.b32(got, gives, half as u32, 31, 0xffffffff);
                     selp.b32(a[u], got, a[u], swap);
-                    selp.b32(a[u + half], a[u + half], got, swap);
+                    selp.b32(a[u + 4 * half], a[u + 4 * half], got, swap);
                 }
             }
         }
@@ -867,34 +906,73 @@ pub mod kernels {
         if past {
             ret();
         }
-        setp.ge.u32(past, h, 2);
+        setp.ge.u32(past, i, 8);
         if past {
             ret();
         }
-        setp.ge.u32(past, i, 4);
+        setp.ge.u32(past, j, 16);
         if past {
             ret();
         }
-        let run: u32;
-        mad.lo.u32(row, i, 2, h);
-        mad.lo.u32(row, tile, 8, row);
-        mad.lo.u32(row, row, steps, s);
-        // Runs `4 r + c` of the step's 16 of the row, r up, each time the words of the next moved down.
-        mov.u32(run, c);
-        mov.u32(high, ntid.x);
-        label(each);
-        setp.ge.u32(past, run, 16);
+        let h: [f16x2; 16];
+        rcp.rn.f32(scale, inverse);
+        halves(h, a, scale);
+        mad.lo.u32(e, panel, 16, j);
+        mad.lo.u32(e, e, 8, i);
+        mad.wide.u32(at, e, 4, scales);
+        setp.ge.u32(past, c, 1);
+        if past {
+            bra(kept);
+        }
+        setp.ge.u32(past, s, 1);
+        if past {
+            bra(kept);
+        }
+        st.global.f32([at], inverse);
+        label(kept);
+        // The lane's 32 values are the row's from `32 (4 s + c)` on: of a panel's `6 rounds` such, those there are.
+        mul.lo.u32(n, rounds, 6);
+        mad.lo.u32(k, s, 4, c);
+        setp.ge.u32(past, k, n);
         if past {
             bra(written);
         }
-        mad.lo.u32(k, row, 16, run);
-        mad.wide.u32(at, k, 16, w);
-        st.global.v4.b32([at], (a[0], a[1], a[2], a[3]));
-        for u in 0..12 {
-            mov.b32(a[u], a[u + 4]);
+        mad.lo.u32(k, panel, n, k);
+        // Of runs r, 0 and 2 are a grid of blocks along y apart, and 1 and 3 a block's threads along y past them.
+        let (half, group, wide, deep): (u32, u32, u32, u32);
+        mov.u32(wide, ntid.y);
+        mov.u32(deep, nctaid.y);
+        mov.u32(half, i);
+        label(halfs);
+        setp.ge.u32(past, half, 16);
+        if past {
+            bra(written);
         }
-        add.u32(run, run, high);
-        bra(each);
+        mov.u32(group, j);
+        label(groups);
+        setp.ge.u32(past, group, 32);
+        if past {
+            bra(grouped);
+        }
+        mad.lo.u32(e, k, 32, group);
+        mad.lo.u32(e, e, 16, half);
+        mad.wide.u32(at, e, 16, packed);
+        st.global.v4.b32([at], (h[0], h[4], h[8], h[12]));
+        for t in 0..4 {
+            let kept: f16x2;
+            mov.b32(kept, h[4 * t]);
+            mov.b32(h[4 * t], h[4 * t + 2]);
+            mov.b32(h[4 * t + 2], kept);
+        }
+        add.u32(group, group, deep);
+        bra(groups);
+        label(grouped);
+        for t in 0..4 {
+            mov.b32(h[4 * t], h[4 * t + 1]);
+            mov.b32(h[4 * t + 2], h[4 * t + 3]);
+        }
+        add.u32(half, half, wide);
+        bra(halfs);
         label(written);
     }
 }
@@ -1055,9 +1133,10 @@ mod tests {
     }
 
     /// The products of 8 tokens a block are those of a prompt, bit for bit, of a count of tokens past whole blocks and
-    /// of three inputs; and a matrix unpacked is as it was. It runs where a GPU is.
+    /// of three inputs; and each part's panels are those that `pack_rows` packs of the matrix as it was, bit for bit, the
+    /// zeros past its last row and value too. It runs where a GPU is.
     #[test]
-    fn tokens_products_are_a_prompts_and_the_matrix_unpacked_is_as_it_was() {
+    fn tokens_products_are_a_prompts_and_the_panels_are_those_of_the_matrix_as_it_was() {
         let Ok(cuda) = Cuda::new() else {
             eprintln!("no GPU: the kernels are not run");
             return;
@@ -1070,10 +1149,27 @@ mod tests {
             let w = weights(rows, values, 7);
             let p = laid(&cuda, &w, values, &parts);
             let (c, m, s, tiles, steps) = (&p.codes, &p.marks, &p.sides, (rows / 8) as u32, (values / 128) as u32);
-            let mut back = cuda.upload(&vec![0xdead_beef_u32; w.len()]).unwrap();
-            let grid = Grid::of([values / 128, rows / 8, 1], [4, 2, 4]);
-            k.unpack(grid, c, m, s, &mut back, tiles, steps, p.base, p.count).unwrap();
-            assert!(back.read().unwrap() == w, "{rows} rows of {values} unpacked");
+            let mut first = 0;
+            for part in parts.into_iter().filter(|&part| part > 0) {
+                let (rounds, wide) = (values.div_ceil(192), part.div_ceil(128));
+                let room = || {
+                    let (words, scales) = (vec![7u32; wide * rounds * 12288], vec![7f32; wide * 128]);
+                    (cuda.upload(&words).unwrap(), cuda.upload(&scales).unwrap())
+                };
+                let ((mut want, mut scales), (mut got, mut mine)) = (room(), room());
+                let (n, plain) = (rounds as u32, &w[first * values / 2..][..part * values / 2]);
+                let (plain, runs) = (cuda.upload(plain).unwrap(), (values / 8) as u32);
+                let grid = Grid::of([8, 16, wide], [128, 2, 1]);
+                d.pack_rows(grid, &plain, &mut want, &mut scales, runs, n, part as u32).unwrap();
+                let of = |each: usize| first / 8 * each..(first + part) / 8 * each;
+                let (c, m) = (c.part(of(384 * values / 128)).unwrap(), m.part(of(64)).unwrap());
+                let (r, t) = (p.rows.part(of(16)).unwrap(), (part / 8) as u32);
+                let grid = Grid::of([(rounds * 192).div_ceil(128), 16, wide], [4, 8, 1]);
+                k.panels(grid, &c, &m, s, &r, &mut got, &mut mine, t, steps, p.base, p.count, n).unwrap();
+                assert!(got.read().unwrap() == want.read().unwrap(), "{part} rows of {values}, packed");
+                assert_eq!(mine.read().unwrap(), scales.read().unwrap(), "the scales of {part} rows of {values}");
+                first += part;
+            }
             // Of one input 27 tokens, and of three 10 of each, one input's after another's.
             let inputs = if parts[1] > 0 { 3 } else { 1 };
             let tokens = if inputs == 3 { 10 } else { 27 };

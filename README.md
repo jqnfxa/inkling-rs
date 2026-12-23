@@ -196,8 +196,8 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 - Decode: a token's dense products run on the tensor cores, a block of one warp for each 8 rows, which
   loads the packed codes straight into registers, two steps of 128 values on their way. The memory's bus bounds them: on
   this PC, 8608 rows of 2304 take 40 us where the matrix as it is took 51, and 2304 of 3072 15 where it took 20. Of up
-  to 32 tokens, blocks of 8 tokens read the rows once for all of them; of more, the GPU unpacks a matrix before its
-  product. The controllers' gates and rows are on the tensor cores as well, a layer's three in 10 us of a token. The
+  to 32 tokens, blocks of 8 tokens read the rows once for all of them; of more, the GPU packs a matrix's rows for
+  `gemm` straight from their codes. The controllers' gates and rows are on the tensor cores as well, a layer's three in 10 us of a token. The
   router runs on the GPU; the experts it picks that the GPU's cache holds run there, by a table of each layer's slots,
   and the routing is copied to page-locked memory, from which the nodes run the others. The GPU sums the nodes' parts
   with its own. Of tokens each alone, the blocks of each token's expert of a block of rows run one after another, so
