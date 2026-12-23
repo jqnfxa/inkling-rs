@@ -35,6 +35,11 @@ pub const T_MAX: usize = ik_model::decoder::BRANCH;
 /// draft's tokens, which the model checks at once.
 pub const ALONE: usize = 8;
 
+/// The tokens of a block of queries of `flash`, and so the positions past a sequence's end that a batch's last block
+/// may read the keys of, beside those to the end of a tile of 16, and the rows of zeros before the relative profiles
+/// past a batch's.
+pub const QUERIES: usize = 32;
+
 /// Where the attention's output has dimension `d` of head `h`, as `flash` and `reduce` write it: the heads of a query
 /// head's place in its kv head, `h % 3`, by 1024 floats, then the 16 dimensions of each run of 16 of each kv head, so
 /// that each kernel writes runs of 16 floats.

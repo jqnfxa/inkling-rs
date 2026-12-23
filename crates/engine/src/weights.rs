@@ -35,7 +35,8 @@ pub struct Packed {
 
 impl Packed {
     /// The GPU's memory that a matrix of `rows` rows of `k` values takes packed, in granules of `granule`: its codes', and
-    /// of its rows' words, its marks and its sides as much as one value in 1000 with a side takes, which no matrix of Inkling-2 has.
+    /// of its rows' words, its marks and its sides as much as one value in 1000 with a side takes, which no matrix of
+    /// Inkling-2 has.
     pub fn bytes(rows: usize, k: usize, granule: usize) -> usize {
         (rows * k / 2 * 3).next_multiple_of(granule) + rows * 40 + rows * k / 1000 * 32
     }

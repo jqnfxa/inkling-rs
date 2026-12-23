@@ -58,8 +58,8 @@ impl Mat {
         &self.w[r * self.cols..(r + 1) * self.cols]
     }
 
-    /// `y = W x` of `x` rounded to the nearest BF16, as training multiplies its activations, and the engine's products of
-    /// the router and of the vocabulary head.
+    /// `y = W x` of `x` rounded to the nearest BF16, as training multiplies its activations, and the engine's products
+    /// of the router and of the vocabulary head.
     pub fn of_bf16(&self, x: &[f32]) -> Vec<f32> {
         self.times(&x.iter().map(|&v| bf16_round(v)).collect::<Vec<_>>())
     }

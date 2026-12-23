@@ -122,9 +122,9 @@ pub mod kernels {
     /// The rows of `x` normed as [`norm`] norms them, by `g`, and packed as `pack_tokens` of `kernite_dense::packed`
     /// packs what `norm` writes, the same bits: `tokens` of `runs` runs of 8 floats, 384 at most, by a grid of `[16, 8,
     /// tokens.div_ceil(128)]` blocks of `[32, (12 rounds).div_ceil(32), 2]` threads. A thread has a run of its block's
-    /// token, which it puts in shared memory; the first warp sums the squares, in the order of `norm`'s lanes; and each thread norms
-    /// its run, scales it by the power of two of the greatest, and writes it. On this PC, 4096 rows of 2304 took 59 us,
-    /// where the two took 146: the rows normed went to the GPU's memory and back.
+    /// token, which it puts in shared memory; the first warp sums the squares, in the order of `norm`'s lanes; and each
+    /// thread norms its run, scales it by the power of two of the greatest, and writes it. On this PC, 4096 rows of
+    /// 2304 took 59 us, where the two took 146: the rows normed went to the GPU's memory and back.
     pub extern "ptx-kernel" fn pack_normed(
         x: *const f32,
         g: *const f32,
@@ -220,7 +220,8 @@ pub mod kernels {
         }
         label(cleared);
         bar.sync(0);
-        // The sum of the squares, as `norm` has it: of lane `l`, those of pairs `32 u + l` in turn, and then the lanes'.
+        // The sum of the squares, as `norm` has it: of lane `l`, those of pairs `32 u + l` in turn, and then the
+        // lanes'.
         let (inv, a, b): (f32, f32, f32);
         setp.ge.u32(past, half, 1);
         if past {

@@ -538,6 +538,27 @@ pub mod kernels {
         cp.r#async.commit_group();
     }
 
+    /// What a tile of keys adds to the outputs, `sums`, of two queries' dimensions `2c` and `2c + 1`, as `flash` has
+    /// it: the `mma`'s sums, of f16 from +0, of the exps `p` and of V, `v0` and `v1`.
+    fn weigh(sums: [f32; 4], p: [f16x2; 4], v0: f16x2, v1: f16x2) {
+        let ph: [f16x2; 2];
+        mov.b32(ph[0], 0);
+        mov.b32(ph[1], 0);
+        mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16(
+            (ph[0], ph[1]),
+            (p[0], p[1], p[2], p[3]),
+            (v0, v1),
+            (ph[0], ph[1]),
+        );
+        for w in 0..2 {
+            let half: [f16; 2];
+            mov.b32((half[0], half[1]), ph[w]);
+            for d in 0..2 {
+                cvt.f32.f16(sums[2 * w + d], half[d]);
+            }
+        }
+    }
+
     /// The attention of `tokens` tokens each alone, 8 at most, at positions `pos` on, of the query heads of kv head
     /// `ctaid.y` and their dimensions `16 ctaid.z + 8 ctaid.x` to 7 past, of the scores `s` of `tiles` tiles, from
     /// `newest` down, that [`scores`] of `R` writes, and V of the cache `v` `[cap][8][128]`, as `flash` has it, bit for
@@ -657,11 +678,13 @@ pub mod kernels {
         mul.lo.u32(n, cap, 128);
         // Each query's most score, `-1e30` before any, and the lane's part of its sum; and the output, `o[4 (nn / 2) +
         // 2 (nn % 2) + d]` of query `8 nn + g` and dimension `2c + d`.
-        let (m, l, alpha): ([f32; 3], [f32; 3], [f32; 3]);
+        let (m, l, alpha): ([f32; 3], [f32; 3], [f32; 4]);
         let o: [f32; 8];
         for nn in 0..3 {
             mov.f32(m[nn], -1.0e30);
             mov.f32(l[nn], 0.0);
+        }
+        for nn in 0..4 {
             mov.f32(alpha[nn], 1.0);
         }
         for x in 0..8 {
@@ -759,8 +782,6 @@ pub mod kernels {
                             let nn = 2 * rb + half;
                             if nn < N {
                                 let x = 12 * u + 4 * nn;
-                                mul.rn.f32(o[4 * rb + 2 * half], o[4 * rb + 2 * half], alpha[nn]);
-                                mul.rn.f32(o[4 * rb + 2 * half + 1], o[4 * rb + 2 * half + 1], alpha[nn]);
                                 cvt.rn.f16x2.f32(pa[half], sv[x + 1], sv[x]);
                                 cvt.rn.f16x2.f32(pa[2 + half], sv[x + 3], sv[x + 2]);
                             } else {
@@ -768,12 +789,11 @@ pub mod kernels {
                                 mov.b32(pa[2 + half], zero);
                             }
                         }
-                        mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32(
-                            (o[4 * rb], o[4 * rb + 1], o[4 * rb + 2], o[4 * rb + 3]),
-                            (pa[0], pa[1], pa[2], pa[3]),
-                            (vb[2 * u], vb[2 * u + 1]),
-                            (o[4 * rb], o[4 * rb + 1], o[4 * rb + 2], o[4 * rb + 3]),
-                        );
+                        let sums: [f32; 4];
+                        weigh(sums, pa, vb[2 * u], vb[2 * u + 1]);
+                        for x in 0..4 {
+                            fma.rn.f32(o[4 * rb + x], o[4 * rb + x], alpha[2 * rb + x / 2], sums[x]);
+                        }
                     }
                 }
             }
@@ -831,8 +851,6 @@ pub mod kernels {
                     for half in 0..2 {
                         let nn = 2 * rb + half;
                         if nn < N {
-                            mul.rn.f32(o[4 * rb + 2 * half], o[4 * rb + 2 * half], alpha[nn]);
-                            mul.rn.f32(o[4 * rb + 2 * half + 1], o[4 * rb + 2 * half + 1], alpha[nn]);
                             cvt.rn.f16x2.f32(pa[half], sv[4 * nn + 1], sv[4 * nn]);
                             cvt.rn.f16x2.f32(pa[2 + half], sv[4 * nn + 3], sv[4 * nn + 2]);
                         } else {
@@ -840,12 +858,11 @@ pub mod kernels {
                             mov.b32(pa[2 + half], zero);
                         }
                     }
-                    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32(
-                        (o[4 * rb], o[4 * rb + 1], o[4 * rb + 2], o[4 * rb + 3]),
-                        (pa[0], pa[1], pa[2], pa[3]),
-                        (vb[0], vb[1]),
-                        (o[4 * rb], o[4 * rb + 1], o[4 * rb + 2], o[4 * rb + 3]),
-                    );
+                    let sums: [f32; 4];
+                    weigh(sums, pa, vb[0], vb[1]);
+                    for x in 0..4 {
+                        fma.rn.f32(o[4 * rb + x], o[4 * rb + x], alpha[2 * rb + x / 2], sums[x]);
+                    }
                 }
             }
             add.u32(i, i, 1);
@@ -1100,7 +1117,7 @@ mod tests {
     use crate::prefill::kernels::Kernels as Prefill;
 
     /// Rows of `pad` before the profiles, floats of a token's row of `qp`, and where its sinks and gates are.
-    const PAD: usize = 48;
+    const PAD: usize = 96;
     const QSTRIDE: usize = 800;
     const SINKS: usize = 0;
     const GATES: usize = 32;
@@ -1202,7 +1219,7 @@ mod tests {
         let merged = usize::from(nodes > 0 && blocks(pos + t - 1) > 0);
         let at = [t, pos, cap, window, extent, PAD, QSTRIDE, SINKS, GATES, merged].map(|x| x as u32);
         let mut flashed = cuda.alloc::<f32>(t * 3072).unwrap();
-        let g = Grid::of([8, t.div_ceil(16), 1], [4, 8, 3]);
+        let g = Grid::of([8, t.div_ceil(32), 1], [4, 16, 3]);
         p.flash(
             g,
             &qg,
@@ -1340,7 +1357,7 @@ mod tests {
 
     /// `scores` and `chain` of tokens each alone give `flash`'s output of their batch, bit for bit: of a ring that
     /// wraps, of a batch from a position not a multiple of 16, of distances past the profiles, of a window of all
-    /// positions, of tokens past a block of 16, and of positions before the window that nodes hold. It runs where a GPU
+    /// positions, of tokens past a block of 32, and of positions before the window that nodes hold. It runs where a GPU
     /// is.
     #[test]
     fn tokens_each_alone_give_flash_of_their_batch() {
@@ -1349,11 +1366,11 @@ mod tests {
             return;
         };
         let (k, p) = (Kernels::load(&cuda).unwrap(), Prefill::load(&cuda).unwrap());
-        let ones = [1usize; 32];
+        let ones = [1usize; 45];
         let cases = [
             (
-                Case { cap: 256, window: 100, extent: 64, pos: 300, t: 32, nodes: 0 },
-                [&ones[..32], &[8, 8, 8, 8], &[3, 5, 8, 2, 6, 7, 1]],
+                Case { cap: 256, window: 100, extent: 64, pos: 301, t: 45, nodes: 0 },
+                [&ones[..45], &[8, 8, 8, 8, 8, 5], &[3, 5, 8, 2, 6, 7, 1, 8, 5]],
             ),
             (
                 Case { cap: 128, window: 64, extent: 1024, pos: 7, t: 20, nodes: 0 },

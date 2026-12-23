@@ -22,7 +22,7 @@ use kernite_graph_engine::{Near, Node, nodes};
 use crate::draft::{self, Drafter};
 use crate::experts::{self, Cached, Uses};
 use crate::pace::Pace;
-use crate::shape::{self, ALONE, EXPERTS, HEAD, HEADS, KEPT_CTX, T_MAX, WARP_ROWS};
+use crate::shape::{self, ALONE, EXPERTS, HEAD, HEADS, KEPT_CTX, QUERIES, T_MAX, WARP_ROWS};
 use crate::step::stream::{HeadPart, ROUND, Stream};
 use crate::step::{G, Given, Kernels, MMA_ROWS, Memory, Saved, Want, full_rows, head_of, node_rows};
 use crate::vision::Tower;
@@ -348,7 +348,7 @@ impl Engine {
         let round = if free >> 30 >= 3 { ROUND } else { ROUND / 2 };
         let reserve = options.reserve.unwrap_or((free / 32).clamp(64 << 20, 512 << 20));
         let kernels = Rc::new(Kernels::load(&cuda)?);
-        let loader = Loader { ck: &ck, hp: &hp, cuda: &cuda, pad: most + 16 };
+        let loader = Loader { ck: &ck, hp: &hp, cuda: &cuda, pad: most + QUERIES };
         let mut weights = loader.weights()?;
         let embed = ck.bf16("model.llm.embed.weight", &[hp.n_vocab_padded, hp.n_embd])?;
         // A node has whole groups of 64 of each expert's pairs, one at least.
@@ -517,8 +517,8 @@ impl Engine {
         let staged = crate::step::far::gpu_bytes(batch, granule);
         let ring = options
             .ring
-            .or_else(|| (options.ctx > longest).then(|| memory.longest(free.saturating_sub(staged)) + 16))
-            .filter(|&rows| rows < options.ctx + 16);
+            .or_else(|| (options.ctx > longest).then(|| memory.longest(free.saturating_sub(staged)) + QUERIES))
+            .filter(|&rows| rows < options.ctx + QUERIES);
         let ctx = match ring {
             Some(rows) => {
                 let window = rows.saturating_sub(T_MAX.max(batch));
@@ -924,7 +924,7 @@ impl Engine {
     fn grow(&mut self, len: usize) -> Result<()> {
         let most = self.memory.ring().unwrap_or(usize::MAX);
         if let Some(rows) = self.memory.rows()
-            && len + 16 > rows
+            && len + QUERIES > rows
             && rows < most
         {
             self.fit(full_rows(len.max(rows + rows / 4), self.ctx).min(most))?;

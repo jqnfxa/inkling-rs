@@ -34,8 +34,9 @@ mod kernels {
     /// The activations of the pairs in `gu`, in blocks of 8 gates and then their 8 ups, into `a`, 8 a block: as many
     /// blocks as `a` has room for, while `gu` has them. Of `e1 = e^(g scale_g) - 1`, `e2 = e^-g - 1` and `e3 = e^(u
     /// scale_u) - 1`, with `scale_g = 2 / beta` and `scale_u = 2 / lb`, the activation is `product e1 e3 / ((e1 + 2)
-    /// (e2 + 2) (e3 + 2))`, with `product = beta lb`, rounded to BF16. The exponents of e1 and e3 are clamped to -20 to 20, past which
-    /// the tanh is 1 to a float, and that of e2 to -20 to 80, past which the activation is less than the least float.
+    /// (e2 + 2) (e3 + 2))`, with `product = beta lb`, rounded to BF16. The exponents of e1 and e3 are clamped to -20 to
+    /// 20, past which the tanh is 1 to a float, and that of e2 to -20 to 80, past which the activation is less than the
+    /// least float.
     pub extern "sysv64" fn situ(gu: &[f32], a: &mut [f32], scale_g: f32, scale_u: f32, product: f32) {
         let (i, j, end): (gpr, gpr, gpr);
         let (sg, su, pr, e1, e2, e3, n, r, y): (ymm, ymm, ymm, ymm, ymm, ymm, ymm, ymm, ymm);
@@ -91,8 +92,8 @@ mod tests {
     use super::*;
     use crate::tests::floats;
 
-    /// The kernel's activations are `ik_model::numerics`' as the nearest BF16, bit for bit, of gates and ups from -80 to 80, near 0 and of
-    /// the bounds of the clamps.
+    /// The kernel's activations are `ik_model::numerics`' as the nearest BF16, bit for bit, of gates and ups from -80
+    /// to 80, near 0 and of the bounds of the clamps.
     #[test]
     fn the_kernel_is_the_numerics_activation() {
         let (beta, lb) = (4.0, 25.0);

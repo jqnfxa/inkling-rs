@@ -191,21 +191,23 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   add to sums of FP16, twice as fast on the tensor cores as those that add to f32: each row and each token is times a
   power of two that takes its greatest value below 16, and after 12 `mma`s at most a sum goes to one of f32. Of the
   checkpoint's queries' projections, they are 3 times nearer the exact products than `mma`s of BF16, whose inputs are
-  rounded to 8 bits. The other dense products, the attention and the controllers have one order of their sums too, of
-  any count of tokens. Where the nodes hold projections or rows of the vocabulary head, which a GPU of less memory or
-  `--qkv`, `--outputs` and `--head` ask for, their products are the nodes' own, and the logits have other last bits than
-  where the GPU holds them; they are still the same on every route of that engine.
+  rounded to 8 bits. What a tile of 16 keys adds to the attention's output is an `mma`'s sums of FP16 too, and joins the
+  tiles before in f32; the scores, which an exponential takes, are sums of f32. The other dense products and the
+  controllers have one order of their sums too, of any count of tokens. Where the nodes hold projections or rows of the
+  vocabulary head, which a GPU of less memory or `--qkv`, `--outputs` and `--head` ask for, their products are the
+  nodes' own, and the logits have other last bits than where the GPU holds them; they are still the same on every route
+  of that engine.
 - Decode: a token's dense products run on the tensor cores, a block of one warp for each 8 rows, which
   loads the packed codes straight into registers, two steps of 128 values on their way. The memory's bus bounds them: on
   this PC, 8608 rows of 2304 take 40 us where the matrix as it is took 51, and 2304 of 3072 15 where it took 20. Of up
   to 32 tokens, blocks of 8 tokens read the rows once for all of them; of more, the GPU packs a matrix's rows for
-  `gemm` straight from their codes. The controllers' gates and rows are on the tensor cores as well, a layer's three in 10 us of a token. The
-  router runs on the GPU; the experts it picks that the GPU's cache holds run there, by a table of each layer's slots,
-  and the routing is copied to page-locked memory, from which the nodes run the others. The GPU sums the nodes' parts
-  with its own. Of tokens each alone, the blocks of each token's expert of a block of rows run one after another, so
-  that of an expert that tokens share, the first reads the rows from memory and the others from L2. Their attention is
-  two launches: the scores of all their keys, a warp for each tile of 16 positions and kv head, and the softmax over the
-  tiles in turn, the newest first, as a batch's takes them.
+  `gemm` straight from their codes. The controllers' gates and rows are on the tensor cores as well, a layer's three in
+  10 us of a token. The router runs on the GPU; the experts it picks that the GPU's cache holds run there, by a table of
+  each layer's slots, and the routing is copied to page-locked memory, from which the nodes run the others. The GPU sums
+  the nodes' parts with its own. Of tokens each alone, the blocks of each token's expert of a block of rows run one
+  after another, so that of an expert that tokens share, the first reads the rows from memory and the others from L2.
+  Their attention is two launches: the scores of all their keys, a warp for each tile of 16 positions and kv head, and
+  the softmax over the tiles in turn, the newest first, as a batch's takes them.
 - The vocabulary head of a step that wants only each token's most likely, as greedy decoding and the drafter's greedy
   cycles do: where the GPU holds all of the head and room beside it, the engine keeps a sketch of each row, its values
   as whole numbers of 6 bits times a scale of the row's, and a bound of how far the sketch's product of any input is
@@ -246,11 +248,11 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   the engine's pacing of its cycles by their times sets. At temperature 1.0 with `--draft 7`, of three runs, Rust code
   decodes at 143 to 164 t/s, of 2.0 to 2.4 tokens a cycle, and English prose at 170 and 171 of two, of 2.4, where plain
   steps decode 109.
-- Prefill: the attention's projections are kernite-dense's `packed`, attention runs on them by tiles of 16 queries in f16,
-  and the cache's experts on them too, by items of 32 pairs of a token and an expert of one slot: in the experts' own
-  formats, FP4 and FP8, each `mma`'s sum added after it. The nodes take the others grouped by expert, 4, 2 or 1 tokens
-  at once. `packed` lays the rows and the tokens out in panels of 128, in the order the tensor cores read them, which its
-  blocks copy to shared memory whole.
+- Prefill: the attention's projections are kernite-dense's `packed`, attention runs on them by blocks of 32 queries in
+  f16, and the cache's experts on them too, by items of 32 pairs of a token and an expert of one slot: in the experts'
+  own formats, FP4 and FP8, each `mma`'s sum added after it. The nodes take the others grouped by expert, 4, 2 or 1
+  tokens at once. `packed` lays the rows and the tokens out in panels of 128, in the order the tensor cores read them,
+  which its blocks copy to shared memory whole.
 - Streaming: where the GPU's cache cannot hold every expert, the GPU streams those of a batch that the nodes would
   take longer for: the experts with the most tokens, as many as make the longer of the two parts shortest, by the
   bytes of an expert over the speed of a copy measured at load, and a node's time for a group of tokens, which the
@@ -264,16 +266,15 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   MiB free, a 2K prompt reads at 267 t/s, and a 4K one at 267 with a batch of 256; with all its memory, in steps of
   512, an 8K one at 3225, and a 16K one at 3111.
 - Long prompts: a prompt of more than a batch takes equal steps of more tokens, by `--long`, with memory that the cache
-  of experts gives back, each layer's least used experts, and the sliding windows' rings made again for them, each window's
-  positions copied to the rows they go to; as the prompt ends, the cache takes back as many, the most used first, read
-  from the checkpoint as swaps are, and swaps as many more as the steps of a batch would have. A prompt of more than 2
-  such steps, where the GPU holds all of the vocabulary head and streams experts, lends the cache the head's memory too:
-  the nodes hold the head as well, and the GPU copies it back from them beside the last step, whose logits it then works
-  out (16K prompts 4.0% faster, 32K 6.0%, as measured when it came). A larger step gives each expert more tokens, and
-  does the work that does not grow with them fewer times. Equal
-  steps take less memory than a whole one and what is left: 5000 tokens read 1.19 times as fast. On this PC's RTX 5070
-  Ti, a 1K prompt reads at 3740 t/s, a 2K one at 5360, a 4K one at 5970, an 8K one at 6550, a 16K one at 6870 and a
-  32K one at 6510.
+  of experts gives back, each layer's least used experts, and the sliding windows' rings made again for them, each
+  window's positions copied to the rows they go to; as the prompt ends, the cache takes back as many, the most used
+  first, read from the checkpoint as swaps are, and swaps as many more as the steps of a batch would have. A prompt of
+  more than 2 such steps, where the GPU holds all of the vocabulary head and streams experts, lends the cache the head's
+  memory too: the nodes hold the head as well, and the GPU copies it back from them beside the last step, whose logits
+  it then works out (16K prompts 4.0% faster, 32K 6.0%, as measured when it came). A larger step gives each expert more
+  tokens, and does the work that does not grow with them fewer times. Equal steps take less memory than a whole one and
+  what is left: 5000 tokens read 1.19 times as fast. On this PC's RTX 5070 Ti, a 1K prompt reads at 3740 t/s, a 2K one
+  at 5360, a 4K one at 5970, an 8K one at 6550, a 16K one at 6870 and a 32K one at 6510.
 - Long decodings: past 256 tokens decoded after a prompt, the steps take 16 tokens at most, and the cache takes the
   memory of the batch's, read as the long prompt's end reads them, or where the GPU streams experts copied from the
   nodes beside the steps as swaps are, until a prompt of more tokens takes it back. On this PC, the cache holds some 90

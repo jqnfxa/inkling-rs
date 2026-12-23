@@ -38,7 +38,7 @@ use crate::Result;
 use crate::draft::Drafter;
 use crate::engine::SURE;
 use crate::experts::{self, Bank, NONE};
-use crate::shape::{ALONE, CHUNK, EXPERTS, GATES, GROUP, HEAD, HEADS, KV, KV_HEADS, REL, STATES, T_MAX, USED};
+use crate::shape::{ALONE, CHUNK, EXPERTS, GATES, GROUP, HEAD, HEADS, KV, KV_HEADS, QUERIES, REL, STATES, T_MAX, USED};
 use crate::weights::{Dense, Layer, Packed, Rows, SKETCH_COLS, SKETCH_STEP, Sketch, Weights};
 
 pub mod far;
@@ -465,11 +465,11 @@ fn pack_inputs(
     Ok(k.many.pack_tokens(grid, x, to.0, to.1, (values / 8) as u32, rounds, tokens as u32)?)
 }
 
-/// `y = d x` of all rows of the matrix packed `d` and a token `x`, each sum that of a prompt's products of its part, bit
-/// for bit, by [`token`](ik_gpu::packed::kernels), a block for each 8 rows: of `P = 1`, of `x` normed by its rms, `eps`
-/// and the weights `g`. Of `[zx, xs, second, third, zg, gs]`, in floats: `x` has `xs` and `g` `gs`, and rows `second` on
-/// take the input `zx` on in `x` and the weights `zg` on in `g`, and rows `third` on those twice as far; of [`ONE`]
-/// input, both are. On this PC, 8608 rows of 2304 normed took 40.5 us, and 2304 rows of 3072 16.
+/// `y = d x` of all rows of the matrix packed `d` and a token `x`, each sum that of a prompt's products of its part,
+/// bit for bit, by [`token`](ik_gpu::packed::kernels), a block for each 8 rows: of `P = 1`, of `x` normed by its rms,
+/// `eps` and the weights `g`. Of `[zx, xs, second, third, zg, gs]`, in floats: `x` has `xs` and `g` `gs`, and rows
+/// `second` on take the input `zx` on in `x` and the weights `zg` on in `g`, and rows `third` on those twice as far; of
+/// [`ONE`] input, both are. On this PC, 8608 rows of 2304 normed took 40.5 us, and 2304 rows of 3072 16.
 fn packed_token<const P: usize>(
     k: &Kernels,
     d: &Packed,
@@ -496,8 +496,8 @@ fn packed_token<const P: usize>(
 }
 
 /// `y[t] = d x[t]` of rows `at` of the matrix packed `d` and each of `tokens` tokens, as [`packed_token`] has them, by
-/// `tokens`, a block for each 8 rows and 8 tokens: of inputs that [`pack_inputs`] packed, [`FEW`] at most, of which rows
-/// `second` on take those `tokens` on, and rows `third` on those twice as far.
+/// `tokens`, a block for each 8 rows and 8 tokens: of inputs that [`pack_inputs`] packed, [`FEW`] at most, of which
+/// rows `second` on take those `tokens` on, and rows `third` on those twice as far.
 fn packed_tokens(
     k: &Kernels,
     d: &Packed,
@@ -565,10 +565,10 @@ fn packed_rows(
 }
 
 /// The rows of a full-attention slot's caches for a sequence of `len` tokens, of `ctx` at most: the sequence's, and the
-/// 16 positions after it that a batch's last block of queries reads, in whole granules of the GPU's memory, 1024 rows of
-/// 2 KiB, and `ctx + 16` at most.
+/// [`QUERIES`] positions after it that a batch's last block of queries reads, in whole granules of the GPU's memory,
+/// 1024 rows of 2 KiB, and `ctx + QUERIES` at most.
 pub fn full_rows(len: usize, ctx: usize) -> usize {
-    (len + 16).next_multiple_of(1024).min((ctx + 16).next_multiple_of(1024))
+    (len + QUERIES).next_multiple_of(1024).min((ctx + QUERIES).next_multiple_of(1024))
 }
 
 /// The rows of a sliding window's ring of `hp`, of steps of `batch` tokens at most: its window and the tokens of a
@@ -754,8 +754,8 @@ pub struct Memory {
     /// A visit's rows of `[t][n]`, as [`Row`] lays them: the mixes of the attention's inputs, the inputs after their
     /// controllers, the experts' too, and the messages of the pass before, in whose place the q, k and v inputs normed
     /// go once the attention's controllers are done; and in the place of all, the experts' outputs, `y`, BF16, a row
-    /// a pair of a token and an expert. Then the inverses of the rms of the rows that [`mix`] writes, of the messages, the
-    /// attention's inputs, the experts' input and the output, `[9][t]`, as [`Inv`] lays them, which the controllers
+    /// a pair of a token and an expert. Then the inverses of the rms of the rows that [`mix`] writes, of the messages,
+    /// the attention's inputs, the experts' input and the output, `[9][t]`, as [`Inv`] lays them, which the controllers
     /// take; the gates of 3 controllers, `[3][t][64]`, or their 8 sums of tokens each alone, `[3][8][t][64]`.
     ///
     /// The memory that a visit's calls are done with is that of others after: the attention's is the experts', in five
@@ -780,7 +780,8 @@ pub struct Memory {
     /// The queries and relative states clipped; of tokens each alone, the scores of each tile of 16 positions of their
     /// keys, `[tiles][8][R][16]`, of the most `tiles` of a launch, `R` 3 of a token and 24 of more; and the attention's
     /// output, `[t][3072]`, and its projection, `[t][n]`, which the experts' sums take after it, before their short
-    /// convolution, and the output's mix at the end. The experts after have their input mixed, `ffn`, in `q_ffn`, and normed, `xn`, in `att_xn`.
+    /// convolution, and the output's mix at the end. The experts after have their input mixed, `ffn`, in `q_ffn`, and
+    /// normed, `xn`, in `att_xn`.
     q_ffn: Mem<Buffer<f32>>,
     r: Mem<Buffer<f32>>,
     scores: Mem<Buffer<f32>>,
@@ -868,8 +869,8 @@ pub struct Memory {
     /// The tokens' embeddings, which a node's thread writes; what the nodes are given of the experts' input, the
     /// tokens' inputs normed, the experts and their weights; the activations of the nodes' pairs of their picks, each
     /// node's `[picks][its pairs]` after the parts of the nodes before; the nodes' outputs of their picks, each node's
-    /// `[picks][its rows]`, `[nodes][t 8][n / nodes]`, BF16, and the slot of each pick there, `[t][8]`, none where the GPU
-    /// has it; and the logits, `[vocab]`.
+    /// `[picks][its rows]`, `[nodes][t 8][n / nodes]`, BF16, and the slot of each pick there, `[t][8]`, none where the
+    /// GPU has it; and the logits, `[vocab]`.
     embedded: Mem<Common<f32>>,
     xn_host: Mem<Common<f32>>,
     ids_host: Mem<Common<u32>>,
@@ -1015,10 +1016,10 @@ impl Memory {
     ) -> Result<Memory> {
         let n = hp.n_embd;
         let sixteens = |b: usize| b > 0 && b.is_multiple_of(16);
-        if batch > most || !sixteens(batch) || !sixteens(most) || most + 16 > w.pad {
+        if batch > most || !sixteens(batch) || !sixteens(most) || most + QUERIES > w.pad {
             return Err(format!(
                 "batches of {batch} to {most} tokens; the engine takes multiples of 16, {} at most",
-                w.pad - 16
+                w.pad - QUERIES
             )
             .into());
         }
@@ -1050,7 +1051,7 @@ impl Memory {
                     at.push(At::Full(fulls.len()));
                     fulls.push([cache()?, cache()?]);
                     full.push(il);
-                    (full_rows(batch, ctx), ctx + 16)
+                    (full_rows(batch, ctx), ctx + QUERIES)
                 }
             };
             rows_of.push(rows);
@@ -1367,8 +1368,8 @@ impl Memory {
         self.most
     }
 
-    /// The rows of each cache of full attention, where there is one: the sequence it holds, and the 16 positions after
-    /// it, at most.
+    /// The rows of each cache of full attention, where there is one: the sequence it holds, and the [`QUERIES`]
+    /// positions after it, at most.
     pub fn rows(&self) -> Option<usize> {
         self.kv.full_rows()
     }
@@ -1383,7 +1384,7 @@ impl Memory {
             return usize::MAX;
         }
         let rows = (bytes / (KV * size_of::<u16>())).saturating_sub(old) / caches + old;
-        (rows / 1024 * 1024).saturating_sub(16)
+        (rows / 1024 * 1024).saturating_sub(QUERIES)
     }
 
     /// The bytes of the GPU's memory that making the caches of full attention `rows` rows each takes while they are
@@ -2511,7 +2512,7 @@ impl Memory {
                 let (kc, vc) = (kc.part(at.clone())?, vc.part(at)?);
                 let first = pos.first().map_or(0, |&p| p as usize);
                 let merged = u32::from(host.is_some_and(|h| h.before(first + t - 1) > 0));
-                let g = Grid::of([KV_HEADS, t.div_ceil(16), 1], [4, 8, GROUP]);
+                let g = Grid::of([KV_HEADS, t.div_ceil(QUERIES), 1], [4, QUERIES / 2, GROUP]);
                 let [qstride, sinks, gates] = [qrows / 4, sp.start, gp.start / 4];
                 Ok(k.prefill.flash(
                     g,
@@ -3165,8 +3166,8 @@ impl Memory {
     }
 
     /// Controllers `cs` of layer `ip`'s visit, of each of `t` tokens: of their inputs, at `at`, and their messages, into
-    /// the rows of `ins_y` from [`Row::CTL`] on. Their gates are of the input and the message normed, by the inverses of
-    /// their rms, which `mix` wrote. Of tokens `alone` the kernels are others, whose sums are in the same order.
+    /// the rows of `ins_y` from [`Row::CTL`] on. Their gates are of the input and the message normed, by the inverses
+    /// of their rms, which `mix` wrote. Of tokens `alone` the kernels are others, whose sums are in the same order.
     #[allow(clippy::too_many_arguments)]
     fn control<'e>(
         &mut self,

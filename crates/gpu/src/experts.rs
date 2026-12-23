@@ -626,8 +626,8 @@ pub mod kernels {
 
     /// The activation of a pair's gate `g` and up `u` into `a`, as `ik_model::numerics::situ` works it out, bit for
     /// bit: of `e1 = em1(2 g / beta)`, `e2 = em1(-g)` and `e3 = em1(2 u / lb)`, `(e1 e3 beta lb) / ((e1 + 2) (e2 + 2)
-    /// (e3 + 2))`, the exponents of `e1` and `e3` held to -20 to 20 and of `e2` to -20 to 80. `by` has `2 / beta`, `2 / lb`
-    /// and `beta lb`, [`situ_by`], once for all of a thread's.
+    /// (e3 + 2))`, the exponents of `e1` and `e3` held to -20 to 20 and of `e2` to -20 to 80. `by` has `2 / beta`, `2 /
+    /// lb` and `beta lb`, [`situ_by`], once for all of a thread's.
     fn situ(a: f32, g: f32, u: f32, by: [f32; 3]) {
         let (t, e1, e2, e3, d, f): (f32, f32, f32, f32, f32, f32);
         mul.rn.f32(t, by[0], g);
@@ -744,11 +744,12 @@ pub mod kernels {
         }
     }
 
-    /// Each row of `x` `[rows][64 steps]`, of f32 or with `HALF` of BF16, two a word, quantized to NVFP4 as `ik_model::numerics::nvfp4` quantizes it, bit for bit,
-    /// [`quantize_block`]: its global scale `g`, its largest magnitude over 6 times 448, into `gs` `[rows]`, and of
-    /// each step, its codes into `codes` `[rows][steps][4][2]`, words `q` and `q + 4` of its 8 together, as a lane of
-    /// [`step`] takes them, and its 4 scales into a word of `scales` `[rows][steps]`. A block of threads a row,
-    /// `ctaid.x`, `[4][.]`, of whole warps, 1024 at most: thread `(j, s)` has block `j` of step `s`.
+    /// Each row of `x` `[rows][64 steps]`, of f32 or with `HALF` of BF16, two a word, quantized to NVFP4 as
+    /// `ik_model::numerics::nvfp4` quantizes it, bit for bit, [`quantize_block`]: its global scale `g`, its largest
+    /// magnitude over 6 times 448, into `gs` `[rows]`, and of each step, its codes into `codes` `[rows][steps][4][2]`,
+    /// words `q` and `q + 4` of its 8 together, as a lane of [`step`] takes them, and its 4 scales into a word of
+    /// `scales` `[rows][steps]`. A block of threads a row, `ctaid.x`, `[4][.]`, of whole warps, 1024 at most: thread
+    /// `(j, s)` has block `j` of step `s`.
     #[instances(0, 1)]
     pub extern "ptx-kernel" fn quantize_nvfp4<const HALF: usize>(
         x: *const f32,
@@ -869,12 +870,13 @@ pub mod kernels {
         st.global.f32([at], g);
     }
 
-    /// Each row of `x` `[rows][32 steps]`, of f32 or with `HALF` of BF16, two a word, quantized to MXFP8 as `ik_model::numerics::mxfp8` quantizes it, bit for bit:
-    /// of each step its scale `s`, the least of 0 to 254 for which `448 2^(s - 127)` is not below the step's largest
-    /// magnitude, into a word of `scales` `[rows][steps]`, and each value times `2^(127 - s)` as the E4M3 nearest it, 4
-    /// a word, into `codes` `[rows][steps][4][2]`, words `q` and `q + 4` of the step's 8 together, as
-    /// [`quantize_nvfp4`] writes them. A warp a step: the grid is `[rows][.]` and a block `[4][8][.]`, whose warp `w`
-    /// has step `ctaid.y ntid.z + w` of row `ctaid.x`, lane `(i, p)` value `4 p + i`.
+    /// Each row of `x` `[rows][32 steps]`, of f32 or with `HALF` of BF16, two a word, quantized to MXFP8 as
+    /// `ik_model::numerics::mxfp8` quantizes it, bit for bit: of each step its scale `s`, the least of 0 to 254 for
+    /// which `448 2^(s - 127)` is not below the step's largest magnitude, into a word of `scales` `[rows][steps]`, and
+    /// each value times `2^(127 - s)` as the E4M3 nearest it, 4 a word, into `codes` `[rows][steps][4][2]`, words `q`
+    /// and `q + 4` of the step's 8 together, as [`quantize_nvfp4`] writes them. A warp a step: the grid is `[rows][.]`
+    /// and a block `[4][8][.]`, whose warp `w` has step `ctaid.y ntid.z + w` of row `ctaid.x`, lane `(i, p)` value `4 p
+    /// + i`.
     #[instances(0, 1)]
     pub extern "ptx-kernel" fn quantize_mxfp8<const HALF: usize>(
         x: *const f32,
@@ -1313,8 +1315,9 @@ pub mod kernels {
     /// its output by an FMA: row `k` of `y` `[8][half]` of pairs, as [`alone`] writes them, where its expert's slot,
     /// `places[k]` as [`route`] writes it, is below `slots`, else the nodes' slot `picks[k]` of `cpu`,
     /// `[PARTS][most][len]` of pairs of BF16, node `p`'s output of its rows, `len = half / PARTS`; then the sum's short
-    /// convolution with its ring and weights, each `[n][4]`, `n = 2 half`, `(w0 h0 + w1 h1 + w2 h2 + w3 a + a) scale`, added to `x`. The output joins the ring. A thread a
-    /// channel. Where the GPU has each of the 8 experts, the kernel reads none of the host's memory.
+    /// convolution with its ring and weights, each `[n][4]`, `n = 2 half`, `(w0 h0 + w1 h1 + w2 h2 + w3 a + a) scale`,
+    /// added to `x`. The output joins the ring. A thread a channel. Where the GPU has each of the 8 experts, the kernel
+    /// reads none of the host's memory.
     #[instances(1, 2, 4, 8)]
     pub extern "ptx-kernel" fn moe_res<const PARTS: usize>(
         y: *const f32,
@@ -1430,9 +1433,9 @@ pub mod kernels {
 
     /// The experts' outputs of `tokens` tokens each alone, before their short convolution, as [`moe_res`] sums a
     /// token's: of token `ctaid.y` and channel `i`, of each of its 8 picks in their order, from +0, its weight times
-    /// row `k` of its `y` `[tokens][8][half]` of pairs where its expert `ids[k]` has a slot of `table` below `slots`, else its
-    /// slot `picks[k]` of the nodes' `cpu`, `[PARTS][most][len]` of pairs; into row `t` of `a`, `[tokens][2 half]`. `ids`, `wts` and `picks` are
-    /// `[tokens][8]`. A thread a channel, the token along y.
+    /// row `k` of its `y` `[tokens][8][half]` of pairs where its expert `ids[k]` has a slot of `table` below `slots`,
+    /// else its slot `picks[k]` of the nodes' `cpu`, `[PARTS][most][len]` of pairs; into row `t` of `a`, `[tokens][2
+    /// half]`. `ids`, `wts` and `picks` are `[tokens][8]`. A thread a channel, the token along y.
     #[instances(1, 2, 4, 8)]
     pub extern "ptx-kernel" fn moe_rows<const PARTS: usize>(
         y: *const f32,
@@ -1537,8 +1540,9 @@ pub mod kernels {
     /// The experts' outputs of a batch, before their short convolution: of token `ctaid.y` and channels `2 i` and `2 i
     /// + 1`, of each of its 8 picks in their order, from +0, its weight `wts[t][k]` times row `pos[t][k]` of `y`
     /// `[rows][half]` of pairs, as [`batch`] writes them, where the GPU worked it out, its row below `rows`, else its
-    /// slot `picks[t][k]` of the nodes' `cpu`, `[PARTS][most][len]` of pairs of BF16, `len = half / PARTS`; into row `t` of `a`. `wts`, `pos` and `picks` are `[tokens][8]`, `a` `[tokens][2 half]`. A thread a
-    /// word of a row, `i`, the token along y.
+    /// slot `picks[t][k]` of the nodes' `cpu`, `[PARTS][most][len]` of pairs of BF16, `len = half / PARTS`; into row
+    /// `t` of `a`. `wts`, `pos` and `picks` are `[tokens][8]`, `a` `[tokens][2 half]`. A thread a word of a row, `i`,
+    /// the token along y.
     #[instances(1, 2, 4, 8)]
     pub extern "ptx-kernel" fn moe_sum<const PARTS: usize>(
         y: *const f32,

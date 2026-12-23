@@ -326,8 +326,9 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
     /// The node's rows of the outputs of `picks`, each a token's number and an expert's, of all the nodes' activations
     /// of them, `act`, each node's `[slots][its pairs]` from its [`Experts::up`] of `picks`, in the order of their
     /// pairs: each pick's activations, of all its pairs, quantized, times the node's rows of down, as BF16 into `out`
-    /// `[slots][own rows]`, a pick's at its slot of [`Room::slots`], in `room`. It is two launches of `grid`: of each group's
-    /// activations quantized and interleaved, and of the products, of which a thread takes 16 rows of a group at once.
+    /// `[slots][own rows]`, a pick's at its slot of [`Room::slots`], in `room`. It is two launches of `grid`: of each
+    /// group's activations quantized and interleaved, and of the products, of which a thread takes 16 rows of a group
+    /// at once.
     pub fn down(
         &self,
         grid: Grid<'_>,

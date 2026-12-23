@@ -87,8 +87,8 @@ pub fn pack(w: &[u32], k: usize) -> Packed {
 /// Of each row of the BF16 matrix `w` of rows of `k` values, two words that [`token`](kernels) multiplies it by, as
 /// `kernite_dense::packed` packs and multiplies it with the others of its part, of `parts` rows each, one part after
 /// another: the inverse of the power of two that takes its greatest magnitude to 8 or more and below 16, as an f32's
-/// bits; and how many steps of 16 values its sum of FP16 takes before it first goes to the one of f32, as it does each 12
-/// steps after.
+/// bits; and how many steps of 16 values its sum of FP16 takes before it first goes to the one of f32, as it does each
+/// 12 steps after.
 pub fn rows(w: &[u32], k: usize, parts: &[usize]) -> Vec<u32> {
     let mut of = w.chunks_exact(k / 2);
     let mut out = vec![];
@@ -293,8 +293,8 @@ pub mod kernels {
     }
 
     /// What the lane multiplies by of its tile's rows, of `rows`, [`rows`](super::rows)' words: the scale of row `g`,
-    /// whose values it has, `scale`; the inverses of those of rows `2 c` and `2 c + 1`, whose sums it has, `inverse`; and
-    /// how many steps of 16 values their first sum takes, `left`.
+    /// whose values it has, `scale`; the inverses of those of rows `2 c` and `2 c + 1`, whose sums it has, `inverse`;
+    /// and how many steps of 16 values their first sum takes, `left`.
     fn row_words(scale: f32, inverse: [f32; 2], left: u32, rows: u64, tile: u32, g: u32, c: u32) {
         let e: u32;
         let at: u64;
@@ -583,9 +583,9 @@ pub mod kernels {
     /// [4]`, each a tile of rows: the tile `ctaid.x`, the tokens `8 ctaid.y` on, which are the rows `g` of the `mma`s'
     /// first operand, so that lane `c + 4 g` has token g's sums of rows `2 c` and `2 c + 1`. The inputs are as
     /// `kernite_dense::packed`'s `pack_tokens` packs them, 32 at most: the first `words` words of `x`, and the inverses
-    /// of their scales, `inv`; of three inputs, as `token`'s, the tokens' second are `apart` inputs on from their first. A
-    /// lane loads its codes as `token`'s does, and its token's pairs of a step while it multiplies the step before. A lane
-    /// past the tokens loads another's, or none past `x`, and writes none.
+    /// of their scales, `inv`; of three inputs, as `token`'s, the tokens' second are `apart` inputs on from their
+    /// first. A lane loads its codes as `token`'s does, and its token's pairs of a step while it multiplies the step
+    /// before. A lane past the tokens loads another's, or none past `x`, and writes none.
     #[instances(4)]
     pub extern "ptx-kernel" fn tokens<const S: usize>(
         codes: *const u32,
@@ -1031,8 +1031,8 @@ mod tests {
         }
     }
 
-    /// The products of the rows `w` of `k` values and the `tokens` tokens of `x`, `[tokens][rows]`, as a prompt's are, by
-    /// `kernite_dense::packed`.
+    /// The products of the rows `w` of `k` values and the `tokens` tokens of `x`, `[tokens][rows]`, as a prompt's are,
+    /// by `kernite_dense::packed`.
     fn prompt(cuda: &Cuda, d: &many::Kernels, w: &[u32], x: &[f32], k: usize) -> Vec<f32> {
         let (rows, tokens, rounds) = (w.len() / (k / 2), x.len() / k, k.div_ceil(192));
         let (wide, long) = (rows.div_ceil(128), tokens.div_ceil(128));
@@ -1049,8 +1049,8 @@ mod tests {
         y.read().unwrap()
     }
 
-    /// The products of a token of a matrix packed are those of it in a prompt, bit for bit: of tokens each alone, normed
-    /// and not, of three inputs. It runs where a GPU is.
+    /// The products of a token of a matrix packed are those of it in a prompt, bit for bit: of tokens each alone,
+    /// normed and not, of three inputs. It runs where a GPU is.
     #[test]
     fn a_tokens_products_are_those_of_it_in_a_prompt() {
         let Ok(cuda) = Cuda::new() else {
@@ -1133,8 +1133,8 @@ mod tests {
     }
 
     /// The products of 8 tokens a block are those of a prompt, bit for bit, of a count of tokens past whole blocks and
-    /// of three inputs; and each part's panels are those that `pack_rows` packs of the matrix as it was, bit for bit, the
-    /// zeros past its last row and value too. It runs where a GPU is.
+    /// of three inputs; and each part's panels are those that `pack_rows` packs of the matrix as it was, bit for bit,
+    /// the zeros past its last row and value too. It runs where a GPU is.
     #[test]
     fn tokens_products_are_a_prompts_and_the_panels_are_those_of_the_matrix_as_it_was() {
         let Ok(cuda) = Cuda::new() else {
