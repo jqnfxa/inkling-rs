@@ -123,6 +123,10 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   `--no-compact`. `POST /v1/chat/completions/control {"action": "compact", "id": ...}` compacts the thinking now (also
   with automatic compaction off). `timings` leave compaction out of the decode time and report `compactions` and
   `compact_ms`. Summaries are asked for in a system message (`IK_COMPACT_ROLE=user`: a user message).
+- `usage` counts the prompt as the client sent it, though the server goes on from a compacted turn, so a client that
+  compacts its own history by that count, as Pi does past its `contextWindow` less its `reserveTokens` (16384), does so
+  when its history is that long. `timings` count the tokens the engine has. Where `RESERVE` is less than Pi's, 8192 say,
+  Pi compacts first, and the server only an answer that runs on past it.
 - Progress notes, as chat apps show while a model thinks: `reasoning_summary`: `only` (also `auto`, `concise`,
   `detailed`, as in OpenAI's API) sends notes in place of the raw thinking, `inline` between it, `off` (the default;
   server flag `--reasoning-summary`). Every `reasoning_summary_interval` (1024; `--summary-every`) tokens of thinking,
