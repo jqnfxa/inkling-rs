@@ -97,6 +97,8 @@ pub enum Event {
     /// decode_s leaves out the compactions and the notes, which took aside.1 and aside.3
     Done {
         finish: &'static str,
+        /// the prompt's tokens as the client sent it: of a turn compacted before, more than prompt_tokens
+        sent: usize,
         prompt_tokens: usize,
         completion_tokens: usize,
         reused: usize,
@@ -1047,6 +1049,7 @@ pub fn scheduler(eng: &mut dyn Decoder, tok: Arc<Tokenizer>, rx: Receiver<Job>) 
         }
         let _ = job.tx.send(Event::Done {
             finish,
+            sent: total.max(job.prompt.len()),
             prompt_tokens: total,
             completion_tokens: n,
             reused,
@@ -1619,6 +1622,8 @@ fn handle(mut stream: TcpStream, jobs: Sender<Job>, tok: Arc<Tokenizer>, model: 
     }
 }
 
+/// The usage of a reply to a prompt of `p` tokens as the client sent it. A client that compacts its own history, as Pi
+/// does, goes by this count: that of a turn the server compacted would tell it that its history got shorter.
 fn usage(p: usize, c: usize, reused: usize, prefill_s: f64, decode_s: f64, aside: Aside) -> Value {
     let Aside(compactions, compact_s, notes, notes_s) = aside;
     let mut u = json!({
@@ -1750,10 +1755,10 @@ fn stream_body(s: &mut dyn Write, rx: &Receiver<Event>, id: &str, model: &str, c
                 send(s, &c)
             }
             Event::Note(t) => send(s, &with_tick(chunk(id, model, chat, json!({"reasoning_summary": t}), None), &tick)),
-            Event::Done { finish, prompt_tokens, completion_tokens, reused, prefill_s, decode_s, aside } => {
+            Event::Done { finish, sent, prompt_tokens, completion_tokens, reused, prefill_s, decode_s, aside } => {
                 let finish = if ntool > 0 && finish == "stop" { "tool_calls" } else { finish };
                 let mut last = chunk(id, model, chat, json!({}), Some(finish));
-                last["usage"] = usage(prompt_tokens, completion_tokens, reused, prefill_s, decode_s, aside);
+                last["usage"] = usage(sent, completion_tokens, reused, prefill_s, decode_s, aside);
                 last["timings"] = timings(prompt_tokens, completion_tokens, reused, prefill_s, decode_s);
                 let Aside(compactions, compact_s, notes, notes_s) = aside;
                 if compactions > 0 {
@@ -1804,9 +1809,9 @@ fn whole_reply(s: &mut TcpStream, rx: Receiver<Event>, id: &str, model: &str, ch
             Event::Delta(Delta::ToolCall(name, args)) => {
                 tools.push(json!({"id": compact::tool_call_id(id, tools.len()), "type": "function", "function": {"name": name, "arguments": args}}))
             }
-            Event::Done { finish, prompt_tokens, completion_tokens, reused, prefill_s, decode_s, aside } => {
+            Event::Done { finish, sent, prompt_tokens, completion_tokens, reused, prefill_s, decode_s, aside } => {
                 let finish = if !tools.is_empty() && finish == "stop" { "tool_calls" } else { finish };
-                let u = usage(prompt_tokens, completion_tokens, reused, prefill_s, decode_s, aside);
+                let u = usage(sent, completion_tokens, reused, prefill_s, decode_s, aside);
                 let body = if chat {
                     let mut msg = json!({"role": "assistant", "content": content});
                     if !reasoning.is_empty() {
@@ -1843,4 +1848,169 @@ pub fn serve(addr: &str, jobs: Sender<Job>, tok: Arc<Tokenizer>, model: String, 
         std::thread::spawn(move || handle(conn, jobs, tok, model, site));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ik_model::tokenizer::SPLIT;
+
+    /// A model that ends each reply at once.
+    #[derive(Default)]
+    struct Silent {
+        tokens: Vec<u32>,
+        prompt: usize,
+    }
+
+    /// The end of the sampling, the first token of `tokenizer`.
+    const END: u32 = 0;
+
+    impl Silent {
+        fn logits() -> Vec<f32> {
+            (0..300).map(|t| if t == END { 1.0 } else { 0.0 }).collect()
+        }
+    }
+
+    impl Decoder for Silent {
+        fn tokens(&self) -> &[u32] {
+            &self.tokens
+        }
+
+        fn n_ctx(&self) -> usize {
+            16384
+        }
+
+        fn decode(&mut self, token: u32) -> Result<Vec<f32>, Error> {
+            self.tokens.push(token);
+            Ok(Self::logits())
+        }
+
+        fn feed(&mut self, prompt: &[u32], _: &mut dyn FnMut(usize, usize)) -> Result<(Vec<f32>, usize), Error> {
+            let had = self.tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+            (self.tokens, self.prompt) = (prompt.to_vec(), prompt.len());
+            Ok((Self::logits(), had))
+        }
+
+        fn extend(&mut self, tokens: &[u32], _: &mut dyn FnMut(usize)) -> Result<Vec<f32>, Error> {
+            self.tokens.extend(tokens);
+            assert!(self.tokens.len() <= self.n_ctx());
+            Ok(Self::logits())
+        }
+
+        fn snapshot_pos(&self) -> Option<usize> {
+            Some(self.prompt)
+        }
+
+        fn rollback(&mut self, _: usize) -> Result<usize, Error> {
+            self.tokens.truncate(self.prompt);
+            Ok(self.prompt)
+        }
+
+        fn checkpoint(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn back_to_checkpoint(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn reset(&mut self) -> Result<(), Error> {
+            *self = Self::default();
+            Ok(())
+        }
+    }
+
+    /// A tokenizer of the chat's special tokens and the printable ASCII characters, one a token.
+    fn tokenizer() -> Tokenizer {
+        let special = [
+            chat::END_SAMPLING,
+            chat::END_MESSAGE,
+            chat::MESSAGE_USER,
+            chat::MESSAGE_MODEL,
+            chat::MESSAGE_SYSTEM,
+            chat::MESSAGE_TOOL,
+            chat::CONTENT_TEXT,
+            chat::CONTENT_THINKING,
+            chat::CONTENT_TOOL_JSON,
+            chat::CONTENT_XML,
+        ];
+        let added: Vec<Value> =
+            special.iter().enumerate().map(|(i, s)| json!({"id": i, "content": s, "special": true})).collect();
+        // a space and a line's end as the byte-level alphabet writes them
+        let chars = ('!'..='~').chain(['\u{120}', '\u{10a}']);
+        let vocab: serde_json::Map<String, Value> =
+            chars.enumerate().map(|(i, c)| (c.to_string(), json!(special.len() + i))).collect();
+        let t = json!({
+            "normalizer": null,
+            "pre_tokenizer": {"pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": SPLIT}, "behavior": "Isolated"},
+                {"type": "ByteLevel", "use_regex": false, "add_prefix_space": false},
+            ]},
+            "model": {"type": "BPE", "ignore_merges": true, "vocab": vocab, "merges": []},
+            "added_tokens": added,
+        });
+        Tokenizer::from_hf(&t.to_string(), &[END]).unwrap()
+    }
+
+    #[test]
+    fn usage_counts_the_history_that_the_client_sent() {
+        let tok = Arc::new(tokenizer());
+        let mut messages = vec![json!({"role": "user", "content": "Read the files."})];
+        let (jobs, rx) = channel();
+        let mut eng = Silent::default();
+        let replies = std::thread::scope(|s| {
+            let (tok, server) = (
+                &tok,
+                s.spawn({
+                    let tok = tok.clone();
+                    move || scheduler(&mut eng, tok, rx)
+                }),
+            );
+            // an agent's turn: each request has the whole history, a tool's result of 5000 characters longer
+            let replies: Vec<(usize, usize)> = (0..6)
+                .map(|i| {
+                    let call = json!({"id": format!("c{i}"), "type": "function", "function": {"name": "read", "arguments": "{}"}});
+                    messages.push(json!({"role": "assistant", "content": "", "tool_calls": [call]}));
+                    messages.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": "a line\n".repeat(714)}));
+                    let (tx, events) = channel();
+                    let job = Job {
+                        id: format!("chatcmpl-{i}"),
+                        prompt: tok.encode(&chat::render(&messages, None, None).unwrap(), true),
+                        chat: Some(ChatIn { messages: messages.clone(), tools: None, effort: None }),
+                        params: SamplingParams { temperature: 0.0, ..Default::default() },
+                        max_tokens: None,
+                        thinking_budget: None,
+                        stop: vec![],
+                        raw: false,
+                        control: Arc::default(),
+                        compaction: compact::Settings { reserve: 4096, keep: 1000, ..Default::default() },
+                        notes: compact::Notes::default(),
+                        progress: false,
+                        timings: false,
+                        tx,
+                    };
+                    let sent = job.prompt.len();
+                    jobs.send(job).unwrap();
+                    let done = events.iter().find_map(|e| match e {
+                        Event::Done { sent, prompt_tokens, completion_tokens, reused, .. } => {
+                            let u = usage(sent, completion_tokens, reused, 0.0, 0.0, Aside::default());
+                            Some((u["prompt_tokens"].as_u64().unwrap() as usize, prompt_tokens))
+                        }
+                        Event::Error(e) => panic!("{e}"),
+                        _ => None,
+                    });
+                    messages.push(compact::reply_message(&format!("chatcmpl-{i}"), "", &[]));
+                    let (used, fed) = done.unwrap();
+                    assert!(used >= sent, "request {i}: {used} of {sent} tokens");
+                    (used, fed)
+                })
+                .collect();
+            drop(jobs);
+            server.join().unwrap();
+            replies
+        });
+        // the server went on from a turn that it had compacted, and the client's count grew all the same
+        assert!(replies.windows(2).any(|w| w[1].1 < w[0].1), "{replies:?}");
+        assert!(replies.windows(2).all(|w| w[1].0 > w[0].0 + 4000), "{replies:?}");
+    }
 }
