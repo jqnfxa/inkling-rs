@@ -2,34 +2,31 @@
 //! only the memory their launch lends them, and that no thread writes what another reaches; the launch checks what the
 //! proof leaves to it before any thread runs.
 //!
-//! The crate is built for Ampere, `sm_86`, by the feature `ampere`, or for the family of `sm_120` by `blackwell`, the
-//! default: the kernels of a decode step, which wait for memory, are the same for both, and those of the tensor cores
-//! are each GPU's own.
+//! The experts' products are what the tensor cores of `sm_120`'s family give in NVFP4 and MXFP8, which the nodes give
+//! too, bit for bit (`ik_model::numerics`). Built with the feature `ampere`, for the GPUs from `sm_80` on, whose tensor
+//! cores have neither format, the crate's kernels give the same bits by whole numbers, as [`cores`] says.
 
-#[cfg(all(feature = "ampere", feature = "blackwell"))]
-compile_error!("ik-gpu is built for one set of GPUs: the feature `ampere` or `blackwell`, not both");
-#[cfg(not(any(feature = "ampere", feature = "blackwell")))]
-compile_error!("ik-gpu is built for one set of GPUs: the feature `ampere` or `blackwell`");
-
-/// What the family of `sm_120` has, which the kernels read as values known now.
-#[cfg(feature = "blackwell")]
+/// What the tensor cores of the GPUs that the kernels are built for multiply.
+#[cfg(not(feature = "ampere"))]
 #[kernite_macros::consts]
-mod has {
-    /// `cvt` turns two E2M1 codes to two halves at once.
-    pub const FP4_CVT: bool = true;
+pub mod cores {
+    /// Whether they multiply FP4 and FP8 with a scale of each block.
+    pub const SCALED: bool = true;
 }
 
-/// What Ampere has, which the kernels read as values known now.
+/// What the tensor cores of the GPUs that the kernels are built for multiply.
 #[cfg(feature = "ampere")]
 #[kernite_macros::consts]
-mod has {
-    /// `cvt` turns two E2M1 codes to two halves at once.
-    pub const FP4_CVT: bool = false;
+pub mod cores {
+    /// Whether they multiply FP4 and FP8 with a scale of each block.
+    pub const SCALED: bool = false;
 }
 
 pub mod attention;
+pub mod dense;
 pub mod draft;
 pub mod experts;
+pub mod packed;
 pub mod prefill;
 pub mod sample;
 pub mod vector;

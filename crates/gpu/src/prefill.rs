@@ -4,10 +4,9 @@
 #[kernite_macros::kernels]
 pub mod kernels {
     /// Copies the 16 keys of the caches from row `row`, `[cap][8][128]` f16 of `cv16` runs of 16 bytes, of kv head
-    /// `kvh`, to a stage of shared memory, `cp.async`: lane `c + 4 g` of warp `j` copies key `g + 8 h`'s dimensions `8
-    /// (c + 4 q)` on, of V at `v` for warp 0 to V's row `32 (2 q + h) + 8 c + g` from `vput`, and of K at `k` for warp
-    /// 1 to K's row `32 (4 h + q) + 8 c + g` from `kput`. Other warps copy none, and none copies past the cache, nor a
-    /// lane of a block of more than [4][8][3].
+    /// `kvh`, to a stage of shared memory, `cp.async`: lane c of key g copies the key's dimensions `8 (c + 4 q)` on to
+    /// `1024 q` past where it puts them, of V at `v` to `vput` of a warp of `j` 0, and of K at `k` to `kput` of one of
+    /// `j` 1. Others copy none, and none copies past the cache, nor a lane of a block of more than [4][16][3].
     fn copy(k: u64, v: u64, row: u32, c: u32, g: u32, j: u32, kvh: u32, cv16: u32, vput: u32, kput: u32) {
         let (e, u, key): (u32, u32, u32);
         let (at, past, inside): (u64, pred, pred);
@@ -15,7 +14,7 @@ pub mod kernels {
         if past {
             bra(copied);
         }
-        setp.ge.u32(past, g, 8);
+        setp.ge.u32(past, g, 16);
         if past {
             bra(copied);
         }
@@ -23,73 +22,66 @@ pub mod kernels {
         if past {
             bra(copied);
         }
+        add.u32(key, row, g);
+        mad.lo.u32(e, key, 128, c);
+        mad.lo.u32(e, kvh, 16, e);
         setp.ge.u32(past, j, 1);
         if past {
             bra(copy_k);
         }
-        for h in 0..2 {
-            add.u32(key, row, g);
-            add.u32(key, key, (8 * h) as u32);
-            mad.lo.u32(e, key, 128, c);
-            mad.lo.u32(e, kvh, 16, e);
-            for q in 0..4 {
-                add.u32(u, e, (4 * q) as u32);
-                setp.lt.u32(inside, u, cv16);
-                mad.wide.u32(at, u, 16, v);
-                if inside {
-                    cp.r#async.ca.shared.global([vput + (512 * h + 1024 * q) as u32], [at], 16);
-                }
+        for q in 0..4 {
+            add.u32(u, e, (4 * q) as u32);
+            setp.lt.u32(inside, u, cv16);
+            mad.wide.u32(at, u, 16, v);
+            if inside {
+                cp.r#async.ca.shared.global([vput + (1024 * q) as u32], [at], 16);
             }
         }
         bra(copied);
         label(copy_k);
-        for h in 0..2 {
-            add.u32(key, row, g);
-            add.u32(key, key, (8 * h) as u32);
-            mad.lo.u32(e, key, 128, c);
-            mad.lo.u32(e, kvh, 16, e);
-            for q in 0..4 {
-                add.u32(u, e, (4 * q) as u32);
-                setp.lt.u32(inside, u, cv16);
-                mad.wide.u32(at, u, 16, k);
-                if inside {
-                    cp.r#async.ca.shared.global([kput + (2048 * h + 512 * q) as u32], [at], 16);
-                }
+        for q in 0..4 {
+            add.u32(u, e, (4 * q) as u32);
+            setp.lt.u32(inside, u, cv16);
+            mad.wide.u32(at, u, 16, k);
+            if inside {
+                cp.r#async.ca.shared.global([kput + (1024 * q) as u32], [at], 16);
             }
         }
         label(copied);
     }
 
     /// The attention of a batch of `tokens` at positions `pos` on, of the query heads `3 ctaid.x + j` of kv head
-    /// `ctaid.x`, by the softmax of each key's score as it comes, of tiles of 16 queries by 16 keys. A block is 3
-    /// warps, `[4][8][3]`, warp `j = tid.z` of head `3 ctaid.x + j` and lane `c + 4 g` of `c = tid.x` and `g = tid.y`,
-    /// whose 16 queries are tokens `16 ctaid.y + i`, `i < 16`, the rows of `mma`'s tiles: the scores are `Q K^T` of
-    /// each 16 keys, and the output `V^T P^T`, of 8 tiles of 16 dimensions, so that P is the second's operand as the
-    /// first leaves it. Warp 0 copies each 16 keys' V to shared memory and warp 1 their K, 16 bytes at a time,
-    /// `cp.async`, to one of three stages while the warps work on the 32 before, of the others, which they take by
-    /// `ldmatrix`, V transposed: the three heads read each key from global memory once. A tile's keys are in once
-    /// each thread has waited for its copies and the block has met at a barrier, past which each warp is done with the
-    /// stage that the keys two tiles on then go to: a barrier a tile.
+    /// `ctaid.x`, by the softmax of each key's score as it comes, of tiles of 16 queries by 16 keys. A block is 6
+    /// warps, `[4][16][3]`, two of head `3 ctaid.x + j`, `j = tid.z`, and takes 32 tokens, `32 ctaid.y` on: a warp's 16
+    /// queries, the rows of `mma`'s tiles, are tokens `tid.y` and 16 after of them, of lane `c + 4 g` of `c = tid.x`
+    /// and `g = tid.y % 8`. The scores are `Q K^T` of each 16 keys, and the output `V^T P^T`, of 8 tiles of 16
+    /// dimensions, so that P is the second's operand as the first leaves it. A tile's output is an `mma`'s sums of f16
+    /// from +0, twice as many a second as of f32, and joins the f32 of the tiles before, times what their most score
+    /// leaves them: a launch of 4096 tokens after 28672 takes 16.2 ms, where of f32 it took 20.1. The first two warps
+    /// copy each 16 keys' V to shared memory and the next two their K, 16 bytes at a time, `cp.async`, to one of three
+    /// stages while the warps work on the 32 before, of the others, which they take by `ldmatrix`, V transposed: the
+    /// six warps read each key from global memory once. The 8 rows that an `ldmatrix` reads are 128 bytes in a run, a
+    /// row a lane. A tile's keys are in once each thread has waited for its copies and the block has met at a barrier,
+    /// past which each warp is done with the stage that the keys two tiles on then go to: a barrier a tile.
     ///
     /// `q` `[tokens][24][128]` are the queries, `r` `[tokens][24][16]` their relative states, and `qp` `[tokens][4
     /// qstride]` has the sinks at `sinks` and the gates at `4 gates` of each token's floats. The caches `k` and `v`
     /// `[cap][8][128]` are f16, the row of position `p` `cap - 1 - p % cap`, which hold the batch's keys and those
-    /// before. A block reads the keys back from that of its last token, `P = pos + 16 ctaid.y + 15`, to its first
-    /// token's window or to position 0, `cap` at most, from P's row to the cache's end and then from its start: the
-    /// cache holds them, `window + 15` or `P + 1`. `window` is a sliding window's, or `cap` for one of all positions. A
-    /// key at distance `d` from a query, 0 to `window - 1`, scores `scale q . k - sink`, plus `r . proj[pad + d]`,
-    /// `proj` the f16 profiles `[pad + extent][16]` as words, those of dimensions `2i` and `2i + 1` at `2 (i % 4) + i
-    /// / 4`, the first `pad` rows 0, `16 nctaid.y` at least, and 0 past them; the others none, as the keys of the
-    /// positions after the batch's that a block reads. The products of `r` and the profiles are `mma`s of the f16s
-    /// nearest each state's, of the 32 distances of a tile's 16 keys and 16 queries, as near as the queries' and the
-    /// keys' f16s leave the scores. A
-    /// term of score 0 joins each softmax, and where `merged` is 1, the softmax of the keys before each query's window
-    /// that `far` keeps in `held` and `stats`, which a launch of 0 does not read. The output, times the sigmoid of its
-    /// gate, goes to `out` `[tokens][3072]`, dimension `16 m + i` of head `3 ctaid.x + j` at `1024 j + 128 m + 16
-    /// ctaid.x + i`, as `reduce` writes it. Rows past the keys written may be read, so the caches are zeros before.
-    /// Of 168 registers at most, 4 blocks an SM, as many as its shared memory holds: a prefill of 8192 tokens takes 125
-    /// ms of flash, where of the BF16 pairs nearest the states and what was left of them it took 134; of 200 registers,
-    /// before the stages' addresses were constants, 160, and of 224, 3 blocks an SM, 162.
+    /// before. A block reads the keys back from P, the last of the tile of 16 positions of its last token's, to its
+    /// first token's window or to position 0, `cap` at most, from P's row to the cache's end and then from its start,
+    /// 16 a tile: the cache holds them, `window + 46` or `P + 1`, P below `cap`. Its tiles are of the same positions as
+    /// `chain`'s of a token alone, which gives the same output, bit for bit. `window` is a sliding window's, or `cap`
+    /// for one of all positions. A key at distance `d` from a query, 0 to `window - 1`, scores `scale q . k - sink`,
+    /// plus `r . proj[pad + d]`, `proj` the f16 profiles `[pad + extent][16]` as words, those of dimensions `2i` and
+    /// `2i + 1` at `2 (i % 4) + i / 4`, the first `pad` rows 0, `tokens + 15` at least, and 0 past them; the others
+    /// none, as the keys of the positions after the batch's that a block reads. The products of `r` and the profiles
+    /// are `mma`s of the f16s nearest each state's, of the 40 distances of a tile's 16 keys and a warp's queries, as
+    /// near as the queries' and the keys' f16s leave the scores. A term of score 0 joins each softmax, and where
+    /// `merged` is 1, the softmax of the keys before each query's window that `far` keeps in `held` and `stats`, which
+    /// a launch of 0 does not read. The output, times the sigmoid of its gate, goes to `out` `[tokens][3072]`,
+    /// dimension `16 m + i` of head `3 ctaid.x + j` at `1024 j + 128 m + 16 ctaid.x + i`, as `chain` writes it. Rows
+    /// past the keys written may be read, so the caches are zeros before. Of 168 registers at most an SM has room for 2
+    /// blocks, of 192 for one.
     #[maxnreg(168)]
     pub extern "ptx-kernel" fn flash(
         q: *const f32,
@@ -116,30 +108,38 @@ pub mod kernels {
         let (c, g, h, kvh, y, e, total, tmax): (u32, u32, u32, u32, u32, u32, u32, u32);
         let (past, inside): (pred, pred);
         let at: u64;
-        // V's 16 keys of a tile, of each of three stages, as 256 rows of 8 dimensions of a key: lane L has rows `L + 32
-        // u`, of key `L % 8 + 8 (u % 2)` and dimensions `8 (L / 8 + 4 (u / 2))` on.
+        // V's 16 keys of a tile, of each of three stages, as `[16][16]` rows of 8 dimensions of a key, by the 8
+        // dimensions and then the key; and K's, below, the same.
         let (vs0, vs1, vs2): (shared<[u32; 1024], 16>, shared<[u32; 1024], 16>, shared<[u32; 1024], 16>);
-        // K's 16 keys of a tile, of each of three stages, as 256 rows of 8 dimensions of a key, as `ldmatrix` takes
-        // them for the scores' products: lane L has rows `L + 32 (4 nt + cg)`, of key `8 nt + L % 8` and dimensions `8
-        // (4 cg + L / 8)` on.
         let (kt0, kt1, kt2): (shared<[u32; 1024], 16>, shared<[u32; 1024], 16>, shared<[u32; 1024], 16>);
-        // Of each stage, lane `c + 4 g` reads a row of each from `mine` on past the stage's start, and copies key `g +
-        // 8 h`'s dimensions `8 (c + 4 q)` on to a row of each from `put` on past it. The stages are variables of their
-        // own, which kernite tells apart where a copy to one is in flight while the warps read another: each address
-        // is worked out where it is used, of the stage's own, a constant that the load or the copy takes. Of 12
+        // Of each stage, lane `L = c + 4 g` reads key `L % 8`'s row of K of dimensions `8 (L / 8)` on, `kmine` past the
+        // stage's start, and of V those of dimensions `8 (L / 8 % 2)` on and of key 8 more of the upper 16 lanes,
+        // `vmine`; and copies key `tid.y`'s dimensions `8 (c + 4 q)` on, `put` past it. The stages are variables of
+        // their own, which kernite tells apart where a copy to one is in flight while the warps read another: each
+        // address is worked out where it is used, of the stage's own, a constant that the load or the copy takes. Of 12
         // registers that held them, ptxas spilled some, and the warps waited for them at each `ldmatrix`.
-        let (mine, put): (u32, u32);
+        let (row8, kmine, vmine, put): (u32, u32, u32, u32);
         let j: u32;
         let (kp, vp): (u64, u64);
         mov.u64(kp, k);
         mov.u64(vp, v);
         mov.u32(c, tid.x);
-        mov.u32(g, tid.y);
+        mov.u32(row8, tid.y);
+        and.b32(g, row8, 7);
         mov.u32(j, tid.z);
-        mul.lo.u32(mine, g, 64);
-        mad.lo.u32(mine, c, 16, mine);
-        mul.lo.u32(put, g, 16);
-        mad.lo.u32(put, c, 128, put);
+        mad.lo.u32(e, g, 4, c);
+        and.b32(e, e, 7);
+        mul.lo.u32(e, e, 16);
+        shr.u32(h, g, 1);
+        and.b32(h, h, 3);
+        mad.lo.u32(kmine, h, 256, e);
+        and.b32(put, h, 1);
+        mad.lo.u32(vmine, put, 256, e);
+        shr.u32(put, g, 2);
+        and.b32(put, put, 1);
+        mad.lo.u32(vmine, put, 128, vmine);
+        mul.lo.u32(put, row8, 16);
+        mad.lo.u32(put, c, 256, put);
         // Each stage zero: a copy past the cache leaves a row as it was, zero or a key before, which a key of weight 0
         // then reads.
         let zero: u32;
@@ -148,7 +148,7 @@ pub mod kernels {
         if past {
             bra(zeroed);
         }
-        setp.ge.u32(past, g, 8);
+        setp.ge.u32(past, row8, 16);
         if past {
             bra(zeroed);
         }
@@ -172,10 +172,8 @@ pub mod kernels {
                 mov.u32(vat, vs2);
             }
             add.u32(vat, vat, put);
-            for h in 0..2 {
-                for q in 0..4 {
-                    st.shared.v4.b32([vat + (512 * h + 1024 * q) as u32], (zero, zero, zero, zero));
-                }
+            for q in 0..4 {
+                st.shared.v4.b32([vat + (1024 * q) as u32], (zero, zero, zero, zero));
             }
         }
         bra(zeroed);
@@ -191,10 +189,8 @@ pub mod kernels {
                 mov.u32(kat, kt2);
             }
             add.u32(kat, kat, put);
-            for h in 0..2 {
-                for q in 0..4 {
-                    st.shared.v4.b32([kat + (2048 * h + 512 * q) as u32], (zero, zero, zero, zero));
-                }
+            for q in 0..4 {
+                st.shared.v4.b32([kat + (1024 * q) as u32], (zero, zero, zero, zero));
             }
         }
         label(zeroed);
@@ -206,24 +202,35 @@ pub mod kernels {
             ret();
         }
         mad.lo.u32(h, kvh, 3, j);
-        // The queries of rows g and g + 8, `qt[0]` and `qt[1]`, and how far each is before the block's last token.
+        // The queries of rows g and g + 8 of the warp's tiles, `qt[0]` and `qt[1]`, and how far each is before the
+        // block's last token.
         let qt: [u32; 2];
         let off: [f32; 2];
-        shl.b32(qt[0], y, 4);
-        add.u32(qt[0], qt[0], g);
-        add.u32(qt[1], qt[0], 8);
-        shl.b32(tmax, y, 4);
-        add.u32(tmax, tmax, 15);
-        setp.gt.u32(past, tmax, pad);
+        mad.lo.u32(qt[0], y, 32, row8);
+        add.u32(qt[1], qt[0], 16);
+        mad.lo.u32(tmax, y, 32, 31);
+        // The keys are of the block's last token's tile of 16 positions on back, `P = pos + lead` the tile's last:
+        // `lead` is the block's last token's, `tmax`, and the `delta` to the tile's end, as the decode's are.
+        let (lead, delta, newest): (u32, u32, u32);
+        add.u32(newest, pos, tmax);
+        and.b32(e, newest, 15);
+        setp.gt.u32(past, e, 15);
         if past {
             ret();
         }
-        // A key's row of `proj` is its distance from the block's last token, plus the query's token, plus `pk`.
+        sub.u32(delta, 15, e);
+        add.u32(lead, tmax, delta);
+        setp.gt.u32(past, lead, pad);
+        if past {
+            ret();
+        }
+        add.u32(newest, newest, delta);
+        // A key's row of `proj` is its distance from P, plus the query's token, plus `pk`.
         let pk: u32;
-        sub.u32(pk, pad, tmax);
+        sub.u32(pk, pad, lead);
         for w in 0..2 {
             let d: s32;
-            sub.s32(d, tmax, qt[w]);
+            sub.s32(d, lead, qt[w]);
             cvt.rn.f32.s32(off[w], d);
         }
         // The queries, as the first operands of the scores' products: of 8 runs of 16 dimensions, rows g and g + 8,
@@ -270,8 +277,8 @@ pub mod kernels {
             }
         }
         // Their products with the profiles of a tile's distances leave the bias of row g + 8w and distance `8 nt + 2c
-        // + p` at lane `c + 4 g`; key `8 nt + 2c + p` of row g + 8w is at distance `g + 8w + 2c + p + 8 nt`, of lane
-        // `src[p] = (u % 8) / 2 + 4 g` of `u = g + 2c + p`. Of that lane's, it is that of n-tile `nt + w`, one after
+        // + p` at lane `c + 4 g`; key `8 nt + 2c + p` of row g + 8w is at distance `g + 16w + 2c + p + 8 nt`, of lane
+        // `src[p] = (u % 8) / 2 + 4 g` of `u = g + 2c + p`. Of that lane's, it is that of n-tile `nt + 2w`, one after
         // where `carry[p]`, and the second of its pair where `odd[p]`, as the lane works out of its own `c` and `g`.
         let (src, odd, carry): ([u32; 2], [pred; 2], [pred; 2]);
         for p in 0..2 {
@@ -314,12 +321,11 @@ pub mod kernels {
         for i in 0..64 {
             mov.f32(o[i], 0.0);
         }
-        // P's row, `t - 1 - P` for the least multiple `t` of `cap` past P: key `i` back from P is at row `row0 + i`, less
-        // `cap` past the cache's end. The keys go back to the first query's window, `pos + 16 ctaid.y + 1 - window`, or
-        // to position 0, `cap` at most: `ft` of them, as a float.
-        let (row0, newest, kb, cv16, lap, wide, known): (u32, u32, u32, u32, u32, u32, u32);
+        // P's row, `t - 1 - P` for the least multiple `t` of `cap` past P: key `i` back from P is at row `row0 + i`,
+        // less `cap` past the cache's end. The keys go back to the first query's window, `pos + 32 ctaid.y + 1 -
+        // window`, or to position 0, `cap` at most: `ft` of them, as a float.
+        let (row0, kb, cv16, lap, wide, known): (u32, u32, u32, u32, u32, u32);
         let (ft, fo, fw): (f32, f32, f32);
-        add.u32(newest, pos, tmax);
         mov.u32(lap, cap);
         label(lapping);
         setp.gt.u32(past, lap, newest);
@@ -340,8 +346,7 @@ pub mod kernels {
         }
         sub.u32(row0, lap, newest);
         sub.u32(row0, row0, 1);
-        shl.b32(e, y, 4);
-        add.u32(e, e, pos);
+        mad.lo.u32(e, y, 32, pos);
         cvt.rn.f32.u32(fo, e);
         add.rn.f32(fo, fo, 1.0);
         cvt.rn.f32.u32(fw, window);
@@ -353,8 +358,9 @@ pub mod kernels {
         cvt.rn.f32.u32(fw, cap);
         min.f32(ft, ft, fw);
         mul.lo.u32(cv16, cap, 128);
-        // The keys of the first query's window, `15 + window`, and of the positions to P's.
-        add.u32(wide, window, 15);
+        // The keys of the first query's window and more, `window + 46` past its `31 + delta` from P, of tiles of none
+        // where past those; and of the positions to P's.
+        add.u32(wide, window, 46);
         add.u32(known, newest, 1);
         // Two runs of rows: from P's to the cache's end, `ca` of them, keys 0 on; then from its start to P's, keys `ca`
         // on. A run's keys past it are -inf.
@@ -390,7 +396,7 @@ pub mod kernels {
                 }
                 add.u32(vat, vat, put);
                 add.u32(kat, kat, put);
-                copy(kp, vp, frow, c, g, j, kvh, cv16, vat, kat);
+                copy(kp, vp, frow, c, row8, j, kvh, cv16, vat, kat);
                 cp.r#async.commit_group();
             }
             label(each_triple);
@@ -442,20 +448,20 @@ pub mod kernels {
                 }
                 add.u32(vat, vat, put);
                 add.u32(kat, kat, put);
-                copy(kp, vp, frow, c, g, j, kvh, cv16, vat, kat);
+                copy(kp, vp, frow, c, row8, j, kvh, cv16, vat, kat);
                 cp.r#async.commit_group();
                 // The biases of distance d, row `ki + qt + pk` of `proj`: none where the tile's nearest key and query,
-                // its first key and the warp's first query, are further apart than the profiles go, `first + 16 y -
-                // tmax >= extent`, as most are of a long prompt's later batches. Their profiles load before the scores'
-                // products, which they wait for no longer: of the 32 distances from the tile's least, rows `first + 16
-                // y + pk` on, lane `c + 4 g` loads of row `8 nt + g` on dimensions 2c and 2c + 1 and 8 after, `pw[2
-                // nt]` and `pw[2 nt + 1]`.
+                // its first key and the warp's first query, are further apart than the profiles go, `first + 32 y -
+                // lead >= extent`, as most are of a long prompt's later batches. Their profiles load before the scores'
+                // products, which they wait for no longer: of the 40 distances from the warp's least, rows `first + 32
+                // y + tid.y - g + pk` on, lane `c + 4 g` loads of row `8 nt + g` on dimensions 2c and 2c + 1 and 8
+                // after, `pw[2 nt]` and `pw[2 nt + 1]`.
                 let (nearest, far): (u32, pred);
-                mad.lo.u32(nearest, y, 16, first);
-                add.u32(e, extent, tmax);
+                mad.lo.u32(nearest, y, 32, first);
+                add.u32(e, extent, lead);
                 setp.ge.u32(far, nearest, e);
-                let pw: [u32; 8];
-                for i in 0..8 {
+                let pw: [u32; 10];
+                for i in 0..10 {
                     mov.u32(pw[i], 0);
                 }
                 if far {
@@ -464,10 +470,10 @@ pub mod kernels {
                 let (row, near): (u32, pred);
                 mul.lo.u32(total, pad, 4);
                 mad.lo.u32(total, extent, 4, total);
-                add.u32(row, first, g);
-                mad.lo.u32(row, y, 16, row);
+                add.u32(row, first, row8);
+                mad.lo.u32(row, y, 32, row);
                 add.u32(row, row, pk);
-                for nt in 0..4 {
+                for nt in 0..5 {
                     add.u32(e, row, (8 * nt) as u32);
                     mad.lo.u32(e, e, 4, c);
                     setp.lt.u32(near, e, total);
@@ -496,8 +502,8 @@ pub mod kernels {
                     mov.u32(vat, vs2);
                     mov.u32(kat, kt2);
                 }
-                add.u32(vat, vat, mine);
-                add.u32(kat, kat, mine);
+                add.u32(vat, vat, vmine);
+                add.u32(kat, kat, kmine);
                 for nt in 0..2 {
                     for cg in 0..4 {
                         let kf: [f16x2; 4];
@@ -507,7 +513,7 @@ pub mod kernels {
                             .m8n8
                             .x4
                             .shared
-                            .b16((kf[0], kf[1], kf[2], kf[3]), [kat + (512 * (4 * nt + cg)) as u32]);
+                            .b16((kf[0], kf[1], kf[2], kf[3]), [kat + (128 * nt + 1024 * cg) as u32]);
                         for h in 0..2 {
                             let ks = 2 * cg + h;
                             mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32(
@@ -528,11 +534,11 @@ pub mod kernels {
                 if far {
                     bra(biased);
                 }
-                let cb: [f32; 16];
-                for i in 0..16 {
+                let cb: [f32; 20];
+                for i in 0..20 {
                     mov.f32(cb[i], 0.0);
                 }
-                for nt in 0..4 {
+                for nt in 0..5 {
                     let pf: [f16x2; 2];
                     mov.b32(pf[0], pw[2 * nt]);
                     mov.b32(pf[1], pw[2 * nt + 1]);
@@ -547,13 +553,13 @@ pub mod kernels {
                 // says, then the n-tile that its `carry` says.
                 for w in 0..2 {
                     for p in 0..2 {
-                        let cp: [f32; 4];
-                        for n in 0..4 {
+                        let cp: [f32; 5];
+                        for n in 0..5 {
                             selp.f32(cp[n], cb[4 * n + 2 * w + 1], cb[4 * n + 2 * w], odd[p]);
                         }
                         for nt in 0..2 {
                             let offer: f32;
-                            selp.f32(offer, cp[nt + w + 1], cp[nt + w], carry[p]);
+                            selp.f32(offer, cp[nt + 2 * w + 1], cp[nt + 2 * w], carry[p]);
                             shfl.sync.idx.b32(biases[4 * nt + 2 * w + p], offer, src[p], 31, 0xffffffff);
                         }
                     }
@@ -620,13 +626,6 @@ pub mod kernels {
                         shfl.sync.idx.b32(fac[2 * n + p], alpha[n], src, 31, 0xffffffff);
                     }
                 }
-                for mt in 0..8 {
-                    for n in 0..2 {
-                        for i in 0..4 {
-                            mul.rn.f32(o[8 * mt + 4 * n + i], o[8 * mt + 4 * n + i], fac[2 * n + i % 2]);
-                        }
-                    }
-                }
                 // P, as the second operands of the output's products: keys 2c, 2c + 1, and 8 after, of query g of each
                 // row.
                 let pb: [f16x2; 4];
@@ -636,11 +635,10 @@ pub mod kernels {
                     }
                 }
                 // V^T, as the first operand: of tile mt, dimensions g and g + 8 of its 16, of keys 2c, 2c + 1 and 8
-                // after. `ldmatrix` of rows `64 mu` on gives, transposed, matrix m of keys 0 to 7 and dimensions `8 (m
-                // + 4 mu)` on, the rows of lanes `8 m` on; of rows `64 mu + 32` on, of keys 8 to 15: those of tile `2
-                // mu + m / 2`.
-                for mu in 0..4 {
-                    let (lo, hi): ([f16x2; 4], [f16x2; 4]);
+                // after, the four matrices that an `ldmatrix` gives, transposed. The tile's sums, of f16, join the
+                // f32s of the tiles before, times their queries' factors.
+                for mt in 0..8 {
+                    let vt: [f16x2; 4];
                     ldmatrix
                         .sync
                         .aligned
@@ -648,34 +646,26 @@ pub mod kernels {
                         .x4
                         .trans
                         .shared
-                        .b16((lo[0], lo[1], lo[2], lo[3]), [vat + (1024 * mu) as u32]);
-                    ldmatrix
-                        .sync
-                        .aligned
-                        .m8n8
-                        .x4
-                        .trans
-                        .shared
-                        .b16((hi[0], hi[1], hi[2], hi[3]), [vat + (1024 * mu + 512) as u32]);
-                    for z in 0..2 {
-                        let mt = 2 * mu + z;
-                        for n in 0..2 {
-                            mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32(
-                                (
-                                    o[8 * mt + 4 * n],
-                                    o[8 * mt + 4 * n + 1],
-                                    o[8 * mt + 4 * n + 2],
-                                    o[8 * mt + 4 * n + 3],
-                                ),
-                                (lo[2 * z], lo[2 * z + 1], hi[2 * z], hi[2 * z + 1]),
-                                (pb[2 * n], pb[2 * n + 1]),
-                                (
-                                    o[8 * mt + 4 * n],
-                                    o[8 * mt + 4 * n + 1],
-                                    o[8 * mt + 4 * n + 2],
-                                    o[8 * mt + 4 * n + 3],
-                                ),
-                            );
+                        .b16((vt[0], vt[1], vt[2], vt[3]), [vat + (512 * mt) as u32]);
+                    for n in 0..2 {
+                        let ph: [f16x2; 2];
+                        mov.b32(ph[0], 0);
+                        mov.b32(ph[1], 0);
+                        mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16(
+                            (ph[0], ph[1]),
+                            (vt[0], vt[1], vt[2], vt[3]),
+                            (pb[2 * n], pb[2 * n + 1]),
+                            (ph[0], ph[1]),
+                        );
+                        for w in 0..2 {
+                            let half: [f16; 2];
+                            mov.b32((half[0], half[1]), ph[w]);
+                            for p in 0..2 {
+                                let x = 8 * mt + 4 * n + 2 * w + p;
+                                let tile: f32;
+                                cvt.f32.f16(tile, half[p]);
+                                fma.rn.f32(o[x], o[x], fac[2 * n + p], tile);
+                            }
                         }
                     }
                 }
@@ -783,15 +773,12 @@ pub mod kernels {
         // Each times the sigmoid of its gate, 1 / (1 + exp(-x)).
         mul.lo.u32(total, tokens, qstride);
         for n in 0..2 {
-            // Token `16 y + g + 8 n`, as the stores below have it.
-            let t: u32;
-            mov.u32(t, qt[n]);
             for mt in 0..8 {
                 let gv: [f32; 4];
                 for i in 0..4 {
                     mov.f32(gv[i], 0.0);
                 }
-                mad.lo.u32(e, t, qstride, gates);
+                mad.lo.u32(e, qt[n], qstride, gates);
                 mad.lo.u32(e, h, 32, e);
                 add.u32(e, e, (4 * mt) as u32);
                 add.u32(e, e, c);
@@ -824,12 +811,12 @@ pub mod kernels {
         mad.lo.u32(first, first, 4, c);
         mov.u32(e, nctaid.x);
         shl.b32(wx, e, 2);
-        // Tokens `16 ctaid.y + g` and 8 after, of a block of [4][8][3]: rows g and g + 8.
+        // Tokens `32 ctaid.y + tid.y` and 16 after, of a block of [4][16][3]: rows g and g + 8.
         mov.u32(tok, ctaid.y);
         mov.u32(size, ntid.y);
         mul.lo.u32(tok, tok, size);
         shl.b32(tok, tok, 1);
-        add.u32(tok, tok, g);
+        add.u32(tok, tok, row8);
         mov.u32(wy, size);
         mov.u32(nr, 0);
         let off: u32;
@@ -874,17 +861,44 @@ pub mod kernels {
         label(stored);
     }
 
-    /// The partials of a batch of `tokens` at positions `pos` on, of query head `3 ctaid.x + j` of kv head `ctaid.x`,
-    /// of the keys of `blocks` blocks of `k` and `v` `[blocks][8][1024][128]`, f16, each block's kv heads' 128 values
-    /// of each of its rows, a head's after another's, as `keep` writes them, of positions that node `node` of `nodes`
-    /// holds, in blocks of 1024, `nodes` blocks apart: its blocks from block `last` of its down, and each block's
-    /// positions from its last down, so that row `r` is position `1024 ((last - r / 1024) nodes + node) + 1023 - r %
-    /// 1024`. A query at position `p` takes the keys before its window, `p + 1 - window`, and the others none; a key's
-    /// score is `scale q . k - sink`, as `flash`'s of a key past the relative profiles. They join each query's softmax
-    /// in `acc` and `ml`, or start it where `fresh` is 1: the sums of the values weighed, `[tokens][3072]`, as `flash`
-    /// writes its output, and the most score and the sum of the exps, `[3][tokens][32][2]`, of head `3 kvh + j` at `4
-    /// kvh` to `4 kvh + 3` of a token's 32, the same at each. The tiles are `flash`'s, and a block is a warp, `[4][8]`,
-    /// lane `tid.x + 4 tid.y`, whose 16 queries are tokens `8 ctaid.y + i` and `8 (ctaid.y + nctaid.y) + i`, `i < 8`.
+    /// `e^(x - m)` into `p`, of `x - m` under -87 as of -87, as `ik_cpu::far`'s `exps` has it, bit for bit: `n ln 2 + r`,
+    /// `e^r = 1 + r + r^2 q(r)`, and `e^r 2^n`.
+    fn exp(p: f32, x: f32, m: f32) {
+        let (t, n, r, y): (f32, f32, f32, f32);
+        let e: s32;
+        sub.rn.f32(t, x, m);
+        max.f32(t, t, -87.0);
+        mul.rn.f32(n, t, 1.442_695);
+        cvt.rni.f32.f32(n, n);
+        fma.rn.f32(r, n, -0.693_359_4, t);
+        fma.rn.f32(r, n, 2.121_944_4e-4, r);
+        mov.f32(y, 1.987_569_1e-4);
+        for c in [1.398_2e-3f32, 8.333_452e-3, 4.166_579_6e-2, 0.166_666_65, 0.5] {
+            fma.rn.f32(y, y, r, c);
+        }
+        mul.rn.f32(t, r, r);
+        fma.rn.f32(y, y, t, r);
+        cvt.rni.s32.f32(e, n);
+        add.s32(e, e, 127);
+        shl.b32(e, e, 23);
+        mov.b32(n, e);
+        fma.rn.f32(p, y, n, n);
+    }
+
+    /// The softmax of a batch of `tokens` at positions `pos` on, of query head `3 ctaid.x + j`, `j = ctaid.z`, over the
+    /// keys of block `block` of 1024 positions, block `slot` of `k` and `v`, `[slots][8][1024][128]` f16, whose row `r`
+    /// is position `1024 block + 1023 - r`, merged into what `acc` and `ml` have of the blocks before, or into none
+    /// where `fresh` is 1. A query at position `p` takes the keys before its window, to `p - window`, and the others
+    /// none. The block's softmax is `ik_cpu::far`'s, bit for bit, which says the order of each sum, of `q`
+    /// `[tokens][24][128]` and the sinks at `sinks` of each token's `4 qstride` floats of `qp`; and the merge is
+    /// `chain`'s of a node's blocks. `acc` is `[tokens][3072]`, as `flash` writes its output, and `ml` the most score
+    /// and the sum of the exps, `[3][tokens][32][2]`, of head `3 kvh + j` at `4 kvh` to `4 kvh + 3` of a token's 32, the
+    /// same at each.
+    ///
+    /// A warp, of a block's 4, `[4][8][4]`, takes 4 queries, of tokens `16 ctaid.y + tid.z` and 4 on, and 128 rows at a
+    /// time. First lane `c + 4 g`, of `c = tid.x` and `g = tid.y`, takes the products of rows `lane + 32 i`, whose
+    /// weights, once the warp has its most scores, it puts in shared memory. Then it adds up dimensions `16 g + 4 c` to
+    /// 3 past of the values weighed, a row after another, and lane g of the 8 of the sum of the weights of query c.
     pub extern "ptx-kernel" fn far(
         q: *const f32,
         qp: *const f32,
@@ -894,25 +908,25 @@ pub mod kernels {
         ml: *mut f32,
         tokens: u32,
         pos: u32,
-        blocks: u32,
-        last: u32,
-        nodes: u32,
-        node: u32,
+        slot: u32,
+        slots: u32,
+        block: u32,
         window: u32,
         qstride: u32,
         sinks: u32,
-        j: u32,
         fresh: u32,
         scale: f32,
     ) {
-        let (c, g, h, kvh, y, ny, e, total): (u32, u32, u32, u32, u32, u32, u32, u32);
+        // Of each warp, of 128 rows, the weights of its 4 queries, `[4 warps][128][4]`.
+        let weights: shared<[f32; 2048], 16>;
+        let (c, g, u, kvh, j, h, e, total, first, lane, base): (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
         let (past, inside): (pred, pred);
         let at: u64;
         mov.u32(c, tid.x);
         mov.u32(g, tid.y);
+        mov.u32(u, tid.z);
         mov.u32(kvh, ctaid.x);
-        mov.u32(y, ctaid.y);
-        mov.u32(ny, nctaid.y);
+        mov.u32(j, ctaid.z);
         setp.ge.u32(past, kvh, 8);
         if past {
             ret();
@@ -922,383 +936,408 @@ pub mod kernels {
             ret();
         }
         mad.lo.u32(h, kvh, 3, j);
-        // The queries of rows g and g + 8, `qt[0]` and `qt[1]`, and their positions, as floats, which hold them to
-        // 2^24:
-        // as the keys' positions, which are worked out so, as no compare keeps their difference from wrapping.
-        let qt: [u32; 2];
-        let (qpos, flast, fnodes, fnode, fwin): ([f32; 2], f32, f32, f32, f32);
-        shl.b32(qt[0], y, 3);
-        add.u32(qt[0], qt[0], g);
-        add.u32(qt[1], y, ny);
-        shl.b32(qt[1], qt[1], 3);
-        add.u32(qt[1], qt[1], g);
-        for w in 0..2 {
-            let f: f32;
-            cvt.rn.f32.u32(qpos[w], pos);
-            cvt.rn.f32.u32(f, qt[w]);
-            add.rn.f32(qpos[w], qpos[w], f);
-        }
-        cvt.rn.f32.u32(flast, last);
-        cvt.rn.f32.u32(fnodes, nodes);
-        cvt.rn.f32.u32(fnode, node);
+        // The warp's first token; the others are a block's depth on, each.
+        let deep: u32;
+        mov.u32(deep, ntid.z);
+        mov.u32(first, ctaid.y);
+        mul.lo.u32(first, first, deep);
+        shl.b32(first, first, 2);
+        add.u32(first, first, u);
+        mad.lo.u32(lane, g, 4, c);
+        // Each query's sink, and its position, as floats, which hold them to 2^24, as the keys' positions, which are
+        // worked out so, as no compare keeps their difference from wrapping: of the last key it takes, `p - window`.
+        let (sink, last): ([f32; 4], [f32; 4]);
+        let (fpos, fwin): (f32, f32);
+        cvt.rn.f32.u32(fpos, pos);
         cvt.rn.f32.u32(fwin, window);
-        // The queries, as the first operands of the scores' products: of 8 runs of 16 dimensions, rows g and g + 8,
-        // dimensions 2c and 2c + 1, and 8 after.
-        let a: [f16x2; 32];
-        mul.lo.u32(total, tokens, 1536);
-        for s in 0..8 {
-            for w in 0..2 {
-                for half in 0..2 {
-                    let (lo, hi): (f32, f32);
-                    mov.f32(lo, 0.0);
-                    mov.f32(hi, 0.0);
-                    mad.lo.u32(e, qt[w], 24, h);
-                    mul.lo.u32(e, e, 64);
-                    add.u32(e, e, c);
-                    add.u32(e, e, (8 * s + 4 * half) as u32);
-                    setp.lt.u32(inside, e, total);
-                    mad.wide.u32(at, e, 8, q);
-                    if inside {
-                        ld.global.nc.v2.f32((lo, hi), [at]);
-                    }
-                    cvt.rn.f16x2.f32(a[4 * s + 2 * half + w], hi, lo);
-                }
-            }
-        }
-        // The sinks of the two queries.
-        let sink: [f32; 2];
+        sub.rn.f32(fpos, fpos, fwin);
         mul.lo.u32(total, tokens, qstride);
         shl.b32(total, total, 2);
-        for w in 0..2 {
-            mov.f32(sink[w], 0.0);
-            shl.b32(e, qstride, 2);
-            mul.lo.u32(e, e, qt[w]);
+        for t in 0..4 {
+            let f: f32;
+            mov.f32(sink[t], 0.0);
+            mad.lo.u32(e, deep, t as u32, first);
+            cvt.rn.f32.u32(f, e);
+            add.rn.f32(last[t], fpos, f);
+            shl.b32(base, qstride, 2);
+            mul.lo.u32(e, e, base);
             add.u32(e, e, sinks);
             add.u32(e, e, h);
             setp.lt.u32(inside, e, total);
             mad.wide.u32(at, e, 4, qp);
             if inside {
-                ld.global.nc.f32(sink[w], [at]);
+                ld.global.nc.f32(sink[t], [at]);
             }
         }
-        // The softmax of each row: its most score and the lane's part of its sum; and the output's tiles, `o[8 m + 4
-        // n + i]` of dimensions `16 m + g` and `+ 8` and queries `2c` and `2c + 1` of rows `8 n` on.
-        let (m, l): ([f32; 2], [f32; 2]);
-        let o: [f32; 64];
-        for w in 0..2 {
-            mov.f32(m[w], -1.0e30);
-            mov.f32(l[w], 0.0);
+        // The position of the block's row 0.
+        let top: f32;
+        cvt.rn.f32.u32(top, block);
+        fma.rn.f32(top, top, 1024.0, 1023.0);
+        // The softmax of the block: of each query, the most score, and of query c the lane's sum, whole; and the lane's
+        // dimensions of the values weighed.
+        let (m, alpha, o): ([f32; 4], [f32; 4], [f32; 16]);
+        let l: f32;
+        for t in 0..4 {
+            mov.f32(m[t], -1.0e30);
         }
-        for i in 0..64 {
+        for i in 0..16 {
             mov.f32(o[i], 0.0);
         }
-        // The keys, 16 at a time.
-        // Of each block, 16 at a time: key `kb` is row `tw` of block `bi`.
-        let (kb, key, count, ce, cv, bi, tw, base): (u32, u32, u32, u32, u32, u32, u32, u32);
-        mul.lo.u32(count, blocks, 1024);
-        mul.lo.u32(ce, count, 512);
-        shl.b32(cv, ce, 1);
-        mov.u32(kb, 0);
-        mov.u32(bi, 0);
-        label(each_block);
-        setp.ge.u32(past, bi, blocks);
+        mov.f32(l, 0.0);
+        let (chunk, rows, keys, vals, qs): (u32, u32, u32, u32, u32);
+        // Of 8 values each, of K and of the queries, and of 4 of V.
+        mul.lo.u32(keys, slots, 131072);
+        mul.lo.u32(vals, slots, 262144);
+        mul.lo.u32(qs, tokens, 384);
+        // The kv head's rows in `k` and `v`.
+        mad.lo.u32(rows, slot, 8, kvh);
+        shl.b32(rows, rows, 10);
+        mov.u32(chunk, 0);
+        label(each_chunk);
+        setp.ge.u32(past, chunk, 1024);
         if past {
-            bra(keys_done);
+            bra(merged);
         }
-        mov.u32(tw, 0);
-        label(each_tile);
-        setp.ge.u32(past, tw, 1024);
-        if past {
-            bra(block_done);
-        }
-        // The row of the kv head's 128 values of the tile's first key.
-        mad.lo.u32(base, bi, 8, kvh);
-        mad.lo.u32(base, base, 1024, tw);
-        {
-            // The scores of the 16 keys from `kb`: `s[4 nt + 2 w + p]` of row g + 8w and key `kb + 8 nt + 2c + p`.
-            let s: [f32; 8];
-            for i in 0..8 {
-                mov.f32(s[i], 0.0);
+        // The products: `s[4 i + t]` of row `lane + 32 i` and query t, of 2 rows at a time.
+        let s: [f32; 16];
+        for pass in 0..2 {
+            let a: [f32; 64];
+            for i in 0..64 {
+                mov.f32(a[i], 0.0);
             }
-            for nt in 0..2 {
-                let (row, col): (u32, u32);
-                add.u32(row, base, (8 * nt) as u32);
-                add.u32(row, row, g);
-                for ks in 0..8 {
-                    let b: [f16x2; 2];
-                    let pair: [b16; 2];
-                    for half in 0..2 {
-                        cvt.rn.f16x2.f32(b[half], 0.0, 0.0);
-                        add.u32(col, c, (8 * ks + 4 * half) as u32);
-                        mad.lo.u32(e, row, 64, col);
-                        setp.lt.u32(inside, e, ce);
-                        mad.wide.u32(at, e, 4, k);
-                        if inside {
-                            ld.global.nc.v2.b16((pair[0], pair[1]), [at]);
-                            mov.b32(b[half], (pair[0], pair[1]));
+            let d: u32;
+            mov.u32(d, 0);
+            label(each_run);
+            setp.ge.u32(past, d, 16);
+            if past {
+                bra(summed);
+            }
+            {
+                let x: [f32; 32];
+                for t in 0..4 {
+                    for i in 0..8 {
+                        mov.f32(x[8 * t + i], 0.0);
+                    }
+                    mad.lo.u32(e, deep, t as u32, first);
+                    mad.lo.u32(e, e, 24, h);
+                    mad.lo.u32(e, e, 16, d);
+                    setp.lt.u32(inside, e, qs);
+                    mad.wide.u32(at, e, 32, q);
+                    if inside {
+                        ld.global.nc.v4.f32((x[8 * t], x[8 * t + 1], x[8 * t + 2], x[8 * t + 3]), [at]);
+                        ld.global.nc.v4.f32((x[8 * t + 4], x[8 * t + 5], x[8 * t + 6], x[8 * t + 7]), [at + 16]);
+                    }
+                    for i in 0..8 {
+                        mul.rn.f32(x[8 * t + i], x[8 * t + i], scale);
+                    }
+                }
+                for n in 0..2 {
+                    let (kh, kf): ([f16; 8], [f32; 8]);
+                    for i in 0..8 {
+                        mov.b16(kh[i], 0);
+                    }
+                    add.u32(e, rows, chunk);
+                    add.u32(e, e, lane);
+                    add.u32(e, e, (32 * (2 * pass + n)) as u32);
+                    mad.lo.u32(e, e, 16, d);
+                    setp.lt.u32(inside, e, keys);
+                    mad.wide.u32(at, e, 16, k);
+                    if inside {
+                        ld.global.nc.v4.b16((kh[0], kh[1], kh[2], kh[3]), [at]);
+                        ld.global.nc.v4.b16((kh[4], kh[5], kh[6], kh[7]), [at + 8]);
+                    }
+                    for i in 0..8 {
+                        cvt.f32.f16(kf[i], kh[i]);
+                    }
+                    for t in 0..4 {
+                        for i in 0..8 {
+                            let y = 32 * n + 8 * t + i;
+                            fma.rn.f32(a[y], x[8 * t + i], kf[i], a[y]);
                         }
                     }
-                    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32(
-                        (s[4 * nt], s[4 * nt + 1], s[4 * nt + 2], s[4 * nt + 3]),
-                        (a[4 * ks], a[4 * ks + 1], a[4 * ks + 2], a[4 * ks + 3]),
-                        (b[0], b[1]),
-                        (s[4 * nt], s[4 * nt + 1], s[4 * nt + 2], s[4 * nt + 3]),
-                    );
                 }
             }
-            // Each score scaled, less the sink, or -inf where the key is past the rows, or in the query's window: its
-            // position and the window past the query's.
-            for nt in 0..2 {
-                for p in 0..2 {
-                    let (ki, blk, low): (u32, u32, u32);
-                    let (kp, fb, fl): (f32, f32, f32);
-                    let here: pred;
-                    add.u32(ki, kb, (8 * nt + p) as u32);
-                    mad.lo.u32(ki, c, 2, ki);
-                    setp.lt.u32(here, ki, count);
-                    shr.u32(blk, ki, 10);
-                    and.b32(low, ki, 1023);
-                    cvt.rn.f32.u32(fb, blk);
-                    cvt.rn.f32.u32(fl, low);
-                    sub.rn.f32(fb, flast, fb);
-                    fma.rn.f32(fb, fb, fnodes, fnode);
-                    fma.rn.f32(kp, fb, 1024.0, 1023.0);
-                    sub.rn.f32(kp, kp, fl);
-                    add.rn.f32(kp, kp, fwin);
-                    for w in 0..2 {
-                        let x = 4 * nt + 2 * w + p;
-                        let keep: pred;
-                        mul.rn.f32(s[x], s[x], scale);
-                        sub.rn.f32(s[x], s[x], sink[w]);
-                        setp.le.and.f32(keep, kp, qpos[w], here);
-                        selp.f32(s[x], s[x], f32::NEG_INFINITY, keep);
-                    }
-                }
-            }
-            // The rows' most scores, and the factors of what they had.
-            let (alpha, most): ([f32; 2], f32);
-            for w in 0..2 {
-                let t: f32;
-                max.f32(most, s[2 * w], s[2 * w + 1]);
-                max.f32(most, most, s[4 + 2 * w]);
-                max.f32(most, most, s[4 + 2 * w + 1]);
-                for half in [1u32, 2] {
-                    shfl.sync.bfly.b32(t, most, half, 31, 0xffffffff);
-                    max.f32(most, most, t);
-                }
-                max.f32(most, most, m[w]);
-                sub.rn.f32(t, m[w], most);
-                mul.rn.f32(t, t, 1.442_695);
-                ex2.approx.f32(alpha[w], t);
-                mov.f32(m[w], most);
-                mul.rn.f32(l[w], l[w], alpha[w]);
-                for nt in 0..2 {
-                    for p in 0..2 {
-                        let x = 4 * nt + 2 * w + p;
-                        sub.rn.f32(t, s[x], most);
-                        mul.rn.f32(t, t, 1.442_695);
-                        ex2.approx.f32(s[x], t);
-                        add.rn.f32(l[w], l[w], s[x]);
-                    }
-                }
-            }
-            // Each output tile's columns are queries 2c and 2c + 1 of its rows: their factors are lanes 8c and
-            // 8c + 4's.
-            let fac: [f32; 4];
+            add.u32(d, d, 1);
+            bra(each_run);
+            label(summed);
             for n in 0..2 {
-                for p in 0..2 {
-                    let src: u32;
-                    mad.lo.u32(src, c, 8, (4 * p) as u32);
-                    shfl.sync.idx.b32(fac[2 * n + p], alpha[n], src, 31, 0xffffffff);
-                }
-            }
-            for mt in 0..8 {
-                for n in 0..2 {
+                for t in 0..4 {
+                    let (y, z) = (32 * n + 8 * t, 4 * (2 * pass + n) + t);
                     for i in 0..4 {
-                        mul.rn.f32(o[8 * mt + 4 * n + i], o[8 * mt + 4 * n + i], fac[2 * n + i % 2]);
+                        add.rn.f32(a[y + 2 * i], a[y + 2 * i], a[y + 2 * i + 1]);
+                    }
+                    add.rn.f32(a[y], a[y], a[y + 2]);
+                    add.rn.f32(a[y + 4], a[y + 4], a[y + 6]);
+                    add.rn.f32(s[z], a[y], a[y + 4]);
+                }
+            }
+        }
+        // Each less its sink, or -inf where the query does not take the key.
+        {
+            let (r, f): (u32, f32);
+            add.u32(r, chunk, lane);
+            cvt.rn.f32.u32(f, r);
+            sub.rn.f32(f, top, f);
+            for i in 0..4 {
+                let kp: f32;
+                sub.rn.f32(kp, f, (32 * i) as f32);
+                for t in 0..4 {
+                    let keep: pred;
+                    setp.le.f32(keep, kp, last[t]);
+                    sub.rn.f32(s[4 * i + t], s[4 * i + t], sink[t]);
+                    selp.f32(s[4 * i + t], s[4 * i + t], f32::NEG_INFINITY, keep);
+                }
+            }
+        }
+        for t in 0..4 {
+            let (most, got): (f32, f32);
+            mov.f32(most, s[t]);
+            for i in 1..4 {
+                max.f32(most, most, s[4 * i + t]);
+            }
+            for hop in [1u32, 2, 4, 8, 16] {
+                shfl.sync.bfly.b32(got, most, hop, 31, 0xffffffff);
+                max.f32(most, most, got);
+            }
+            max.f32(most, most, m[t]);
+            exp(alpha[t], m[t], most);
+            mov.f32(m[t], most);
+        }
+        // The weights of the lane's rows.
+        {
+            setp.ge.u32(past, c, 4);
+            if past {
+                bra(weighted);
+            }
+            setp.ge.u32(past, g, 8);
+            if past {
+                bra(weighted);
+            }
+            setp.ge.u32(past, u, 4);
+            if past {
+                bra(weighted);
+            }
+            let mine: u32;
+            mov.u32(mine, weights);
+            mad.lo.u32(mine, u, 2048, mine);
+            mad.lo.u32(mine, g, 64, mine);
+            mad.lo.u32(mine, c, 16, mine);
+            for i in 0..4 {
+                let p: [f32; 4];
+                for t in 0..4 {
+                    let taken: pred;
+                    setp.gt.f32(taken, s[4 * i + t], f32::NEG_INFINITY);
+                    exp(p[t], s[4 * i + t], m[t]);
+                    selp.f32(p[t], p[t], 0.0, taken);
+                }
+                st.shared.v4.f32([mine + (512 * i) as u32], (p[0], p[1], p[2], p[3]));
+            }
+            label(weighted);
+        }
+        bar.sync(0);
+        // The sums, of the rows in turn, 8 at a time.
+        {
+            let (mine, z, got, old): (u32, f32, f32, f32);
+            mov.u32(mine, weights);
+            mad.lo.u32(mine, u, 2048, mine);
+            for t in 0..4 {
+                for d in 0..4 {
+                    mul.rn.f32(o[4 * t + d], o[4 * t + d], alpha[t]);
+                }
+            }
+            let (row, held): (u32, u32);
+            mov.u32(row, 0);
+            label(each_row);
+            setp.ge.u32(past, row, 16);
+            if past {
+                bra(weighed);
+            }
+            mad.lo.u32(held, row, 128, mine);
+            for r in 0..8 {
+                let (p, vh, vf): ([f32; 4], [f16; 4], [f32; 4]);
+                ld.shared.v4.f32((p[0], p[1], p[2], p[3]), [held + 16 * r as u32]);
+                for d in 0..4 {
+                    mov.b16(vh[d], 0);
+                }
+                mad.lo.u32(e, row, 8, rows);
+                add.u32(e, e, chunk);
+                add.u32(e, e, r as u32);
+                mad.lo.u32(e, e, 8, g);
+                mad.lo.u32(e, e, 4, c);
+                setp.lt.u32(inside, e, vals);
+                mad.wide.u32(at, e, 8, v);
+                if inside {
+                    ld.global.nc.v4.b16((vh[0], vh[1], vh[2], vh[3]), [at]);
+                }
+                for d in 0..4 {
+                    cvt.f32.f16(vf[d], vh[d]);
+                    for t in 0..4 {
+                        fma.rn.f32(o[4 * t + d], p[t], vf[d], o[4 * t + d]);
                     }
                 }
             }
-            // P, as the second operands of the output's products: keys 2c, 2c + 1, and 8 after, of query g of each row.
-            let pb: [f16x2; 4];
-            for n in 0..2 {
-                for nt in 0..2 {
-                    cvt.rn.f16x2.f32(pb[2 * n + nt], s[4 * nt + 2 * n + 1], s[4 * nt + 2 * n]);
-                }
+            add.u32(row, row, 1);
+            bra(each_row);
+            label(weighed);
+            mov.f32(z, 0.0);
+            mad.lo.u32(e, g, 16, mine);
+            mad.lo.u32(e, c, 4, e);
+            for i in 0..16 {
+                ld.shared.f32(got, [e + 128 * i as u32]);
+                add.rn.f32(z, z, got);
             }
-            // V^T, as the first: dimensions g and g + 8 of each 16, of keys 2c, 2c + 1, and 8 after.
-            let vkey: [u32; 4];
-            for j in 0..4 {
-                add.u32(vkey[j], base, (8 * (j / 2) + j % 2) as u32);
-                mad.lo.u32(vkey[j], c, 2, vkey[j]);
+            for hop in [4u32, 8, 16] {
+                shfl.sync.bfly.b32(got, z, hop, 31, 0xffffffff);
+                add.rn.f32(z, z, got);
             }
-            for mt in 0..8 {
-                let va: [f16x2; 4];
-                for hh in 0..2 {
-                    for kh in 0..2 {
-                        let pair: [f16; 2];
-                        for p in 0..2 {
-                            let (row, col): (u32, u32);
-                            mov.b16(pair[p], 0);
-                            add.u32(col, g, (16 * mt + 8 * hh) as u32);
-                            mov.u32(row, vkey[2 * kh + p]);
-                            mad.lo.u32(e, row, 128, col);
-                            setp.lt.u32(inside, e, cv);
-                            mad.wide.u32(at, e, 2, v);
-                            if inside {
-                                ld.global.nc.b16(pair[p], [at]);
-                            }
-                        }
-                        mov.b32(va[2 * kh + hh], (pair[0], pair[1]));
-                    }
-                }
-                for n in 0..2 {
-                    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32(
-                        (o[8 * mt + 4 * n], o[8 * mt + 4 * n + 1], o[8 * mt + 4 * n + 2], o[8 * mt + 4 * n + 3]),
-                        (va[0], va[1], va[2], va[3]),
-                        (pb[2 * n], pb[2 * n + 1]),
-                        (o[8 * mt + 4 * n], o[8 * mt + 4 * n + 1], o[8 * mt + 4 * n + 2], o[8 * mt + 4 * n + 3]),
-                    );
-                }
+            // Of query c, its factor.
+            mov.f32(old, alpha[0]);
+            for t in 1..4 {
+                let own: pred;
+                setp.eq.u32(own, c, t as u32);
+                selp.f32(old, alpha[t], old, own);
             }
-            add.u32(kb, kb, 16);
-            add.u32(tw, tw, 16);
-            bra(each_tile);
+            mul.rn.f32(l, l, old);
+            add.rn.f32(l, l, z);
         }
-        label(block_done);
-        add.u32(bi, bi, 1);
-        bra(each_block);
-        label(keys_done);
-        // Each row's sum.
-        for w in 0..2 {
-            let t: f32;
-            for half in [1u32, 2] {
-                shfl.sync.bfly.b32(t, l[w], half, 31, 0xffffffff);
-                add.rn.f32(l[w], l[w], t);
-            }
-        }
-        // Lane `c + 4 g` has dimensions g and g + 8 of each tile, `o[.. + 2 hh + p]`, of queries 2c + p. It takes
-        // dimensions 4c + i of query g, of lane `g / 2 + 4 ((4c + i) % 8)`, its `o[.. + 2 hh + g % 2]` with hh = 1
-        // where c >= 2: `outv[32 n + 4 mt + i]`.
-        let outv: [f32; 64];
-        let (src, odd): (u32, u32);
-        let (upper, odd_p): (pred, pred);
-        let parts: [f32; 4];
-        let (lo, hi): (f32, f32);
-        setp.ge.u32(upper, c, 2);
-        and.b32(odd, g, 1);
-        setp.ne.u32(odd_p, odd, 0);
-        for i in 0..4 {
-            shl.b32(src, c, 2);
-            add.u32(src, src, i as u32);
-            and.b32(src, src, 7);
-            shl.b32(src, src, 2);
-            shr.u32(e, g, 1);
-            add.u32(src, src, e);
-            for mt in 0..8 {
-                for n in 0..2 {
-                    for rr in 0..4 {
-                        shfl.sync.idx.b32(parts[rr], o[8 * mt + 4 * n + rr], src, 31, 0xffffffff);
-                    }
-                    selp.f32(lo, parts[1], parts[0], odd_p);
-                    selp.f32(hi, parts[3], parts[2], odd_p);
-                    selp.f32(outv[32 * n + 4 * mt + i], hi, lo, upper);
-                }
-            }
-        }
-        // The two rows' tokens, a grid's height apart, and the 8 quads of each, a grid's width apart, as `flash` writes
-        // them: each joins what `acc` has of its token, and its row's most score and sum what `ml` has, at the quad's
-        // place of the token's 32.
-        let (col, first, wx, wy, nr, mr, tok, size): (u32, u32, u32, u32, u32, u32, u32, u32);
-        let (mn, ln, mo, lo, mm, a, b): (f32, f32, f32, f32, f32, f32, f32);
-        let (old, top): (pred, pred);
-        setp.eq.u32(old, fresh, 0);
-        mov.u32(first, ctaid.x);
-        mov.u32(size, ntid.x);
-        mad.lo.u32(first, first, size, c);
-        mov.u32(e, nctaid.x);
-        mul.lo.u32(wx, size, e);
-        mov.u32(tok, ctaid.y);
-        mov.u32(size, ntid.y);
-        mad.lo.u32(tok, tok, size, g);
-        mul.lo.u32(wy, size, ny);
-        mov.u32(nr, 0);
-        let off: u32;
-        mul.lo.u32(off, j, 256);
-        label(each_token);
-        setp.ge.u32(past, nr, 2);
-        if past {
-            bra(stored);
-        }
-        setp.ge.u32(past, tok, tokens);
-        if past {
-            bra(stored);
-        }
-        setp.eq.u32(top, nr, 0);
-        selp.f32(mn, m[0], m[1], top);
-        selp.f32(ln, l[0], l[1], top);
+        bar.sync(0);
+        add.u32(chunk, chunk, 128);
+        bra(each_chunk);
+        label(merged);
+        // What `ml` has of each query, of lane c of row t; and the merge, of a block that the query takes keys of.
+        let (mo, lo): (f32, f32);
+        let started: pred;
+        let mine: u32;
+        setp.eq.u32(started, fresh, 0);
         mov.f32(mo, -1.0e30);
         mov.f32(lo, 0.0);
-        setp.lt.u32(inside, first, 32);
-        mad.lo.u32(e, j, tokens, tok);
-        shl.b32(e, e, 5);
-        add.u32(e, e, first);
-        mad.wide.u32(at, e, 8, ml);
-        if inside {
+        // Of row `g < 4`, its token g.
+        mad.lo.u32(e, g, deep, first);
+        mad.lo.u32(base, j, tokens, e);
+        mad.lo.u32(base, base, 8, kvh);
+        mad.lo.u32(base, base, 4, c);
+        mad.wide.u32(at, base, 8, ml);
+        mov.u32(mine, e);
+        setp.ge.u32(past, g, 4);
+        if past {
+            bra(had);
+        }
+        setp.ge.u32(past, c, 4);
+        if past {
+            bra(had);
+        }
+        setp.ge.u32(past, u, 4);
+        if past {
+            bra(had);
+        }
+        setp.ge.u32(past, mine, tokens);
+        if past {
+            bra(had);
+        }
+        if started {
             ld.global.v2.f32((mo, lo), [at]);
         }
-        selp.f32(mo, mo, -1.0e30, old);
-        selp.f32(lo, lo, 0.0, old);
-        max.f32(mm, mn, mo);
-        sub.rn.f32(a, mn, mm);
-        mul.rn.f32(a, a, 1.442_695);
-        ex2.approx.f32(a, a);
-        sub.rn.f32(b, mo, mm);
-        mul.rn.f32(b, b, 1.442_695);
-        ex2.approx.f32(b, b);
-        mul.rn.f32(ln, ln, a);
-        fma.rn.f32(ln, lo, b, ln);
-        if inside {
-            st.global.v2.f32([at], (mm, ln));
+        label(had);
+        let (mn, ln, x, y): ([f32; 4], [f32; 4], [f32; 4], [f32; 4]);
+        let some: [pred; 4];
+        for t in 0..4 {
+            let (mh, lh, best, lt): (f32, f32, f32, f32);
+            shfl.sync.idx.b32(mh, mo, 4 * t as u32, 31, 0xffffffff);
+            shfl.sync.idx.b32(lh, lo, 4 * t as u32, 31, 0xffffffff);
+            shfl.sync.idx.b32(lt, l, t as u32, 31, 0xffffffff);
+            setp.ne.f32(some[t], lt, 0.0);
+            max.f32(best, mh, m[t]);
+            sub.rn.f32(x[t], mh, best);
+            mul.rn.f32(x[t], x[t], 1.442_695);
+            ex2.approx.f32(x[t], x[t]);
+            sub.rn.f32(y[t], m[t], best);
+            mul.rn.f32(y[t], y[t], 1.442_695);
+            ex2.approx.f32(y[t], y[t]);
+            mul.rn.f32(ln[t], lh, x[t]);
+            fma.rn.f32(ln[t], lt, y[t], ln[t]);
+            selp.f32(ln[t], ln[t], lh, some[t]);
+            selp.f32(mn[t], best, mh, some[t]);
         }
-        mov.u32(col, first);
-        mov.u32(mr, 0);
-        label(each_quad);
-        setp.ge.u32(past, mr, 8);
+        // The lane's token's most score and sum, `mn[g]` and `ln[g]`.
+        for t in 0..4 {
+            let own: pred;
+            setp.eq.u32(own, g, t as u32);
+            selp.f32(mo, mn[t], mo, own);
+            selp.f32(lo, ln[t], lo, own);
+        }
+        setp.ge.u32(past, g, 4);
         if past {
-            bra(quads_stored);
+            bra(kept);
         }
-        setp.ge.u32(past, col, 256);
+        setp.ge.u32(past, c, 4);
         if past {
-            bra(quads_stored);
+            bra(kept);
         }
-        mad.lo.u32(e, tok, 768, off);
-        add.u32(e, e, col);
+        setp.ge.u32(past, u, 4);
+        if past {
+            bra(kept);
+        }
+        setp.ge.u32(past, mine, tokens);
+        if past {
+            bra(kept);
+        }
+        st.global.v2.f32([at], (mo, lo));
+        label(kept);
+        // The lane's quad of each token: dimensions `16 g + 4 c` on of head j.
+        setp.ge.u32(past, c, 4);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, g, 8);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, u, 4);
+        if past {
+            ret();
+        }
+        let row: u32;
+        mov.u32(row, 0);
+        mov.u32(mine, first);
+        label(each_token);
+        setp.ge.u32(past, row, 4);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, mine, tokens);
+        if past {
+            ret();
+        }
+        let ho: [f32; 4];
+        for d in 0..4 {
+            mov.f32(ho[d], 0.0);
+        }
+        mad.lo.u32(e, mine, 3, j);
+        mad.lo.u32(e, e, 8, g);
+        mad.lo.u32(e, e, 8, kvh);
+        mad.lo.u32(e, e, 4, c);
         mad.wide.u32(at, e, 16, acc);
-        let had: [f32; 4];
-        ld.global.v4.f32((had[0], had[1], had[2], had[3]), [at]);
-        for i in 0..4 {
-            selp.f32(had[i], had[i], 0.0, old);
+        if started {
+            ld.global.v4.f32((ho[0], ho[1], ho[2], ho[3]), [at]);
         }
-        for i in 0..4 {
-            mul.rn.f32(outv[i], outv[i], a);
-            fma.rn.f32(outv[i], had[i], b, outv[i]);
+        for d in 0..4 {
+            let z: f32;
+            mul.rn.f32(z, ho[d], x[0]);
+            fma.rn.f32(z, o[d], y[0], z);
+            selp.f32(ho[d], z, ho[d], some[0]);
         }
-        st.global.v4.f32([at], (outv[0], outv[1], outv[2], outv[3]));
-        for i in 0..28 {
-            mov.f32(outv[i], outv[i + 4]);
+        st.global.v4.f32([at], (ho[0], ho[1], ho[2], ho[3]));
+        for t in 0..3 {
+            mov.f32(x[t], x[t + 1]);
+            mov.f32(y[t], y[t + 1]);
+            mov.pred(some[t], some[t + 1]);
+            for d in 0..4 {
+                mov.f32(o[4 * t + d], o[4 * t + 4 + d]);
+            }
         }
-        add.u32(col, col, wx);
-        add.u32(mr, mr, 1);
-        bra(each_quad);
-        label(quads_stored);
-        for i in 0..32 {
-            mov.f32(outv[i], outv[i + 32]);
-        }
-        add.u32(tok, tok, wy);
-        add.u32(nr, nr, 1);
+        add.u32(mine, mine, deep);
+        add.u32(row, row, 1);
         bra(each_token);
-        label(stored);
     }
 
     /// Copies rows `from` on of `ring` `[rows][1024]`, f16, the K or V of a run of positions in one block, a row each
@@ -1365,28 +1404,17 @@ pub mod kernels {
 
 #[cfg(test)]
 mod tests {
+    use ik_cpu::far::{STATE, partials};
     use kernite_cuda::{Cuda, Grid, f16};
 
     use super::kernels::Kernels;
 
-    /// Rows of 1024 values, a multiple of 1024 of them, as `keep` writes them: of each block, each kv head's 128 values
-    /// of each row, a head's after another's.
-    fn heads(rows: &[u16]) -> Vec<u16> {
-        let mut out = vec![];
-        for b in rows.chunks(1024 * 1024) {
-            for g in 0..8 {
-                (0..1024).for_each(|r| out.extend_from_slice(&b[r * 1024 + g * 128..][..128]));
-            }
-        }
-        out
-    }
-
-    /// `far`'s softmax of each query and head over the positions before its window, of two launches, a block each,
-    /// the first of which starts it: the most score and the sum of the exps of the scores less it, and the values
-    /// weighed so, are an f64 softmax's, to the f16 that the weights are taken in. The queries are 24 tokens, two rows
-    /// of a block, the second short. It runs where a GPU is.
+    /// `far`'s softmax of each block of the positions before each query's window is the nodes' of the token, bit for
+    /// bit: of a block that all queries take whole, of one that ends in the window of some and starts in none's, and of
+    /// one that some take no key of. The queries are 24 tokens, two blocks of the grid's, the second short. It runs
+    /// where a GPU is.
     #[test]
-    fn far_keeps_the_softmax_of_the_positions_before_each_window() {
+    fn far_gives_the_nodes_softmax_of_each_block() {
         let Ok(cuda) = Cuda::new() else {
             eprintln!("no GPU: the kernel is not run");
             return;
@@ -1399,113 +1427,45 @@ mod tests {
             s ^= s << 17;
             (s >> 40) as f32 / (1u64 << 24) as f32 - 0.5
         };
-        let (t, pos, window, scale) = (24usize, 2000usize, 1024usize, 0.3f32);
-        // Positions 0 to 2047: block 1 first, then block 0, each from its last position down.
-        let row = |x: usize| (1 - x / 1024) * 1024 + 1023 - x % 1024;
-        let (keys, values): (Vec<f32>, Vec<f32>) = (0..2048 * 1024).map(|_| (u(), u())).unzip();
-        let halves = |x: &[f32]| x.iter().map(|&x| f16::from_f32(x).to_bits()).collect::<Vec<u16>>();
-        let (kh, vh) = (halves(&keys), halves(&values));
+        let (t, pos, window, scale) = (24usize, 3060usize, 1024usize, 9.0f32);
+        // Blocks 0 to 2, in slots 2 to 0, and the row after them that the nodes' loads may take.
+        let mut halves = || (0..(3 * 1024 + 1) * 1024).map(|_| f16::from_f32(u()).to_bits()).collect::<Vec<u16>>();
+        let (kh, vh) = (halves(), halves());
         let q: Vec<f32> = (0..t * 3072).map(|_| u()).collect();
         let qp: Vec<f32> = (0..t * 32).map(|_| u()).collect();
         let (qg, qpg) = (cuda.upload(&q).unwrap(), cuda.upload(&qp).unwrap());
-        let (mut acc, mut ml) = (cuda.alloc::<f32>(t * 3072).unwrap(), cuda.alloc::<f32>(t * 192).unwrap());
-        for (b, fresh) in [(1, 1), (0, 0)] {
-            let at = (1 - b) * 1024 * 1024..(2 - b) * 1024 * 1024;
-            let (kb, vb) = (cuda.upload(&heads(&kh[at.clone()])).unwrap(), cuda.upload(&heads(&vh[at])).unwrap());
-            for j in 0..3 {
-                let g = Grid::of([8, t.div_ceil(16), 1], [4, 8, 1]);
-                let at = [t, pos, 1, b, 1, 0, window, 8, 0, j, fresh].map(|x| x as u32);
-                k.far(
-                    g, &qg, &qpg, &kb, &vb, &mut acc, &mut ml, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7],
-                    at[8], at[9], at[10], scale,
-                )
-                .unwrap();
-            }
-        }
-        let (acc, ml) = (acc.read().unwrap(), ml.read().unwrap());
-        let value = |x: f32| f64::from(f16::from_f32(x).to_f32());
-        for tt in 0..t {
-            for h in 0..24 {
-                let (kvh, j) = (h / 3, h % 3);
-                let before = pos + tt + 1 - window;
-                let score = |x: usize| {
-                    let key = &keys[row(x) * 1024 + kvh * 128..][..128];
-                    let dot: f64 = (0..128).map(|d| f64::from(q[(tt * 24 + h) * 128 + d]) * value(key[d])).sum();
-                    f64::from(scale) * dot - f64::from(qp[tt * 32 + h])
-                };
-                let scores: Vec<f64> = (0..before).map(score).collect();
-                let most = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let sum: f64 = scores.iter().map(|s| (s - most).exp()).sum();
-                for c in 0..4 {
-                    let pair = ((j * t + tt) * 32 + 4 * kvh + c) * 2;
-                    let (m, l) = (f64::from(ml[pair]), f64::from(ml[pair + 1]));
-                    let lse = (m + l.ln(), most + sum.ln());
-                    assert!((lse.0 - lse.1).abs() < 1e-4, "token {tt} head {h}: {lse:?}");
-                }
-                let l = f64::from(ml[((j * t + tt) * 32 + 4 * kvh) * 2 + 1]);
-                for d in 0..128 {
-                    let want: f64 = (0..before)
-                        .map(|x| (scores[x] - most).exp() * value(values[row(x) * 1024 + kvh * 128 + d]))
-                        .sum::<f64>()
-                        / sum;
-                    let got = f64::from(acc[tt * 3072 + 1024 * j + 128 * (d / 16) + 16 * kvh + d % 16]) / l;
-                    assert!((got - want).abs() < 2e-3, "token {tt} head {h} dimension {d}: {got} for {want}");
-                }
-            }
-        }
-    }
-
-    /// `flash` of a window, which merges `far`'s softmax of the positions before it, gives `flash`'s output of all of
-    /// them, to the f16 that the weights are taken in. The profiles are 0. It runs where a GPU is.
-    #[test]
-    fn flash_of_a_window_and_far_before_it_is_flash_of_all() {
-        let Ok(cuda) = Cuda::new() else {
-            eprintln!("no GPU: the kernel is not run");
-            return;
-        };
-        let k = Kernels::load(&cuda).unwrap();
-        let mut s = 5u64;
-        let mut u = move || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            (s >> 40) as f32 / (1u64 << 24) as f32 - 0.5
-        };
-        let (t, pos, cap, window, scale) = (24usize, 2000usize, 2048usize, 1024usize, 0.3f32);
-        let halves = |n: usize, u: &mut dyn FnMut() -> f32| (0..n).map(|_| f16::from_f32(u()).to_bits()).collect();
-        let (kh, vh): (Vec<u16>, Vec<u16>) = (halves(cap * 1024, &mut u), halves(cap * 1024, &mut u));
-        let (q, r): (Vec<f32>, Vec<f32>) = ((0..t * 3072).map(|_| u()).collect(), vec![0.0; t * 24 * 16]);
-        let qp: Vec<f32> = (0..t * 96).map(|_| u()).collect();
-        let (qg, rg, qpg) = (cuda.upload(&q).unwrap(), cuda.upload(&r).unwrap(), cuda.upload(&qp).unwrap());
-        let (kc, vc) = (cuda.upload(&kh).unwrap(), cuda.upload(&vh).unwrap());
-        let proj = cuda.alloc::<u32>((32 + 1024) * 8).unwrap();
-        // Positions 0 to 1023, the ring's last 1024 rows, as a node's block 0.
-        let (kb, vb) =
-            (cuda.upload(&heads(&kh[1024 * 1024..])).unwrap(), cuda.upload(&heads(&vh[1024 * 1024..])).unwrap());
-        let (mut acc, mut ml) = (cuda.alloc::<f32>(t * 3072).unwrap(), cuda.alloc::<f32>(t * 192).unwrap());
-        let g = Grid::of([8, t.div_ceil(16), 1], [4, 8, 1]);
-        let gf = Grid { threads: [4, 8, 3], ..g };
-        for j in 0..3 {
-            let at = [t, pos, 1, 0, 1, 0, window, 24, 0, j, 1].map(|x| x as u32);
+        let held = 3 * 1024 * 1024;
+        let (kb, vb) = (cuda.upload(&kh[..held]).unwrap(), cuda.upload(&vh[..held]).unwrap());
+        for block in 0..3 {
+            let (mut acc, mut ml) = (cuda.alloc::<f32>(t * 3072).unwrap(), cuda.alloc::<f32>(t * 192).unwrap());
+            let g = Grid::of([8, t.div_ceil(16), 3], [4, 8, 4]);
+            let at = [t, pos, 2 - block, 3, block, window, 8, 0, 1].map(|x| x as u32);
             k.far(
                 g, &qg, &qpg, &kb, &vb, &mut acc, &mut ml, at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7],
-                at[8], at[9], at[10], scale,
+                at[8], scale,
             )
             .unwrap();
+            let (acc, ml) = (acc.read().unwrap(), ml.read().unwrap());
+            for tt in 0..t {
+                let from = ((block + 1) * 1024).saturating_sub(pos + tt + 1 - window);
+                let mut state = vec![0.0; 8 * STATE];
+                let grid = kernite_cpu::Grid::new(1, 1);
+                let (q, sinks) = (&q[tt * 3072..][..3072], &qp[tt * 32..][..24]);
+                partials(grid, q, sinks, scale, [&kh, &vh], &[(2 - block, from.min(1024))], &mut state).unwrap();
+                for (h, state) in (0..24).map(|h| (h, &state[h / 3 * STATE..][..STATE])) {
+                    let (kvh, j) = (h / 3, h % 3);
+                    for c in 0..4 {
+                        let pair = ((j * t + tt) * 32 + 4 * kvh + c) * 2;
+                        let (got, want) = ([ml[pair], ml[pair + 1]], [state[j], state[3 + j]]);
+                        assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "{block} {tt} {h}: {got:?} {want:?}");
+                    }
+                    for d in 0..128 {
+                        let got = acc[tt * 3072 + 1024 * j + 128 * (d / 16) + 16 * kvh + d % 16];
+                        let want = state[6 + 128 * j + d];
+                        assert_eq!(got.to_bits(), want.to_bits(), "block {block} {tt} {h} {d}: {got} for {want}");
+                    }
+                }
+            }
         }
-        let mut outs = vec![];
-        for (window, merged) in [(cap, 0), (window, 1)] {
-            let mut out = cuda.alloc::<f32>(t * 3072).unwrap();
-            let at = [t, pos, cap, window, 1024, 32, 24, 0, 48, merged].map(|x| x as u32);
-            k.flash(
-                gf, &qg, &rg, &qpg, &kc, &vc, &proj, &acc, &ml, &mut out, at[0], at[1], at[2], at[3], at[4], at[5],
-                at[6], at[7], at[8], at[9], scale,
-            )
-            .unwrap();
-            outs.push(out.read().unwrap());
-        }
-        let worst = outs[0].iter().zip(&outs[1]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-        let most = outs[0].iter().map(|a| a.abs()).fold(0.0, f32::max);
-        assert!(worst <= 1e-3 * most, "{worst} apart of {most}");
     }
 }

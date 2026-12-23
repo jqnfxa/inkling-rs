@@ -1,7 +1,10 @@
 //! The model's forward pass in plain Rust, one token at a time, with each weight as an f32: what the engine's kernels
 //! compute, written as plainly as it can be, to test them against. It is the engine before this one's math, which was
 //! checked against the reference code's. It is slow, and the checkpoint's weights take four times their memory in it,
-//! so it runs on small models made up for tests, [`Weights::random`].
+//! so it runs on small models made up for tests, [`Weights::random`]. Where the engine's arithmetic is fixed bit for
+//! bit on all its routes, the reference's is the same: its norms are [`norm`]'s, the products of the router and of the
+//! vocabulary head take their input rounded to BF16, [`Mat::of_bf16`], those of the attention's matrices are
+//! [`numerics::dense`]'s, and the experts [`numerics::expert`]'s.
 //!
 //! A token's step: its embedding, normed; the layers' visits of [`Hp::schedule`], the prelude, three passes of the loop
 //! core and the coda; then the mix of the residual streams by the output query, normed, the unembedding and the soft
@@ -28,6 +31,7 @@ use std::ops::Range;
 
 use crate::config::{Hp, Step};
 use crate::decoder::{self, Decoder, Reuse};
+use crate::numerics::{self, Matrices};
 use crate::vision::{PICTURES, Picture, Pictures, VisionHp, VisionWeights, encode};
 
 /// A matrix of f32, `rows` of `cols`.
@@ -53,14 +57,48 @@ impl Mat {
     pub fn row(&self, r: usize) -> &[f32] {
         &self.w[r * self.cols..(r + 1) * self.cols]
     }
+
+    /// `y = W x` of `x` rounded to the nearest BF16, as training multiplies its activations, and the engine's products
+    /// of the router and of the vocabulary head.
+    pub fn of_bf16(&self, x: &[f32]) -> Vec<f32> {
+        self.times(&x.iter().map(|&v| bf16_round(v)).collect::<Vec<_>>())
+    }
 }
 
-/// An expert: its gate and up rows, interleaved (gate i is row 2i, up i row 2i + 1), and its down rows, each times its
-/// factor.
-#[derive(Clone, Debug)]
-pub struct Expert {
-    pub gate_up: Mat,
-    pub down: Mat,
+/// The products of the matrices of a part and `x`, as [`numerics::dense`] has them: one after another, the rows of each
+/// rounded up to 32, as the engine lays them out.
+fn part<const N: usize>(ws: [&Mat; N], x: &[f32]) -> [Vec<f32>; N] {
+    let rows = ws.iter().map(|w| w.rows.next_multiple_of(32)).sum();
+    let mut first = 0;
+    ws.map(|w| {
+        let y = numerics::dense(&w.w, x, first, rows);
+        first += w.rows.next_multiple_of(32);
+        y
+    })
+}
+
+/// An expert as a checkpoint has it, of which [`numerics::expert`] gives the output: of its gate and up rows, a gate
+/// and then its up of each pair, and of its down rows, the codes, a code a value, and the scales, of NVFP4 one of each
+/// 16 values and each matrix's factor, of MXFP8 one of each 32.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expert {
+    Nvfp4 { gate_up: (Vec<u8>, Vec<u8>, f32), down: (Vec<u8>, Vec<u8>, f32) },
+    Mxfp8 { gate_up: (Vec<u8>, Vec<u8>), down: (Vec<u8>, Vec<u8>) },
+}
+
+impl Expert {
+    /// Its output for a token's row `x`, of `pairs` pairs.
+    pub fn output(&self, x: &[f32], pairs: usize, beta: f32, lb: f32) -> Vec<f32> {
+        let m = match self {
+            Expert::Nvfp4 { gate_up: (gc, gs, gf), down: (dc, ds, df) } => {
+                Matrices::Nvfp4 { gate_up: (gc, gs, *gf), down: (dc, ds, *df) }
+            }
+            Expert::Mxfp8 { gate_up: (gc, gs), down: (dc, ds) } => {
+                Matrices::Mxfp8 { gate_up: (gc, gs), down: (dc, ds) }
+            }
+        };
+        numerics::expert(&m, x, pairs, beta, lb)
+    }
 }
 
 /// The controllers of a layer of the loop: of the q, k and v inputs and of the experts', in that order.
@@ -328,6 +366,34 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).fold(0.0, |s, (a, b)| a.mul_add(*b, s))
 }
 
+/// `x / sqrt(mean(x²) + eps) w` as the engine's norms work it out, bit for bit, of `x` of an even length: the sum of
+/// the squares as [`squares`] adds them, its inverse `1 / sqrt(sum / n + eps)` and each value `x inv`, then times its
+/// weight, each rounded to the nearest.
+pub fn norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+    let inv = 1.0 / (squares(x) / x.len() as f32 + eps).sqrt();
+    x.iter().zip(w).map(|(x, w)| x * inv * w).collect()
+}
+
+/// The sum of the squares of `x`, of an even length, as the engine's norms add them: lane `l` of 32 the squares of
+/// values `64 j + 2 l` and `64 j + 2 l + 1`, j up, by fma from +0; then the lanes' sums, each plus that of the lane
+/// `half` apart, of halves 16 to 1.
+pub fn squares(x: &[f32]) -> f32 {
+    let mut lanes = [0.0f32; 32];
+    for (i, pair) in x.chunks(2).enumerate() {
+        let l = &mut lanes[i % 32];
+        for v in pair {
+            *l = v.mul_add(*v, *l);
+        }
+    }
+    for half in [16, 8, 4, 2, 1] {
+        let before = lanes;
+        for (l, lane) in lanes.iter_mut().enumerate() {
+            *lane = before[l] + before[l ^ half];
+        }
+    }
+    lanes[0]
+}
+
 /// `x / sqrt(mean(x²) + eps)`, times `w` where it is given.
 pub fn rms_norm(x: &[f32], w: Option<&[f32]>, eps: f32) -> Vec<f32> {
     let f = 1.0 / (dot(x, x) / x.len() as f32 + eps).sqrt();
@@ -360,11 +426,6 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-/// The activation of an expert's gate `g` and up `u`.
-pub fn situ(g: f32, u: f32, beta: f32, lb: f32) -> f32 {
-    beta * (g / beta).tanh() * sigmoid(g) * lb * (u / lb).tanh()
-}
-
 /// Rows of `d` values of `x`, each times the same row of the scales `s`, clipped to the norm `thr`, times `post`.
 pub fn clip_rows(x: &[f32], s: &[f32], d: usize, thr: f32, post: f32) -> Vec<f32> {
     let mut y: Vec<f32> = x.iter().zip(s).map(|(x, s)| x * s).collect();
@@ -373,6 +434,11 @@ pub fn clip_rows(x: &[f32], s: &[f32], d: usize, thr: f32, post: f32) -> Vec<f32
         row.iter_mut().for_each(|v| *v *= f);
     }
     y
+}
+
+/// `x` rounded to the nearest BF16, ties to even, as an f32.
+pub fn bf16_round(x: f32) -> f32 {
+    half::bf16::from_f32(x).to_f32()
 }
 
 /// `x` rounded to the nearest f16, as an f32.
@@ -425,7 +491,7 @@ impl Model<'_> {
     /// The logits after `token`, at the end of `seq`, which it joins, and the taps of `targets`, as a drafter has them:
     /// of a visit, its input, the current stream as it starts; of the visits' count, the output normed.
     pub fn tapped(&self, seq: &mut Sequence, token: u32, targets: &[usize]) -> (Vec<f32>, Vec<Vec<f32>>) {
-        let x = rms_norm(self.w.embed.row(token as usize), Some(&self.w.tok_norm), self.hp.eps);
+        let x = norm(self.w.embed.row(token as usize), &self.w.tok_norm, self.hp.eps);
         self.tapped_from(seq, x, targets)
     }
 
@@ -456,12 +522,12 @@ impl Model<'_> {
         }
         let mut states: Vec<&[f32]> = s.blocks.iter().map(Vec::as_slice).collect();
         states.push(&s.x);
-        let out = rms_norm(&mix(&states, &w.out_q), Some(&w.out_norm), hp.eps);
+        let out = norm(&mix(&states, &w.out_q), &w.out_norm, hp.eps);
         for (tap, _) in taps.iter_mut().zip(targets).filter(|&(_, &t)| t == schedule.len()) {
             tap.clone_from(&out);
         }
         seq.pos += 1;
-        (w.unembed.times(&out).into_iter().map(|l| hp.softcap * (l / hp.softcap).tanh()).collect(), taps)
+        (w.unembed.of_bf16(&out).into_iter().map(|l| hp.softcap * (l / hp.softcap).tanh()).collect(), taps)
     }
 
     /// The controller `c` of a visit of the loop: `cur` mixed with `msg` by the gates of the down product of both,
@@ -505,17 +571,23 @@ impl Model<'_> {
             ins = (0..3).map(|c| self.control(lp, c, &ins[if swa { 0 } else { c }], &msgs[MSG[c]])).collect();
         }
         let nin = if swa && lp.is_none() { 1 } else { 3 };
-        let normed: Vec<Vec<f32>> = (0..nin)
-            .map(|j| rms_norm(&ins[j.min(ins.len() - 1)], Some(&l.in_norms[if swa { 0 } else { j }]), hp.eps))
-            .collect();
+        let normed: Vec<Vec<f32>> =
+            (0..nin).map(|j| norm(&ins[j.min(ins.len() - 1)], &l.in_norms[if swa { 0 } else { j }], hp.eps)).collect();
         let (xq, xk, xv) = (&normed[0], &normed[1.min(nin - 1)], &normed[2.min(nin - 1)]);
         // K and V of the token, into the cache.
         let slot = &mut seq.slots[st.il];
         let cscale = 1.0 / ((if swa { 1 } else { 2 } * hp.n_conv + 1) as f32).sqrt();
-        let taps = l.taps.as_ref().map(|[tk, tv]| (tk.times(xk), tv.times(xv)));
-        let k = slot.k.conv(&l.wk.times(xk), &l.k_conv, taps.as_ref().map(|t| (t.0.as_slice(), dim)), cscale);
-        let mut v = slot.v.conv(&l.wv.times(xv), &l.v_conv, taps.as_ref().map(|t| (t.1.as_slice(), dim)), cscale);
-        let mut k = k;
+        let of = |w: &Mat, taps: Option<&Mat>, x: &[f32]| match taps {
+            Some(taps) => {
+                let [y, taps] = part([w, taps], x);
+                (y, Some(taps))
+            }
+            None => (part([w], x).concat(), None),
+        };
+        let [tk, tv] = [0, 1].map(|j| l.taps.as_ref().map(|t| &t[j]));
+        let ((yk, tk), (yv, tv)) = (of(&l.wk, tk, xk), of(&l.wv, tv, xv));
+        let mut k = slot.k.conv(&yk, &l.k_conv, tk.as_deref().map(|t| (t, dim)), cscale);
+        let mut v = slot.v.conv(&yv, &l.v_conv, tv.as_deref().map(|t| (t, dim)), cscale);
         for (kh, vh) in k.chunks_exact_mut(dim).zip(v.chunks_exact_mut(dim)) {
             let f = (hp.qk_clip / (dot(kh, kh).sqrt() + 1e-6)).clamp(0.0, 1.0);
             kh.iter_mut().for_each(|x| *x = f16_round(*x * f));
@@ -527,10 +599,9 @@ impl Model<'_> {
         slot.values.push(v);
         // The queries, the relative states and the sinks.
         let post = if swa { 1.0 } else { hp.tau(pos) };
-        let q = clip_rows(&l.wq.times(xq), &l.q_clip, dim, hp.qk_clip, post);
-        let r = clip_rows(&l.wr.times(xq), &l.rel_clip, hp.n_rel, hp.rel_clip, post);
-        let sink = l.sink.times(xq);
-        let gate = l.gate.times(xq);
+        let [q, gate, r, sink] = part([&l.wq, &l.gate, &l.wr, &l.sink], xq);
+        let q = clip_rows(&q, &l.q_clip, dim, hp.qk_clip, post);
+        let r = clip_rows(&r, &l.rel_clip, hp.n_rel, hp.rel_clip, post);
         // Attention.
         let (extent, window) = if swa { (hp.n_swa, hp.n_swa) } else { (hp.rel_extent, usize::MAX) };
         let scale = 1.0 / (dim as f32).sqrt();
@@ -560,7 +631,7 @@ impl Model<'_> {
         }
         let gated: Vec<f32> = att.iter().zip(&gate).map(|(a, g)| a * sigmoid(*g)).collect();
         let pscale = 1.0 / ((hp.n_conv + 1) as f32).sqrt();
-        let a = slot.post.conv(&l.wo.times(&gated), &l.post_conv, None, pscale);
+        let a = slot.post.conv(&part([&l.wo], &gated).concat(), &l.post_conv, None, pscale);
         if starts {
             s.blocks.push(input);
             s.x = a;
@@ -574,14 +645,12 @@ impl Model<'_> {
         if let Some(lp) = lp {
             m = self.control(lp, 3, &m, &msgs[MSG[3]]);
         }
-        let xn = rms_norm(&m, Some(&l.ffn_norm), hp.eps);
-        let (ids, wts) = route(&l.router.times(&xn), &l.router_bias, hp.w_scale);
+        let xn = norm(&m, &l.ffn_norm, hp.eps);
+        let (ids, wts) = route(&l.router.of_bf16(&xn), &l.router_bias, hp.w_scale);
         let mut out = vec![0.0; n];
         for (&e, &wt) in ids.iter().zip(&wts) {
-            let ex = &l.experts[e as usize];
-            let gu = ex.gate_up.times(&xn);
-            let act: Vec<f32> = gu.as_chunks().0.iter().map(|&[g, u]| situ(g, u, hp.situ_beta, hp.situ_lb)).collect();
-            for (o, y) in out.iter_mut().zip(ex.down.times(&act)) {
+            let y = l.experts[e as usize].output(&xn, hp.n_ff_exp, hp.situ_beta, hp.situ_lb);
+            for (o, y) in out.iter_mut().zip(y) {
                 *o = wt.mul_add(y, *o);
             }
         }
@@ -617,6 +686,14 @@ impl Numbers {
     pub fn mat(&mut self, rows: usize, cols: usize) -> Mat {
         let a = 1.0 / (cols as f32).sqrt();
         Mat::new(rows, cols, self.floats(rows * cols, a))
+    }
+
+    /// An NVFP4 matrix of `rows` of `k` values, each about `1 / sqrt(k)`, its rows about 1 long: its codes, a code a
+    /// value, its scales, from 0.5 to 1.875, and its factor.
+    pub fn nvfp4(&mut self, rows: usize, k: usize) -> (Vec<u8>, Vec<u8>, f32) {
+        let codes = (0..rows * k).map(|_| self.word() as u8 & 15).collect();
+        let scales = (0..rows * k / 16).map(|_| 0x30 + (self.word() % 16) as u8).collect();
+        (codes, scales, 0.25 / (k as f32).sqrt() * (1.0 + self.float(0.25)))
     }
 }
 
@@ -657,7 +734,7 @@ impl Weights {
                     rel_clip: ones(&mut r, hp.n_head * hp.n_rel),
                     rel_proj: r.floats(hp.n_rel * extent, 0.5),
                     experts: (0..hp.n_expert)
-                        .map(|_| Expert { gate_up: r.mat(2 * hp.n_ff_exp, n), down: r.mat(n, hp.n_ff_exp) })
+                        .map(|_| Expert::Nvfp4 { gate_up: r.nvfp4(2 * hp.n_ff_exp, n), down: r.nvfp4(n, hp.n_ff_exp) })
                         .collect(),
                     lp: core.contains(&i).then(|| LoopWeights {
                         down: std::array::from_fn(|_| r.mat(hp.gate_rank, 2 * n)),

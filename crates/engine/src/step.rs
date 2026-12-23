@@ -24,9 +24,10 @@ use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use ik_cpu::{Experts, Format, Matrix, Room, order};
+use ik_cpu::{Experts, Format, Matrix, Room};
+use ik_gpu::packed::{STEP, TILE};
 use ik_model::config::Hp;
 use ik_model::vision::{PICTURES, Pictures};
 use kernite_cuda::{Buffer, Cuda, Grid, Memory as Reads, MemoryMut as Writes, Part, Plain};
@@ -37,10 +38,8 @@ use crate::Result;
 use crate::draft::Drafter;
 use crate::engine::SURE;
 use crate::experts::{self, Bank, NONE};
-use crate::shape::{
-    ALONE, CHUNK, EXPERT_ROWS, EXPERTS, GATES, GROUP, HEAD, HEADS, KV, KV_HEADS, REL, STATES, T_MAX, USED,
-};
-use crate::weights::{Dense, Layer, Rows, SKETCH_COLS, SKETCH_STEP, Sketch, Weights};
+use crate::shape::{ALONE, CHUNK, EXPERTS, GATES, GROUP, HEAD, HEADS, KV, KV_HEADS, QUERIES, REL, STATES, T_MAX, USED};
+use crate::weights::{Dense, Layer, Packed, Rows, SKETCH_COLS, SKETCH_STEP, Sketch, Weights};
 
 pub mod far;
 pub mod stream;
@@ -52,13 +51,15 @@ pub struct Kernels {
     pub vector: ik_gpu::vector::kernels::Kernels,
     pub attention: ik_gpu::attention::kernels::Kernels,
     pub dense: kernite_dense::kernels::Kernels,
+    pub products: ik_gpu::dense::kernels::Kernels,
+    pub packed: ik_gpu::packed::kernels::Kernels,
+    /// A prompt's products by the matrices that `packed` has, of the same bits.
+    pub many: kernite_dense::packed::kernels::Kernels,
     pub experts: ik_gpu::experts::kernels::Kernels,
     pub prefill: ik_gpu::prefill::kernels::Kernels,
     pub draft: ik_gpu::draft::kernels::Kernels,
     pub vision: ik_gpu::vision::kernels::Kernels,
     pub sample: ik_gpu::sample::kernels::Kernels,
-    /// The GPU's SMs.
-    pub sms: usize,
 }
 
 impl Kernels {
@@ -67,12 +68,14 @@ impl Kernels {
             vector: ik_gpu::vector::kernels::Kernels::load(cuda)?,
             attention: ik_gpu::attention::kernels::Kernels::load(cuda)?,
             dense: kernite_dense::kernels::Kernels::load(cuda)?,
+            products: ik_gpu::dense::kernels::Kernels::load(cuda)?,
+            packed: ik_gpu::packed::kernels::Kernels::load(cuda)?,
+            many: kernite_dense::packed::kernels::Kernels::load(cuda)?,
             experts: ik_gpu::experts::kernels::Kernels::load(cuda)?,
             prefill: ik_gpu::prefill::kernels::Kernels::load(cuda)?,
             draft: ik_gpu::draft::kernels::Kernels::load(cuda)?,
             vision: ik_gpu::vision::kernels::Kernels::load(cuda)?,
             sample: ik_gpu::sample::kernels::Kernels::load(cuda)?,
-            sms: cuda.multiprocessors() as usize,
         })
     }
 }
@@ -89,8 +92,8 @@ pub struct Given {
     pub cached: Vec<RefCell<experts::Cached>>,
     /// Each layer's experts at each node.
     pub at_nodes: Vec<Vec<Arc<Experts<Near<u8>>>>>,
-    /// The rows of the vocabulary head that the nodes hold, a part at each: those past the GPU's, or all of them, where
-    /// the GPU lends its own to a long prompt's steps; none else. A step's nodes multiply the rows past the GPU's.
+    /// The rows of the vocabulary head past the GPU's, a part at each node, whose threads multiply them; none where the
+    /// GPU holds them all, or lent its own to a long prompt's steps.
     pub head: Vec<Arc<Matrix<Near<u32>>>>,
     /// Of each layer, the attention's q, k and v projections at each node, as its `qkv` has their rows, and its output
     /// projection: none where the GPU has them.
@@ -157,23 +160,25 @@ fn visits(hp: &Hp) -> Result<(Vec<Visit>, usize, usize)> {
     Ok((out, rows, x))
 }
 
-/// The threads of a block of `nvfp4`: a warp is 8 along x by 4 along y, which share its 8 rows as `nvfp4` says, and the
-/// block's warps are along z.
-const NVFP4_THREADS: [usize; 3] = [8, 4, EXPERT_ROWS / 8];
+/// The threads of a block of the products of an expert: a warp a tile of 16 rows, and 4 of them.
+const PRODUCT: [usize; 3] = [4, 8, 4];
 
-/// The threads of a block of `mxfp8`: 16 along a warp's runs, its halves along y, its warps along z.
-const MXFP8_THREADS: [usize; 3] = [16, 2, EXPERT_ROWS / 8];
+/// The values of a row that a step of the products of `format` takes, 32 bytes of codes: an `mma`'s.
+fn step(format: Format) -> usize {
+    match format {
+        Format::Nvfp4 => 64,
+        Format::Mxfp8 => 32,
+    }
+}
 
 /// A grid of a thread for each of `n` elements of each of `tokens`, in blocks of 256, the token along y.
 fn each(n: usize, tokens: usize) -> Grid {
     Grid::of([n.div_ceil(256), tokens, 1], [256, 1, 1])
 }
 
-/// A grid of a block for each of `tokens`, along z: of 1024 threads, which take a token's 2304 values in one pass,
-/// where the tokens are fewer than 64, and the blocks too few to fill the GPU; else of 256, 6 of which an SM holds at
-/// once where it holds one of 1024. A batch of 2048 tokens' norm took 70 us with blocks of 1024, and takes 46 now.
+/// A grid of [`norm`](ik_gpu::dense::kernels)'s of `tokens`: a block of a warp each.
 fn norms(tokens: usize) -> Grid {
-    Grid::of([1, 1, tokens], [if tokens < 64 { 1024 } else { 256 }, 1, 1])
+    Grid::of([tokens, 1, 1], [32, 1, 1])
 }
 
 /// How long a node's threads spin for the next launch, and its place's thread for the next call, before they sleep:
@@ -181,36 +186,30 @@ fn norms(tokens: usize) -> Grid {
 /// sleep, once its core has gone idle, costs the visit about 100 us.
 pub(crate) const NODE_SPIN: Duration = Duration::from_millis(30);
 
-/// The tokens of a product of tokens each alone, as [`gemv`](kernite_dense::kernels) takes them: how many, and in
-/// floats how far apart their inputs are in `x` and in `x2`, and their products in `y`.
+/// The tokens of a product of tokens each alone: how many, and in floats how far apart their inputs are in `x`, and
+/// their products in `y`.
 #[derive(Clone, Copy, Debug)]
 struct Tokens {
     count: usize,
     x: usize,
-    x2: usize,
     y: usize,
 }
 
 impl Tokens {
     /// One token, of products of `y` floats at most.
     fn one(y: usize) -> Tokens {
-        Tokens { count: 1, x: 0, x2: 0, y }
+        Tokens { count: 1, x: 0, y }
     }
 
     /// `count` tokens, of inputs `x` floats apart and products `y` apart.
     fn of(count: usize, x: usize, y: usize) -> Tokens {
-        Tokens { count, x, x2: x, y }
-    }
-
-    /// The parameters of `gemv`: the tokens' runs apart in `x` and in `x2`, and their products' floats in `y`.
-    fn params(self) -> [usize; 3] {
-        [self.x / 8, self.x2 / 8, self.y]
+        Tokens { count, x, y }
     }
 }
 
-/// The dense product of tokens each alone, `y = d x`, as [`gemv`](kernite_dense::kernels) has it, of `x` as it is.
+/// The dense product of tokens each alone, `y = d x`, of `x` as it is, as [`tokens_product`] has it.
 fn gemv(k: &Kernels, d: &Dense, x: &impl Reads<f32>, y: &mut impl Writes<f32>, tokens: Tokens) -> Done {
-    gemv_of::<0>(k, d, x, x, x, y, 0.0, tokens)
+    gemv_of::<0>(k, d, x, x, y, 0.0, tokens)
 }
 
 /// The dense product of tokens each alone, of `x` normed by its rms, `eps` and the weights `g`.
@@ -223,82 +222,159 @@ fn gemv_normed(
     eps: f32,
     tokens: Tokens,
 ) -> Done {
-    gemv_of::<1>(k, d, x, x, g, y, eps, tokens)
+    gemv_of::<1>(k, d, x, g, y, eps, tokens)
 }
 
-/// `y = d x` of `x` as `gemv` takes it of `P`, of `tokens`, of [`tokens_product`].
-#[allow(clippy::too_many_arguments)]
+/// `y = d x` of `x` as [`tokens_product`] takes it of `P`, of `tokens`, each of one input.
 fn gemv_of<const P: usize>(
     k: &Kernels,
     d: &Dense,
     x: &impl Reads<f32>,
-    x2: &impl Reads<f32>,
     g: &impl Reads<f32>,
     y: &mut impl Writes<f32>,
     e: f32,
     tokens: Tokens,
 ) -> Done {
-    let ([tx, tx2, _], q) = (tokens.params(), d.k / 8 / P.max(1));
-    // The runs of the tokens before the last and of the last.
-    let before = tokens.count.saturating_sub(1);
-    let (xs, xs2) = (before * tx + q, if P == 2 { before * tx2 + q } else { 0 });
-    tokens_product::<P>(k, d, (x, x2, g), y, e, [0, xs, xs2, ONE, ONE, 0, q], tokens)
+    let xs = tokens.count.saturating_sub(1) * tokens.x + d.k;
+    tokens_product::<P>(k, d, (x, g), y, e, [0, xs, ONE, ONE, 0, d.k], tokens, ALL)
 }
 
-/// The `second` and `third` of `gemv` that leave all rows to one input.
+/// The `second` and `third` of `token` that leave all rows to one input.
 const ONE: usize = u32::MAX as usize;
 
-/// The rows from which on a matrix's products are `gemv_mma`'s, of a block for each 16 rows and 8 tokens, on the
-/// tensor cores, which takes 8 tokens as fast as one; of fewer, whose blocks are too few to keep the GPU's reads in
-/// flight, `gemv`'s, of a block for each 4 rows and token, which takes one token in less time: on this PC, of 128 rows
-/// of 2304, 2.3 us where `gemv_mma` takes 3.9, of 1536 rows 9.9 us where it takes 10.4, and of 8 tokens 33.5 where it
-/// takes 10.4. Which a matrix's are does not hang on the count of tokens, so that each token's products are the same,
-/// bit for bit, of any count. Of 4 rows a block, a token's take as long as of 2, and 8 tokens' a third less: of the
-/// router, 128 rows of 2304, 3.00 us where 2 rows took 2.95, and of 8 tokens 4.21 where they took 6.17.
+/// The rows from which on the vocabulary head's products, and the drafter's, are `gemv_mma`'s, of a block for each 16
+/// rows and 8 tokens, on the tensor cores, which takes 8 tokens as fast as one; of fewer, whose blocks are too few to
+/// keep the GPU's reads in flight, `gemv`'s: on this PC, of 128 rows of 2304, `gemv` took 2.3 us where `gemv_mma` took
+/// 3.9, of 1536 rows 9.9 us where it took 10.4, and of 8 tokens 33.5 where it took 10.4.
 pub(crate) const MMA_ROWS: usize = 256;
 
 /// The warps of a block of `gemv_mma` of `k` columns: 8 of 4608 at most, else 16, as many as keep the GPU's reads in
-/// flight, each round of 64 columns of a warp's. Of 8608 rows of 2304, in the engine, 8 take 52.7 us where 4 took 54.5.
+/// flight, each round of 64 columns of a warp's. Of 8608 rows of 2304, in the engine, 8 took 52.7 us where 4 took 54.5.
 pub(crate) fn mma_warps(k: usize) -> usize {
     if k <= 4608 { 8 } else { 16 }
 }
 
-/// `y = d x` of the tokens, of `gemv_mma` of a matrix of [`MMA_ROWS`] rows or more, of [`mma_warps`], else of `gemv`:
-/// of `x`, `x2` and `g` as they take them of `P`, and of `[zx, xs, xs2, second, third, zg, gs]`, which `second` and
-/// `third`, where they are not [`ONE`], are multiples of 16 of.
+/// The values of a token's input of `token` at most, of `P = 0`, and of `P = 1`, which it norms.
+const TOKEN_VALUES: [usize; 2] = [3072, 2304];
+
+/// No tiles kept back: each tile's rows are summed.
+const ALL: Option<&Buffer<u32>> = None;
+
+/// `y = d x` of the tokens, each alone, as [`products_of`] has it, of `x` as it is of `P = 0`, and of `P = 1`, of one
+/// token, normed by its rms, `eps` and the weights `g`, as [`norm`](ik_gpu::dense::kernels) norms it; of `[zx, xs,
+/// second, third, zg, gs]`, in floats, of which `second` and `third`, where they are not [`ONE`], are multiples of 8.
+/// Of a `keep`, only the rows of the tiles of 16 that it marks 1.
 #[allow(clippy::too_many_arguments)]
 fn tokens_product<const P: usize>(
     k: &Kernels,
     d: &Dense,
-    (x, x2, g): (&impl Reads<f32>, &impl Reads<f32>, &impl Reads<f32>),
+    (x, g): (&impl Reads<f32>, &impl Reads<f32>),
     y: &mut impl Writes<f32>,
     e: f32,
-    [zx, xs, xs2, s2, s3, zg, gs]: [usize; 7],
+    places: [usize; 6],
     tokens: Tokens,
+    keep: Option<&impl Reads<u32>>,
 ) -> Done {
-    let (w, kd, rs, q) = (&d.w, &k.dense, d.rows, d.k / 8 / P.max(1));
-    let ([tx, tx2, ty], n) = (tokens.params(), tokens.count);
-    if [s2, s3].iter().any(|&end| end != ONE && end % 16 != 0) {
-        return Err(format!("inputs from rows {s2} and {s3} on, which are not multiples of 16").into());
+    products_of::<P>(k, &d.w, (d.rows, d.k), (x, g), y, e, places, tokens, keep)
+}
+
+/// `y = w x` of `rows` rows of `values`, a multiple of 128, of the tokens each alone, each sum `gemm_shared`'s of the
+/// token, bit for bit, of any count: of one token, by [`token`](ik_gpu::dense::kernels), a block for each 8 rows, which
+/// norms its input of `P = 1`; of more, of `P = 0`, by `tokens`, a block for each 8 rows and 8 tokens. `token`'s blocks
+/// of 8 stages are for matrices of fewer than 1024 rows, too few blocks to keep the GPU's reads in flight else: on this
+/// PC, of 8608 rows of 2304 normed, 4 stages took 50.7 us and 8 51.6, and of 128 rows 5.9 and 4.5; of 2304 rows of
+/// 3072, 19.5 and 23.1. Of 8 tokens, `tokens` of 4 stages took 53.3 us of 8608 rows of 2304, where 8 took 55.3; of
+/// fewer than 1024 rows, unkept, `token` takes each of them, as `tokens` keeps too few of the GPU's reads in flight: of
+/// the router, 128 rows of 2304, 8 tokens' `tokens` took 7.9 us, and `token` of each 5.6 in the engine.
+#[allow(clippy::too_many_arguments)]
+fn products_of<const P: usize>(
+    k: &Kernels,
+    w: &impl Reads<u32>,
+    (rows, values): (usize, usize),
+    (x, g): (&impl Reads<f32>, &impl Reads<f32>),
+    y: &mut impl Writes<f32>,
+    e: f32,
+    [zx, xs, s2, s3, zg, gs]: [usize; 6],
+    tokens: Tokens,
+    keep: Option<&impl Reads<u32>>,
+) -> Done {
+    if [s2, s3].iter().any(|&end| end != ONE && end % 8 != 0) {
+        return Err(format!("inputs from rows {s2} and {s3} on, which are not multiples of 8").into());
     }
-    if d.rows < MMA_ROWS {
-        if !d.rows.is_multiple_of(4) {
-            return Err(format!("a product of {} rows, which `gemv` takes 4 at a time", d.rows).into());
-        }
-        let b = Grid::of([tokens.count, d.rows.div_ceil(4), 1], [32 * d.k.div_ceil(256).clamp(1, 16), 1, 1]);
-        kd.gemv::<4, P>(b, w, x, x2, g, y, rs, q, e, zx, 0, xs, xs2, 1, s2, s3, zg, gs, tx, tx2, ty, n)?;
+    let fits = rows.is_multiple_of(8) && values.is_multiple_of(128) && values <= TOKEN_VALUES[P];
+    let apart = [zx, xs, zg, gs, tokens.x, tokens.y].iter().all(|f| f.is_multiple_of(4));
+    let (count, kept) = (tokens.count, keep.is_some());
+    if !fits || !apart || count == 0 || (P == 1 && count > 1) || (P == 0 && count == 1 && kept) {
+        return Err(format!("a product of {count} tokens of {rows} rows of {values}, P {P}").into());
+    }
+    let runs = |f: usize| (f / 4) as u32;
+    let (kp, rs, steps, n) = (&k.products, rows as u32, (values / 128) as u32, count as u32);
+    let [s2, s3] = [s2, s3].map(|end| end as u32);
+    let (tx, ty, ys) = (runs(tokens.x), runs(tokens.y), runs((count - 1) * tokens.y + rows));
+    let [zx, xs, zg, gs] = [zx, xs, zg, gs].map(runs);
+    let (tiles, few) = ((rows / 16) as u32, rows < 1024);
+    if count > 1 && !(few && keep.is_none()) {
+        let b = Grid::of([rows / 8, count.div_ceil(8), 1], [4, 2, 4]);
+        match keep {
+            Some(keep) => kp.tokens::<4, 1>(b, w, x, y, rs, steps, s2, s3, zx, xs, tx, ty, ys, n, keep, tiles),
+            None => kp.tokens::<4, 0>(b, w, x, y, rs, steps, s2, s3, zx, xs, tx, ty, ys, n, w, 0),
+        }?;
         return Ok(());
     }
-    let b = Grid::of([d.rows.div_ceil(16), tokens.count.div_ceil(8), 1], [4, 8, mma_warps(d.k)]);
-    match mma_warps(d.k) {
-        8 => {
-            kd.gemv_mma::<8, P, 0>(b, w, x, x2, g, y, rs, q, e, zx, 0, xs, xs2, 1, s2, s3, zg, gs, tx, tx2, ty, n, w)?
+    let b = Grid::of([count, rows / 8, 1], [4, 2, 4]);
+    match (P, few, keep) {
+        (0, false, _) => kp.token::<0, 4, 0>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n, w, 0),
+        (0, true, _) => kp.token::<0, 8, 0>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n, w, 0),
+        (_, false, None) => {
+            kp.token::<1, 4, 0>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n, w, 0)
         }
-        _ => {
-            kd.gemv_mma::<16, P, 0>(b, w, x, x2, g, y, rs, q, e, zx, 0, xs, xs2, 1, s2, s3, zg, gs, tx, tx2, ty, n, w)?
+        (_, true, None) => {
+            kp.token::<1, 8, 0>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n, w, 0)
         }
-    }
+        (_, false, Some(c)) => {
+            kp.token::<1, 4, 1>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n, c, tiles)
+        }
+        (_, true, Some(c)) => {
+            kp.token::<1, 8, 1>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n, c, tiles)
+        }
+    }?;
     Ok(())
+}
+
+/// `y = d x` of the tokens each alone, of `x` normed by its rms, `eps` and the weights `g`, as [`tokens_product`] has
+/// it of one token: of more, by `norm` into `xn` and `tokens` of that.
+#[allow(clippy::too_many_arguments)]
+fn normed_product<X: Reads<f32> + Writes<f32>>(
+    k: &Kernels,
+    d: &Dense,
+    (x, g): (&impl Reads<f32>, &impl Reads<f32>),
+    xn: &mut X,
+    y: &mut impl Writes<f32>,
+    eps: f32,
+    tokens: Tokens,
+    keep: Option<&impl Reads<u32>>,
+) -> Done {
+    let (count, xs) = (tokens.count, tokens.count.saturating_sub(1) * tokens.x + d.k);
+    if count == 1 {
+        return tokens_product::<1>(k, d, (x, g), y, eps, [0, xs, ONE, ONE, 0, d.k], tokens, keep);
+    }
+    if tokens.x != d.k {
+        return Err(format!("a norm of {count} tokens {} floats apart, of {}", tokens.x, d.k).into());
+    }
+    k.products.norm(norms(count), x, g, xn, (d.k / 4) as u32, count as u32, eps)?;
+    tokens_product::<0>(k, d, (&*xn, &*xn), y, 0.0, [0, xs, ONE, ONE, 0, 0], tokens, keep)
+}
+
+/// The logits of a token whose output is `x`, as a step gives them where the GPU has all of the vocabulary head: of a
+/// long prompt's last token, whose steps the GPU lent the head to, once it has the head again.
+pub fn head_of(given: &Given, x: &[f32]) -> Result<Vec<f32>> {
+    let (k, w, c) = (&given.kernels, &given.weights, &given.cuda);
+    let (n, vocab) = (given.hp.n_embd, given.hp.n_vocab_padded);
+    let (mut xn, mut y) = (c.alloc::<f32>(n)?, c.alloc::<f32>(vocab)?);
+    let tokens = Tokens::of(1, n, vocab);
+    normed_product(k, &w.unembed, (&c.upload(x)?, &w.out_norm), &mut xn, &mut y, given.hp.eps, tokens, ALL)?;
+    k.dense.softcap(each(vocab, 1), &mut y, vocab, given.hp.softcap)?;
+    Ok(y.read()?)
 }
 
 /// The screen's buffers of [`screened_head`]: each token's input in two parts and their scales, the bounds of each
@@ -319,6 +395,7 @@ fn screened_head(
     d: &Dense,
     sketch: &Sketch,
     (x, g): (&impl Reads<f32>, &impl Reads<f32>),
+    xn: &mut impl Writes<f32>,
     (xq, xs, lo, hi, keep): Screen<impl Writes<u32>, impl Writes<f32>>,
     y: &mut impl Writes<f32>,
     (eps, cap, vocab): (f32, f32, usize),
@@ -326,7 +403,6 @@ fn screened_head(
     draw: Option<(&impl Reads<u32>, &mut impl Writes<f32>, f32, f32)>,
 ) -> Done {
     let (quads, tiles, count) = (d.k / 8, d.rows / 16, tokens.count);
-    let [tx, _, ty] = tokens.params();
     let (kd, rs) = (&k.dense, d.rows);
     let fits = d.rows >= MMA_ROWS && d.rows.is_multiple_of(16) && mma_warps(d.k) == 8 && d.k <= SKETCH_COLS;
     let fits = fits && d.k.is_multiple_of(SKETCH_STEP);
@@ -358,41 +434,141 @@ fn screened_head(
             k.dense.limit(one, &*lo, &*hi, &*xs, keep, tiles, count, cap)?
         }
     }
-    let b = Grid::of([tiles, count.div_ceil(8), 1], [4, 8, 8]);
-    let xs = (count - 1) * tx + quads;
-    kd.gemv_mma::<8, 1, 1>(
-        b, &d.w, x, x, g, y, rs, quads, eps, 0, 0, xs, 0, 1, ONE, ONE, 0, quads, tx, tx, ty, count, &*keep,
-    )?;
+    normed_product(k, d, (x, g), xn, y, eps, tokens, Some(&*keep))
+}
+
+/// The columns of a round of `kernite_dense::packed`'s panels, and the rows of a panel.
+const ROUND: usize = 192;
+const PANEL: usize = 128;
+
+/// The words and the scales of the panels of `rows` rows of `k` values, or of as many tokens.
+fn panels(rows: usize, k: usize) -> (usize, usize) {
+    let panels = rows.div_ceil(PANEL);
+    (panels * k.div_ceil(ROUND) * 12288, panels * PANEL)
+}
+
+/// The threads along x of a block that packs a row of `k` values: one for each 16.
+fn packers(k: usize) -> usize {
+    12 * k.div_ceil(ROUND)
+}
+
+/// The `tokens` inputs `x`, `[tokens][k]`, packed into `to` as `kernite_dense::packed` has them: the token's kernels
+/// take a few of them so, and `gemm` a prompt's.
+fn pack_inputs(
+    k: &Kernels,
+    x: &impl Reads<f32>,
+    to: (&mut impl Writes<u32>, &mut impl Writes<f32>),
+    (tokens, values): (usize, usize),
+) -> Done {
+    let grid = Grid::of([16, 8, tokens.div_ceil(PANEL)], [packers(values), 2, 1]);
+    let rounds = values.div_ceil(ROUND) as u32;
+    Ok(k.many.pack_tokens(grid, x, to.0, to.1, (values / 8) as u32, rounds, tokens as u32)?)
+}
+
+/// `y = d x` of all rows of the matrix packed `d` and a token `x`, each sum that of a prompt's products of its part,
+/// bit for bit, by [`token`](ik_gpu::packed::kernels), a block for each 8 rows: of `P = 1`, of `x` normed by its rms,
+/// `eps` and the weights `g`. Of `[zx, xs, second, third, zg, gs]`, in floats: `x` has `xs` and `g` `gs`, and rows
+/// `second` on take the input `zx` on in `x` and the weights `zg` on in `g`, and rows `third` on those twice as far; of
+/// [`ONE`] input, both are. On this PC, 8608 rows of 2304 normed took 40.5 us, and 2304 rows of 3072 16.
+fn packed_token<const P: usize>(
+    k: &Kernels,
+    d: &Packed,
+    at: &Range<usize>,
+    (x, g): (&impl Reads<f32>, &impl Reads<f32>),
+    y: &mut impl Writes<f32>,
+    eps: f32,
+    [zx, xs, second, third, zg, gs]: [usize; 6],
+) -> Done {
+    let ((codes, marks, words), [nt, ns]) = part_of(d, at)?;
+    if [zx, xs, zg, gs].iter().any(|f| !f.is_multiple_of(4)) {
+        return Err(format!("inputs {zx} floats apart, and weights {zg}, no whole runs of 4").into());
+    }
+    let runs = |f: usize| (f / 4) as u32;
+    let ([s2, s3], ys) = ([tiles_to(second)?, tiles_to(third)?], runs(at.len()));
+    let [zx, xs, zg, gs] = [zx, xs, zg, gs].map(runs);
+    let (kp, c, m, s, r) = (&k.packed, &codes, &marks, &d.sides, &words);
+    let (b, sides, grid) = (d.base, d.count, Grid::of([1, at.len() / TILE, 1], [4, 2, 4]));
+    match P {
+        0 => kp.token::<0, 2>(grid, c, m, s, r, x, g, y, nt, ns, b, sides, eps, s2, s3, zx, xs, zg, gs, xs, ys, ys, 1),
+        _ => kp.token::<1, 2>(grid, c, m, s, r, x, g, y, nt, ns, b, sides, eps, s2, s3, zx, xs, zg, gs, xs, ys, ys, 1),
+    }?;
     Ok(())
 }
 
-/// `y = d x` of the three inputs of each of `tokens`, each normed by its rms, `eps` and its weights: rows `ends[0]..` of
-/// `d` take the second input and the second weights, and `ends[1]..` the third, multiples of 16. `x` has a token's
-/// inputs and `g` the weights one after another, `apart` floats on, or one only, where `apart` is 0.
-#[allow(clippy::too_many_arguments)]
-fn gemv_three(
+/// `y[t] = d x[t]` of rows `at` of the matrix packed `d` and each of `tokens` tokens, as [`packed_token`] has them, by
+/// `tokens`, a block for each 8 rows and 8 tokens: of inputs that [`pack_inputs`] packed, [`FEW`] at most, of which
+/// rows `second` on take those `tokens` on, and rows `third` on those twice as far.
+fn packed_tokens(
     k: &Kernels,
-    d: &Dense,
-    ends: [usize; 2],
-    x: &impl Reads<f32>,
-    xs: usize,
-    g: &impl Reads<f32>,
-    gs: usize,
-    apart: [usize; 2],
+    d: &Packed,
+    at: &Range<usize>,
+    (x, inv): (&impl Reads<u32>, &impl Reads<f32>),
     y: &mut impl Writes<f32>,
-    eps: f32,
-    tokens: Tokens,
+    (apart, [second, third]): (usize, [usize; 2]),
+    tokens: usize,
 ) -> Done {
-    let [second, third, xs, gs] = [ends[0], ends[1], xs / 8, gs / 8];
-    let [zx, zg] = apart.map(|a| a / 8);
-    tokens_product::<1>(k, d, (x, x, g), y, eps, [zx, xs, 0, second, third, zg, gs], tokens)
+    let ((codes, marks, words), [nt, ns]) = part_of(d, at)?;
+    let ([s2, s3], ty) = ([tiles_to(second)?, tiles_to(third)?], (at.len() / 4) as u32);
+    let (c, m, s, r, n) = (&codes, &marks, &d.sides, &words, tokens as u32);
+    let (grid, laid) = (Grid::of([at.len() / TILE, tokens.div_ceil(8), 1], [4, 2, 4]), panels(1, d.k).0 as u32);
+    let (b, sides, zx, ys) = (d.base, d.count, apart as u32, n * ty);
+    Ok(k.packed.tokens::<4>(grid, c, m, s, r, x, inv, y, nt, ns, b, sides, s2, s3, zx, laid, ty, ys, n)?)
+}
+
+/// The first tile of the rows from `end` on, or none of [`ONE`].
+fn tiles_to(end: usize) -> Result<u32> {
+    match end {
+        ONE => Ok(u32::MAX),
+        _ if end.is_multiple_of(TILE) => Ok((end / TILE) as u32),
+        _ => Err(format!("an input's rows from {end} on, within a tile").into()),
+    }
+}
+
+/// The codes, the marks and the words of rows `at` of the matrix packed `d`, whole tiles, and its tiles and its steps.
+#[allow(clippy::type_complexity)]
+fn part_of<'a>(
+    d: &'a Packed,
+    at: &Range<usize>,
+) -> Result<((Part<&'a Buffer<u32>>, Part<&'a Buffer<u32>>, Part<&'a Buffer<u32>>), [u32; 2])> {
+    if !at.start.is_multiple_of(TILE) || !at.end.is_multiple_of(TILE) {
+        return Err(format!("a product of rows {at:?} of {}, no whole tiles", d.rows).into());
+    }
+    let (tiles, steps) = (at.len() / TILE, d.k / STEP);
+    let of = |each: usize| at.start / TILE * each..at.end / TILE * each;
+    let parts = (d.codes.part(of(384 * steps))?, d.marks.part(of(64))?, d.words.part(of(2 * TILE))?);
+    Ok((parts, [tiles as u32, steps as u32]))
+}
+
+/// `y[t] = d x[t]` of rows `at` of the matrix packed `d`, a part of it, and each of a batch's `tokens` rows of `x`, as
+/// [`packed_token`] has them: of [`FEW`] tokens at most by [`packed_tokens`], and of more by `kernite_dense::packed`'s
+/// `gemm`, whose rows [`panels`](ik_gpu::packed::kernels) packs into `rows`. Its inputs are packed.
+fn packed_rows(
+    k: &Kernels,
+    d: &Packed,
+    at: &Range<usize>,
+    x: (&impl Reads<u32>, &impl Reads<f32>),
+    y: &mut impl Writes<f32>,
+    rows: (&mut impl Writes<u32>, &mut impl Writes<f32>),
+    tokens: usize,
+) -> Done {
+    if tokens <= FEW {
+        return packed_tokens(k, d, at, x, y, (0, [ONE; 2]), tokens);
+    }
+    let ((codes, marks, words), [nt, ns]) = part_of(d, at)?;
+    let (rounds, n) = (d.k.div_ceil(ROUND), at.len());
+    let (wide, long) = (n.div_ceil(PANEL), tokens.div_ceil(PANEL));
+    let grid = Grid::of([(rounds * ROUND).div_ceil(STEP), 16, wide], [4, 8, 1]);
+    let (sides, rounds) = (&d.sides, rounds as u32);
+    k.packed.panels(grid, &codes, &marks, sides, &words, rows.0, rows.1, nt, ns, d.base, d.count, rounds)?;
+    let grid = Grid::of([wide, long, 1], [4, 32, 2]).with_shared(24576);
+    Ok(k.many.gemm(grid, &*rows.0, &*rows.1, x.0, x.1, y, rounds, (n / 4) as u32, tokens as u32)?)
 }
 
 /// The rows of a full-attention slot's caches for a sequence of `len` tokens, of `ctx` at most: the sequence's, and the
-/// 16 positions after it that a batch's last block of queries reads, in whole granules of the GPU's memory, 1024 rows of
-/// 2 KiB, and `ctx + 16` at most.
+/// [`QUERIES`] positions after it that a batch's last block of queries reads, in whole granules of the GPU's memory,
+/// 1024 rows of 2 KiB, and `ctx + QUERIES` at most.
 pub fn full_rows(len: usize, ctx: usize) -> usize {
-    (len + 16).next_multiple_of(1024).min((ctx + 16).next_multiple_of(1024))
+    (len + QUERIES).next_multiple_of(1024).min((ctx + QUERIES).next_multiple_of(1024))
 }
 
 /// The rows of a sliding window's ring of `hp`, of steps of `batch` tokens at most: its window and the tokens of a
@@ -401,13 +577,26 @@ fn ring(hp: &Hp, batch: usize) -> usize {
     (hp.n_swa + T_MAX.max(batch)).next_multiple_of(CHUNK)
 }
 
+/// The rows of each sliding window's ring of `hp`, of steps of `batch` tokens, and of the one that the visits share,
+/// where the steps are of more than the `narrow` that a ring has room for at most.
+fn rings(hp: &Hp, batch: usize, narrow: usize) -> (usize, usize) {
+    (ring(hp, batch.min(narrow)), if batch > narrow { ring(hp, batch) } else { 0 })
+}
+
 /// The caches of K and V of each slot, `[rows][1024]` each, f16: a sliding window's hold its window, and a branch's
 /// tokens after it, or a batch's, the more; a full-attention slot's the sequence, as [`full_rows`] gives them, a
 /// multiple of 1024 rows, 2 MiB, which the GPU's memory is taken in. The windows' are parts of two buffers, of K and of
 /// V, that hold them all, as a window's alone would take 4 MiB. The calls at the GPU borrow each while they are made.
+///
+/// The steps of a long prompt, of more tokens than a batch's, find no room in a window's ring: each visit of a window
+/// works in one that they share, which its window is copied to and its last rows back from. Of steps of 4096 tokens,
+/// the 32 windows' rings would take 671 MB, where they take 201, and the one 21.
 pub struct Kv {
     /// The windows' K and V: each window's after those of the windows before it.
     windows: [RefCell<Buffer<u16>>; 2],
+    /// The K and V of the ring that the visits of a long prompt's steps share, and its rows, none of other steps.
+    shared: [RefCell<Buffer<u16>>; 2],
+    wide: usize,
     /// Of each slot of full attention, K and V.
     fulls: Vec<[RefCell<Buffer<u16>>; 2]>,
     /// Of each slot, its rows, and where they are.
@@ -442,10 +631,46 @@ impl Kv {
         }
     }
 
+    /// The caches that a visit of slot `il` works in, as [`caches`](Kv::caches) gives a slot's: of a sliding window,
+    /// the ring that the visits share, where there is one.
+    fn works(&self, il: usize) -> std::result::Result<(Caches<'_>, Range<usize>), &'static str> {
+        match self.at.get(il) {
+            Some(At::Window(_)) if self.wide > 0 => Ok((self.shared.each_ref(), 0..self.wide * KV)),
+            _ => self.caches(il),
+        }
+    }
+
+    /// Copies, by `cuda`, the rows of positions `at` of sliding window `il` to the ring that the visits share, or with
+    /// `back` from it.
+    fn share(&self, cuda: &Cuda, il: usize, at: Range<usize>, back: bool) -> Done {
+        let (own, from) = self.caches(il)?;
+        for (own, shared) in own.into_iter().zip(&self.shared) {
+            let (mut own, mut shared) = (own.borrow_mut(), shared.borrow_mut());
+            for (a, b, count) in moves(at.clone(), self.rows[il], self.wide) {
+                let (a, b, len) = (from.start + a * KV, b * KV, count * KV);
+                let (mut own, mut shared) = (own.part_mut(a..a + len)?, shared.part_mut(b..b + len)?);
+                match back {
+                    true => cuda.copy(&mut own, &shared)?,
+                    false => cuda.copy(&mut shared, &own)?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the ring that the visits share one of `rows` rows, by `cuda`, or none.
+    fn widen(&mut self, cuda: &Cuda, rows: usize) -> Result<()> {
+        if self.wide != rows {
+            for shared in &mut self.shared {
+                *shared.get_mut() = cuda.alloc((rows * KV).max(1))?;
+            }
+            self.wide = rows;
+        }
+        Ok(())
+    }
+
     /// Makes each sliding window's ring one of `cap` rows, by `cuda`, where it is not, with the `window` positions
-    /// before `pos` in the rows they are at in the new, those that the tokens after read, and the others zero. A ring
-    /// of `cap` rows has position `p` at row `cap - 1 - p % cap`, so the positions go in runs that neither ring wraps
-    /// within.
+    /// before `pos` in the rows they are at in the new, those that the tokens after read, and the others zero.
     fn rewindow(&mut self, cuda: &Cuda, cap: usize, pos: usize, window: usize) -> Result<()> {
         let windows: Vec<usize> = (0..self.at.len()).filter(|&il| matches!(self.at[il], At::Window(_))).collect();
         let Some(&old) = windows.first().map(|&il| &self.rows[il]).filter(|&&old| old != cap) else {
@@ -455,14 +680,11 @@ impl Kv {
             let (mut new, buffer) = (cuda.alloc::<u16>(windows.len() * cap * KV)?, buffer.get_mut());
             for (k, &il) in windows.iter().enumerate() {
                 let At::Window(from) = self.at[il] else { continue };
-                let mut a = pos.saturating_sub(window);
-                while a < pos {
-                    let b = pos.min(a + old - a % old).min(a + cap - a % cap);
-                    let (was, to) = (from + old - 1 - (b - 1) % old, k * cap + cap - 1 - (b - 1) % cap);
-                    let to = new.part_mut(to * KV..(to + b - a) * KV)?;
-                    let from = buffer.part(was * KV..(was + b - a) * KV)?;
+                for (was, to, count) in moves(pos.saturating_sub(window)..pos, old, cap) {
+                    let (was, to) = (from + was, k * cap + to);
+                    let to = new.part_mut(to * KV..(to + count) * KV)?;
+                    let from = buffer.part(was * KV..(was + count) * KV)?;
                     cuda.copy(&mut { to }, &from)?;
-                    a = b;
                 }
             }
             *buffer = new;
@@ -524,68 +746,70 @@ pub struct Memory {
     batch: usize,
     /// The most tokens of a step of any batch that the memory is made for again.
     most: usize,
+    /// The most tokens of a step that a sliding window's ring has room for past its window.
+    narrow: usize,
     stack: Mem<Buffer<f32>>,
     prelude: Mem<Buffer<f32>>,
     bank: Mem<Buffer<f32>>,
-    /// The mixes of the attention's inputs, `[3][t][n]`, where the experts after have their outputs, `y`; the inputs
-    /// after their controllers, `[4][t][n]`, the experts' last; the inverses of the rms of the rows that [`mix`]
-    /// writes, of the messages, the attention's inputs, the experts' input and the output, `[9][t]`, as [`Inv`] lays
-    /// them, which a batch's controllers take; the controllers' gates, `[t][64]`, or the 3 controllers' of tokens each
-    /// alone, `[t][3][64]`; the messages of the pass before, `[4][t][n]`.
+    /// A visit's rows of `[t][n]`, as [`Row`] lays them: the mixes of the attention's inputs, the inputs after their
+    /// controllers, the experts' too, and the messages of the pass before, in whose place the q, k and v inputs normed
+    /// go once the attention's controllers are done; and in the place of all, the experts' outputs, `y`, BF16, a row
+    /// a pair of a token and an expert. Then the inverses of the rms of the rows that [`mix`] writes, of the messages,
+    /// the attention's inputs, the experts' input and the output, `[9][t]`, as [`Inv`] lays them, which the controllers
+    /// take; the gates of 3 controllers, `[3][t][64]`, or their 8 sums of tokens each alone, `[3][8][t][64]`.
     ///
-    /// The attention's memory and the experts' that a visit's calls reach in turn are one, in five buffers each of a
-    /// part of each: no call reaches both, and neither's is read once the other's calls start. Of a step of 2048
-    /// tokens, they gave the cache of experts 157 MB, of the 1014 MB that the step's buffers took apart.
+    /// The memory that a visit's calls are done with is that of others after: the attention's is the experts', in five
+    /// buffers each of a part of each, and the output's mix goes where the attention's projection was. Of a step of
+    /// 4096 tokens, buffers of their own would take some 330 MB more, of the cache of experts.
     ins_y: Mem<Buffer<f32>>,
-    ctl: Mem<Buffer<f32>>,
     inv: Mem<Buffer<f32>>,
     gates: Mem<Buffer<f32>>,
-    msgs: Mem<Buffer<f32>>,
-    /// The q, k and v inputs normed, `[3][t][n]`, and their projections, `[t][rows]`: of a batch, those of k and v
+    /// The inputs of the projections and the rows of one, as `kernite_dense::packed` packs them, and their scales.
+    x_panels: (Mem<Buffer<u32>>, Mem<Buffer<f32>>),
+    w_panels: (Mem<Buffer<u32>>, Mem<Buffer<f32>>),
+    /// The projections of the q, k and v inputs, `[t][rows]`: of a batch, those of k and v
     /// after the 3 rows of their convolutions' rings, and before a row that `kv_batch`'s bound of the taps reaches; of
     /// a token, all three in `qproj_act`, one after another, as the layer's `qkv` has their rows. The experts after
-    /// have their activations in `qproj_act`, and their input in the order of NVFP4's gate and up, `xw`, in `kproj_xw`.
-    normed: Mem<Buffer<f32>>,
+    /// have their activations in `qproj_act`, BF16.
     qproj_act: Mem<Buffer<f32>>,
-    kproj_xw: Mem<Buffer<f32>>,
+    kproj: Mem<Buffer<f32>>,
     vproj: Mem<Buffer<f32>>,
     /// What a full-attention layer's clips are times, of each position of a sequence, and a sliding window's, 1s.
     taus: Mem<Buffer<f32>>,
     ones: Mem<Buffer<f32>>,
-    /// The queries and relative states clipped; of each token alone, the relative biases `[extent][24]`, the partials
-    /// of each query head of a kv head and their most scores and sums, `[partials][8][128]` each, the nodes' first
-    /// where they hold positions of the token's, one each; and the attention's output, `[t][3072]`, and its
-    /// projection, `[t][n]`, which the experts' sums take after it, before their short convolution. The experts after
-    /// have their input mixed, `ffn`, in `q_ffn`, and normed, `xn`, in `att_xn`.
+    /// The queries and relative states clipped; of tokens each alone, the scores of each tile of 16 positions of their
+    /// keys, `[tiles][8][R][16]`, of the most `tiles` of a launch, `R` 3 of a token and 24 of more; and the attention's
+    /// output, `[t][3072]`, and its projection, `[t][n]`, which the experts' sums take after it, before their short
+    /// convolution, and the output's mix at the end. The experts after have their input mixed, `ffn`, in `q_ffn`, and
+    /// normed, `xn`, in `att_xn`.
     q_ffn: Mem<Buffer<f32>>,
     r: Mem<Buffer<f32>>,
-    bias: Mem<Buffer<f32>>,
-    acc: [Mem<Buffer<f32>>; GROUP],
-    ml: Mem<Buffer<f32>>,
-    partials: usize,
+    scores: Mem<Buffer<f32>>,
+    tiles: usize,
     att_xn: Mem<Buffer<f32>>,
     a: Mem<Buffer<f32>>,
     /// The router's logits, the experts, their weights and their slots of the cache, `[t][8]`; the cache's experts'
-    /// activations and outputs, of a token `[8][nff]` and `[8][n]`, and of a batch of its pairs' rows, f16 and BF16
-    /// two a word, `[pairs][nff / 2]` and `[pairs][n / 2]`, are in `qproj_act` and `ins_y`.
+    /// activations and outputs, of a token `[8][nff]` and `[8][n]`, and of a batch of its pairs' rows, `[pairs][nff]`
+    /// and `[pairs][n]`, are in `qproj_act` and `ins_y`.
     logits_r: Mem<Buffer<f32>>,
     ids: Mem<Buffer<u32>>,
     wts: Mem<Buffer<f32>>,
     places: Mem<Buffer<u32>>,
-    /// The rows a batch's experts multiply, where the GPU multiplies them in FP4: their two terms of NVFP4, codes,
-    /// scales and the factor of each row, as [`quantize`] writes them, of the tokens' inputs, once a visit, in
-    /// `x_terms`, and of the pairs' activations, each round's, in `terms`.
-    x_terms: Quantized,
-    terms: Quantized,
-    /// A batch's items of the cache's experts and of those that the GPU streams, the token of each pair's row and the
-    /// row of each pair of a token, which the host writes, as [`group`] gives them, on the GPU and as the host has
-    /// them; and how many items, of the cache and then of each round of the stream.
+    /// The rows that the GPU's experts multiply, quantized, [`quantize`]: the tokens' inputs, once a visit, and the
+    /// pairs' activations, of a batch each round's.
+    x_q: Quantized,
+    act_q: Quantized,
+    /// A batch's items of the cache's experts and of those that the GPU streams, and the rows that each expert's pairs
+    /// take, which the host writes, as [`group`] gives them, on the GPU and as the host has them; how many pairs of
+    /// each expert have taken one, the token of each row, and the row of each pair of a token, as the GPU gives them;
+    /// and how many items, of the cache and then of each round of the stream.
     items: Mem<Buffer<u32>>,
+    seats: Mem<Buffer<u32>>,
+    items_host: Mem<Common<u32>>,
+    seats_host: Mem<Common<u32>>,
+    taken: Mem<Buffer<u32>>,
     toks: Mem<Buffer<u32>>,
     rows: Mem<Buffer<u32>>,
-    items_host: Mem<Common<u32>>,
-    toks_host: Mem<Common<u32>>,
-    rows_host: Mem<Common<u32>>,
     count: Mem<[u32]>,
     /// Of each expert, its place among those that the GPU streams for a batch, or [`NONE`]; and the counts of items
     /// of each round of them, after the cache's in `count`.
@@ -593,8 +817,7 @@ pub struct Memory {
     /// The experts whose copies [`Stream::prefetch`](stream::Stream::prefetch) began for a visit's batch, in order,
     /// [`NONE`] past them.
     guess: Mem<[u32]>,
-    /// The output's mixes, and the logits.
-    out: Mem<Buffer<f32>>,
+    /// The logits.
     logits: Mem<Buffer<f32>>,
     /// Of a step that screens the vocabulary head by its sketch, as [`screened_head`] does: each token's input in two
     /// parts of 8 bits, `[ALONE][n / 8][4]`, and their scales and norm, `[ALONE][4]`; each token's bounds of the logits
@@ -645,20 +868,21 @@ pub struct Memory {
     saved_kv: [Mem<Common<f32>>; 2],
     saved_n: [Mem<Common<f32>>; 2],
     windows: Mem<Common<u16>>,
-    /// The tokens' embeddings, which a node's thread writes; what the nodes are given of the experts' input, of tokens
-    /// each alone and, in BF16, two a word, of a batch, the experts and their weights, and the parts that they give,
-    /// `[nodes][t][n]`; each node's input of tokens each alone, in its order, `[nodes][ALONE][n]`; and the logits,
-    /// `[vocab]`.
+    /// The tokens' embeddings, which a node's thread writes; what the nodes are given of the experts' input, the
+    /// tokens' inputs normed, the experts and their weights; the activations of the nodes' pairs of their picks, each
+    /// node's `[picks][its pairs]` after the parts of the nodes before; the nodes' outputs of their picks, each node's
+    /// `[picks][its rows]`, `[nodes][t 8][n / nodes]`, BF16, and the slot of each pick there, `[t][8]`, none where the
+    /// GPU has it; and the logits, `[vocab]`.
     embedded: Mem<Common<f32>>,
     xn_host: Mem<Common<f32>>,
-    xb_host: Mem<Common<u32>>,
     ids_host: Mem<Common<u32>>,
     wts_host: Mem<Common<f32>>,
-    parts: Mem<Common<f32>>,
-    ordered: Mem<[f32]>,
+    acts: Mem<[f32]>,
+    cpu: Mem<Common<u16>>,
+    picks_host: Mem<Common<u32>>,
     pub logits_host: Mem<Common<f32>>,
     /// The last token's output normed, which the nodes' rows of the vocabulary head take, and their logits.
-    head_x: Mem<Common<f32>>,
+    pub head_x: Mem<Common<f32>>,
     head_y: Mem<Common<f32>>,
     /// The attention's inputs normed, which the nodes' q, k and v projections take, and their products.
     normed_host: Mem<Common<f32>>,
@@ -670,8 +894,9 @@ pub struct Memory {
     wo_host: Mem<Common<f32>>,
     /// The index of the greatest logit, of a step that wants it alone.
     pub best_host: Mem<Common<u32>>,
-    /// Each node's room for its part of a batch's experts, which its calls of all the visits share, one at a time.
-    rooms: Vec<Arc<Mutex<Room>>>,
+    /// Each node's room for its part of a batch's experts, which its calls of all the visits share, one at a time,
+    /// and the seconds that its last [`Experts::up`] took.
+    rooms: Vec<Arc<Mutex<(Room, f64)>>>,
     /// The positions that the nodes hold, where a sequence may be longer than the rings of full attention.
     far: Option<Far>,
 }
@@ -793,10 +1018,10 @@ impl Memory {
     ) -> Result<Memory> {
         let n = hp.n_embd;
         let sixteens = |b: usize| b > 0 && b.is_multiple_of(16);
-        if batch > most || !sixteens(batch) || !sixteens(most) || most > w.pad {
+        if batch > most || !sixteens(batch) || !sixteens(most) || most + QUERIES > w.pad {
             return Err(format!(
                 "batches of {batch} to {most} tokens; the engine takes multiples of 16, {} at most",
-                w.pad
+                w.pad - QUERIES
             )
             .into());
         }
@@ -813,9 +1038,9 @@ impl Memory {
         let taus = g.memory(cuda.upload(&(0..ctx).map(|p| hp.tau(p)).collect::<Vec<_>>())?)?;
         let ctx = ctx.min(holds);
         let (mut swa, mut fulls, mut rows_of, mut at, mut full) = (vec![], vec![], vec![], vec![], vec![]);
-        // A window's ring has room for a batch's tokens after the window, and the partials of a token for those of the
-        // largest batch's, and of tokens each alone, for the chunks of a window before the ring's end and after it.
-        let (window, mut chunks) = (ring(hp, batch), 1);
+        // A window's ring has room for a batch's tokens after the window, and the scores of tokens each alone for the
+        // tiles of the most rows of a ring, a full slot's as many as it grows to.
+        let (window, mut tiles) = (ring(hp, batch), 1);
         for il in 0..slots {
             let (rows, most) = match swa_of(il) {
                 true => {
@@ -828,15 +1053,23 @@ impl Memory {
                     at.push(At::Full(fulls.len()));
                     fulls.push([cache()?, cache()?]);
                     full.push(il);
-                    (full_rows(batch, ctx), ctx + 16)
+                    (full_rows(batch, ctx), ctx + QUERIES)
                 }
             };
             rows_of.push(rows);
-            chunks = chunks.max(most.div_ceil(CHUNK) + 1).max(2 * hp.n_swa.div_ceil(CHUNK));
+            tiles = tiles.max(most.next_multiple_of(1024) / 16 + 1);
         }
         let windows = || cuda.alloc::<u16>(swa.len() * window * KV).map(RefCell::new);
-        let kv = Kv { windows: [windows()?, windows()?], fulls, rows: rows_of, at, full };
-        let extent = w.layers.iter().map(|l| l.extent).max().unwrap_or(1);
+        let shared = || cuda.alloc::<u16>(1).map(RefCell::new);
+        let kv = Kv {
+            windows: [windows()?, windows()?],
+            shared: [shared()?, shared()?],
+            wide: 0,
+            fulls,
+            rows: rows_of,
+            at,
+            full,
+        };
         let (nh, b) = (HEADS * HEAD, most);
         let qrows = w.layers.first().map_or(1, |l| l.q.rows);
         let kvrows = w.layers.iter().map(|l| l.k.rows.max(l.v.rows)).max().unwrap_or(KV);
@@ -845,44 +1078,42 @@ impl Memory {
         let mut memory = Memory {
             batch: 0,
             most,
+            narrow: batch,
             stack: gf(g)?,
             prelude: gf(g)?,
             bank: gf(g)?,
             ins_y: gf(g)?,
-            ctl: gf(g)?,
             inv: gf(g)?,
             gates: gf(g)?,
-            msgs: gf(g)?,
-            normed: gf(g)?,
+            x_panels: (gu(g)?, gf(g)?),
+            w_panels: (gu(g)?, gf(g)?),
             qproj_act: gf(g)?,
-            kproj_xw: gf(g)?,
+            kproj: gf(g)?,
             vproj: gf(g)?,
             taus,
             ones: gf(g)?,
             q_ffn: gf(g)?,
             r: gf(g)?,
-            bias: f(g, ALONE * extent * HEADS)?,
-            acc: [f(g, (nodes + chunks) * KV)?, f(g, (nodes + chunks) * KV)?, f(g, (nodes + chunks) * KV)?],
-            ml: f(g, (nodes + chunks) * KV)?,
-            partials: nodes + chunks,
+            scores: f(g, tiles * 384)?,
+            tiles,
             att_xn: gf(g)?,
             a: gf(g)?,
             logits_r: gf(g)?,
             ids: gu(g)?,
             wts: gf(g)?,
             places: gu(g)?,
-            x_terms: (gu(g)?, gu(g)?, gf(g)?),
-            terms: (gu(g)?, gu(g)?, gf(g)?),
+            x_q: (gu(g)?, gu(g)?, gf(g)?),
+            act_q: (gu(g)?, gu(g)?, gf(g)?),
             items: gu(g)?,
             toks: gu(g)?,
             rows: gu(g)?,
             items_host: common(g, cuda, 2 * most_items(b))?,
-            toks_host: common(g, cuda, 32 * most_items(b))?,
-            rows_host: common(g, cuda, b * USED)?,
+            seats_host: common(g, cuda, 2 * EXPERTS)?,
+            seats: buffer(g, cuda, 2 * EXPERTS)?,
+            taken: buffer(g, cuda, EXPERTS)?,
             count: g.memory(vec![0u32; 1 + crate::shape::EXPERTS])?,
             stream_of: g.memory(vec![NONE; crate::shape::EXPERTS])?,
             guess: g.memory(vec![NONE; (stream::STAGES - 1) * stream::ROUND])?,
-            out: gf(g)?,
             taps: gf(g)?,
             tapped: vec![],
             logits: f(g, ALONE * hp.n_vocab_padded)?,
@@ -913,11 +1144,11 @@ impl Memory {
             swa,
             embedded: common(g, cuda, b * n)?,
             xn_host: common(g, cuda, b * n)?,
-            xb_host: common(g, cuda, b * n / 2)?,
             ids_host: common(g, cuda, b * USED)?,
             wts_host: common(g, cuda, b * USED)?,
-            parts: common(g, cuda, nodes * b * n)?,
-            ordered: g.memory(vec![0.0f32; nodes * ALONE * n])?,
+            acts: g.memory(vec![0.0f32; b * USED * hp.n_ff_exp])?,
+            cpu: common(g, cuda, b * USED * n)?,
+            picks_host: common(g, cuda, b * USED)?,
             logits_host: common(g, cuda, ALONE * hp.n_vocab_padded)?,
             head_x: common(g, cuda, n)?,
             head_y: common(g, cuda, hp.n_vocab_padded)?,
@@ -940,27 +1171,33 @@ impl Memory {
     /// `b` has, for a model of `hp` and `w`.
     fn batched(&mut self, size: &mut impl Size, hp: &Hp, w: &Weights, b: usize) -> Result<()> {
         let (n, nff, nh) = (hp.n_embd, hp.n_ff_exp, HEADS * HEAD);
-        let (_, rows, _) = visits(hp)?;
+        let (each, rows, _) = visits(hp)?;
+        let bank = each.iter().map(|v| v.bank).max().unwrap_or(0).max(1);
         let qrows = w.layers.first().map_or(1, |l| l.q.rows);
         let kvrows = w.layers.iter().map(|l| l.k.rows.max(l.v.rows)).max().unwrap_or(KV);
         let qkv = w.layers.iter().map(|l| l.qkv.rows).max().unwrap_or(0);
+        // The panels of a batch's inputs, or of three each of tokens each alone, and of the rows of the largest part.
+        let largest = |a: (usize, usize), b: (usize, usize)| (a.0.max(b.0), a.1.max(b.1));
+        let inputs = b.max(3 * ALONE);
+        let x_panels = largest(panels(inputs, n), panels(inputs, nh));
+        let w_panels = if b > FEW { largest(panels(qrows.max(kvrows), n), panels(n, nh)) } else { (0, 0) };
+        // The rows of a batch's pairs, or of tokens' each alone; and quantized, the words of codes and of scales that
+        // as many values take in the wider format.
         let pairs = 32 * most_items(b);
-        let ([inputs, values], of) = match cfg!(feature = "blackwell") {
-            true => ([b * n, pairs.max(USED) * nff], pairs.max(USED)),
-            false => ([64, 64], 1),
-        };
+        let rows_of = pairs.max(USED * b.min(ALONE));
+        let quantized = |values: usize| (values / 4, values / 32);
+        let ((xc, xs), (ac, a_s)) = (quantized(b * n), quantized(rows_of * nff));
         let floats = [
             (&mut self.stack, rows * b * n),
             (&mut self.prelude, b * n),
-            (&mut self.bank, rows * b * n),
-            (&mut self.ins_y, (3 * b * n).max(pairs.max(USED) * n / 2)),
-            (&mut self.ctl, 4 * b * n),
+            (&mut self.bank, bank * b * n),
+            (&mut self.ins_y, (Row::ALL[0] * b).max(Row::ALL[1] * b.min(ALONE)).max(rows_of / 2) * n),
             (&mut self.inv, Inv::ROWS * b),
-            (&mut self.gates, b.max(3 * b.min(ALONE)) * GATES),
-            (&mut self.msgs, 4 * b * n),
-            (&mut self.normed, 3 * b * n),
-            (&mut self.qproj_act, (b * qrows).max(b.min(ALONE) * qkv).max(pairs.max(USED) * nff / 2)),
-            (&mut self.kproj_xw, ((b + 4) * kvrows).max(b * n)),
+            (&mut self.gates, 3 * b.max(8 * b.min(ALONE)) * GATES),
+            (&mut self.x_panels.1, x_panels.1),
+            (&mut self.w_panels.1, w_panels.1),
+            (&mut self.qproj_act, (b * qrows).max(b.min(ALONE) * qkv).max(rows_of * nff / 2)),
+            (&mut self.kproj, (b + 4) * kvrows),
             (&mut self.vproj, (b + 4) * kvrows),
             (&mut self.q_ffn, b * nh.max(n)),
             (&mut self.r, b * HEADS * REL),
@@ -968,9 +1205,8 @@ impl Memory {
             (&mut self.a, b * n),
             (&mut self.logits_r, b * hp.n_expert),
             (&mut self.wts, b * USED),
-            (&mut self.x_terms.2, b),
-            (&mut self.terms.2, of),
-            (&mut self.out, b * n),
+            (&mut self.x_q.2, b),
+            (&mut self.act_q.2, rows_of),
             (&mut self.taps, self.tapped.len() * b * n),
         ];
         for (x, len) in floats {
@@ -979,11 +1215,13 @@ impl Memory {
         let words = [
             (&mut self.ids, b * USED),
             (&mut self.places, b * USED),
-            (&mut self.x_terms.0, inputs / 4),
-            (&mut self.x_terms.1, inputs / 32),
-            (&mut self.terms.0, values / 4),
-            (&mut self.terms.1, values / 32),
+            (&mut self.x_q.0, xc),
+            (&mut self.x_q.1, xs),
+            (&mut self.act_q.0, ac),
+            (&mut self.act_q.1, a_s),
             (&mut self.items, 2 * most_items(b)),
+            (&mut self.x_panels.0, x_panels.0),
+            (&mut self.w_panels.0, w_panels.0),
             (&mut self.toks, pairs),
             (&mut self.rows, b * USED),
         ];
@@ -1003,8 +1241,10 @@ impl Memory {
         }
         g.clear_pages();
         self.batched(&mut Empty { g, cuda }, hp, w, b)?;
+        let (own, wide) = rings(hp, b, self.narrow);
         let kv = Rc::get_mut(&mut self.kv).ok_or("the graph has calls that hold the caches of K and V")?;
-        kv.rewindow(cuda, ring(hp, b), pos, hp.n_swa)?;
+        kv.widen(cuda, wide)?;
+        kv.rewindow(cuda, own, pos, hp.n_swa)?;
         self.batched(&mut Make { g, cuda }, hp, w, b)?;
         self.batch = b;
         Ok(())
@@ -1015,13 +1255,13 @@ impl Memory {
     pub fn bytes(&mut self, hp: &Hp, w: &Weights, b: usize, granule: usize) -> Result<usize> {
         let mut count = Count { bytes: 0, granule };
         self.batched(&mut count, hp, w, b)?;
-        let rings = (self.swa.len() * ring(hp, b) * KV * size_of::<u16>()).next_multiple_of(granule);
-        Ok(count.bytes + 2 * rings)
+        let (own, wide) = rings(hp, b, self.narrow);
+        let bytes = |rows: usize| (rows * KV * size_of::<u16>()).next_multiple_of(granule);
+        Ok(count.bytes + 2 * (bytes(self.swa.len() * own) + bytes(wide)))
     }
 
     /// Makes the nodes hold the positions of the slots of full attention of sequences of `ctx` at most, in `g`, by
-    /// `cuda`, in the memory of each of `nodes`, whose places have `threads` each, of rings of `rows` rows at most and
-    /// windows of `window` positions: the GPU's rings hold the window of each token, and the nodes all positions. This
+    /// `cuda`, in the memory of each of `nodes`, of rings of `rows` rows at most and windows of `window` positions: the GPU's rings hold the window of each token, and the nodes all positions. This
     /// thread makes each node's memory on a CPU of the node's, and goes back to CPU `home` after, or to any.
     #[allow(clippy::too_many_arguments)]
     pub fn far<E>(
@@ -1029,12 +1269,11 @@ impl Memory {
         g: &mut G<E>,
         cuda: &Cuda,
         nodes: &[kernite_graph_engine::Node],
-        threads: &[usize],
         (ctx, rows, window): (usize, usize, usize),
         home: Option<usize>,
     ) -> Result<()> {
         let (fulls, batch) = (self.kv.full.len(), self.batch);
-        self.far = Some(Far::new(g, cuda, nodes, threads, fulls, batch, (ctx, rows, window), home)?);
+        self.far = Some(Far::new(g, cuda, nodes, fulls, batch, (ctx, rows, window), home)?);
         Ok(())
     }
 
@@ -1067,19 +1306,15 @@ impl Memory {
         self.batched(&mut Make { g, cuda }, hp, w, self.batch)
     }
 
-    /// Makes room in `g`, by `cuda`, for the partials of the attention of [`ALONE`] tokens each alone, where it has
+    /// Makes room in `g`, by `cuda`, for the scores of the attention of [`ALONE`] tokens each alone, where it has
     /// none: it drops the calls of each page of the graph then.
     pub fn alone<E>(&mut self, g: &mut G<E>, cuda: &Cuda) -> Result<()> {
-        let partials = ALONE * self.partials * KV;
-        if self.ml.len() >= partials {
+        let scores = self.tiles * 3072;
+        if self.scores.len() >= scores {
             return Ok(());
         }
         g.clear_pages();
-        let make = &mut Make { g, cuda };
-        for acc in &mut self.acc {
-            make.gpu(acc, partials)?;
-        }
-        make.gpu(&mut self.ml, partials)
+        Make { g, cuda }.gpu(&mut self.scores, scores)
     }
 
     /// Makes room for a drafter's cycles in `g`, by `cuda`: of each ring, its history after each token of a step of
@@ -1136,8 +1371,8 @@ impl Memory {
         self.most
     }
 
-    /// The rows of each cache of full attention, where there is one: the sequence it holds, and the 16 positions after
-    /// it, at most.
+    /// The rows of each cache of full attention, where there is one: the sequence it holds, and the [`QUERIES`]
+    /// positions after it, at most.
     pub fn rows(&self) -> Option<usize> {
         self.kv.full_rows()
     }
@@ -1152,7 +1387,7 @@ impl Memory {
             return usize::MAX;
         }
         let rows = (bytes / (KV * size_of::<u16>())).saturating_sub(old) / caches + old;
-        (rows / 1024 * 1024).saturating_sub(16)
+        (rows / 1024 * 1024).saturating_sub(QUERIES)
     }
 
     /// The bytes of the GPU's memory that making the caches of full attention `rows` rows each takes while they are
@@ -1193,67 +1428,60 @@ pub type G<E = Given> = Graph<'static, Gpu, E>;
 /// The engine's graph as [`Graph::write`] lends it, whose calls borrow the [`Given`], `&'e`.
 pub type W<'e> = Writing<'e, 'static, Gpu, Given>;
 
-/// Where an input of the attention is: the current stream, a mix of the streams, or a controller's output; each a row
-/// of `t` tokens.
+/// The rows of [`Memory::ins_y`], `[t][n]` each, before the experts' outputs take their place: the controllers'
+/// outputs, 3; the mixes of the attention's inputs, 3 or 1; and the messages of the pass before, 4. Of a batch, 3
+/// inputs are from row 1 on, so that each controller's output takes the place of the input of the one before, in a
+/// launch of its own; of tokens each alone, of a few rows, they are apart, for one launch.
+struct Row;
+
+impl Row {
+    const CTL: usize = 0;
+    /// The rows of a batch, and of tokens each alone.
+    const ALL: [usize; 2] = [8, 10];
+
+    /// The first of the attention's inputs, of which there are so many.
+    fn ins(inputs: usize, alone: bool) -> usize {
+        if inputs == 3 && !alone { 1 } else { 3 }
+    }
+
+    /// The first of the messages.
+    fn msgs(alone: bool) -> usize {
+        Row::ALL[usize::from(alone)] - 4
+    }
+}
+
+/// Where an input of the attention is: the current stream, a row of `t` tokens of the stack, or a [`Row`] of the
+/// visit's, a mix of the streams or a controller's output.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Input {
     Stack(usize),
-    Ins(usize),
-    Ctl(usize),
+    Own(usize),
 }
 
-/// Where a controller's input is: the current stream, a mix of the streams, or the experts' input.
+/// Where controllers' inputs are, of each token: in so many mixes of the streams, a controller's each or one of all, or
+/// the experts' input.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Cur {
-    Stack(usize),
     Ins(usize),
     Ffn,
 }
 
-/// The part of `rows` rows of `size` floats from `at` on.
-fn cur<'a>(
-    stack: &'a Mem<Buffer<f32>>,
-    ins: &'a Mem<Buffer<f32>>,
-    ffn: &'a Mem<Buffer<f32>>,
-    size: usize,
-    at: Cur,
-    rows: usize,
-) -> Read<'a, Buffer<f32>> {
-    match at {
-        Cur::Stack(row) => stack.part(row * size..(row + rows) * size),
-        Cur::Ins(row) => ins.part(row * size..(row + rows) * size),
-        Cur::Ffn => ffn.part(..rows * size),
-    }
-}
-
-/// The part of `size` floats that `input` is.
-fn input<'a>(
-    stack: &'a Mem<Buffer<f32>>,
-    ins: &'a Mem<Buffer<f32>>,
-    ctl: &'a Mem<Buffer<f32>>,
-    size: usize,
-    at: Input,
-) -> Read<'a, Buffer<f32>> {
-    match at {
-        Input::Stack(row) => stack.part(row * size..(row + 1) * size),
-        Input::Ins(row) => ins.part(row * size..(row + 1) * size),
-        Input::Ctl(row) => ctl.part(row * size..(row + 1) * size),
-    }
-}
-
-/// A token's three inputs, `inputs`, as one part, and the floats from one to the next: one row where they are one,
-/// else three rows of `ins` or of `ctl` in a row.
+/// A token's three inputs, `inputs`, of `size` floats each, as one part of the stack or of the visit's rows, `own`, and
+/// the floats from one to the next: one row where they are one, else three rows after another.
 fn inputs_of<'a>(
     stack: &'a Mem<Buffer<f32>>,
-    ins: &'a Mem<Buffer<f32>>,
-    ctl: &'a Mem<Buffer<f32>>,
+    own: &'a Mem<Buffer<f32>>,
     size: usize,
     inputs: [Input; 3],
 ) -> Result<(Read<'a, Buffer<f32>>, usize)> {
     match inputs {
-        [a, b, c] if a == b && b == c => Ok((input(stack, ins, ctl, size, a), 0)),
-        [Input::Ins(0), Input::Ins(1), Input::Ins(2)] => Ok((ins.part(..3 * size), size)),
-        [Input::Ctl(0), Input::Ctl(1), Input::Ctl(2)] => Ok((ctl.part(..3 * size), size)),
+        [a, b, c] if a == b && b == c => Ok(match a {
+            Input::Stack(row) => (stack.part(row * size..(row + 1) * size), 0),
+            Input::Own(row) => (own.part(row * size..(row + 1) * size), 0),
+        }),
+        [Input::Own(a), Input::Own(b), Input::Own(c)] if b == a + 1 && c == a + 2 => {
+            Ok((own.part(a * size..(c + 1) * size), size))
+        }
         _ => Err("a token's inputs are neither one row nor three in a row".into()),
     }
 }
@@ -1297,7 +1525,10 @@ fn mix(
     queries: usize,
     (tokens, inverses): (usize, bool),
 ) -> Done {
-    let (g, n) = (Grid::of([1, queries, tokens], [576, 1, 1]), n / 4);
+    if n > 2304 {
+        return Err(format!("a mix of {n} channels, of 2304 at most").into());
+    }
+    let (g, n) = (Grid::of([1, queries, tokens], [16, 18, 1]), n / 4);
     let v = &k.vector;
     match (s, inverses) {
         (1, false) => v.mix::<1, 0>(g, stack, q, out, inv, n, tokens, queries, eps)?,
@@ -1321,31 +1552,16 @@ fn mix(
 /// `gemm` of more.
 fn product(k: &Kernels, d: &Dense, x: &impl Reads<f32>, y: &mut impl Writes<f32>, tokens: usize) -> Done {
     match tokens {
-        1 => gemv(k, d, x, y, Tokens::one(d.rows))?,
-        _ => rows_product(k, d, &(0..d.rows), x, y, tokens)?,
+        1 => gemv(k, d, x, y, Tokens::one(d.rows)),
+        _ => gemm(k, &d.w, x, y, (d.rows, d.k), tokens),
     }
-    Ok(())
 }
 
-/// The product of a batch's `tokens` rows of `x` and rows `at` of `d`.
-fn rows_product(
-    k: &Kernels,
-    d: &Dense,
-    at: &Range<usize>,
-    x: &impl Reads<f32>,
-    y: &mut impl Writes<f32>,
-    tokens: usize,
-) -> Done {
-    let w = d.w.part(at.start * d.k / 2..at.end * d.k / 2)?;
-    gemm(k, &w, x, y, (at.len(), d.k), tokens)
-}
-
-/// `y`, the products of the `tokens` rows of `x` and `rows` of `w`, of `values` each. By `gemm_shared`, a block for
-/// each 128 rows and 128 tokens that stages both in shared memory, where the blocks are 5 for each 4 SMs at least: the
-/// q of a batch of 2048 took 789 us, the o 437 and the k and v 140, where `gemm` took 955, 520 and 196; of 512 tokens,
-/// 72 blocks of an o, 182 us, where `gemm` took 147. Else by `gemm`: a block for each 64 rows and 32 tokens, of 4
-/// warps that split each row's values where the blocks are fewer than 16 an SM, as of a controller's `down`, which
-/// took 135 us of a warp and 52 of 4; else of one, as the blocks of an SM then keep more of the tokens' tile in L1.
+/// `y`, the products of the `tokens` rows of `x` and `rows` of `w`, of `values` each, each sum one chain of `mma`s, as
+/// [`dense`](ik_gpu::dense) has it, the same bit for bit of any count of tokens. Of [`FEW`] tokens at most, of a
+/// matrix that `tokens` takes, by [`products_of`]; else by `gemm_shared`, a block for each 128 rows and 128 tokens that
+/// stages both in shared memory: the q of a batch of 2048 took 789 us, the o 437 and the k and v 140; of 512 tokens,
+/// 72 blocks of an o, 182 us.
 pub(crate) fn gemm(
     k: &Kernels,
     w: &impl Reads<u32>,
@@ -1354,18 +1570,17 @@ pub(crate) fn gemm(
     (rows, values): (usize, usize),
     tokens: usize,
 ) -> Done {
-    let (quads, runs) = (rows / 4, values / 8);
-    let staged = [rows.div_ceil(128), tokens.div_ceil(128), 1];
-    if 4 * staged[0] * staged[1] >= 5 * k.sms {
-        let grid = Grid::of(staged, [4, 8, 8]).with_shared(49728);
-        return Ok(k.dense.gemm_shared(grid, w, x, y, quads, runs, tokens)?);
+    let fits = rows.is_multiple_of(8) && values.is_multiple_of(128) && values <= TOKEN_VALUES[0];
+    if tokens <= FEW && fits {
+        let places = [0, tokens * values, ONE, ONE, 0, 0];
+        return products_of::<0>(k, w, (rows, values), (x, x), y, 0.0, places, Tokens::of(tokens, values, rows), ALL);
     }
-    let blocks = [rows.div_ceil(64), tokens.div_ceil(32), 1];
-    Ok(match blocks[0] * blocks[1] < 16 * k.sms {
-        true => k.dense.gemm::<4>(Grid::of(blocks, [4, 8, 4]), w, x, y, quads, runs, tokens),
-        false => k.dense.gemm::<1>(Grid::of(blocks, [4, 8, 1]), w, x, y, quads, runs, tokens),
-    }?)
+    let grid = Grid::of([rows.div_ceil(128), tokens.div_ceil(128), 1], [4, 8, 8]).with_shared(49728);
+    Ok(k.dense.gemm_shared(grid, w, x, y, rows / 4, values / 8, tokens)?)
 }
+
+/// The tokens of a product that [`gemm`] gives `tokens`, by blocks of 8.
+const FEW: usize = 32;
 
 /// The keys of a token at position `pos` of a cache of `cap` rows and a window of `window`: the runs of their rows, to
 /// the ring's end and past it, each its first row and count.
@@ -1376,22 +1591,28 @@ fn keys(pos: usize, cap: usize, window: usize) -> [(usize, usize); 2] {
     [(row, first), (0, total - first)]
 }
 
-/// The chunks of `partials` of the keys of `t` tokens each alone at positions `pos` on, of a cache of `cap` rows, a
-/// multiple of [`CHUNK`], and a window of `window`: the row the first starts at, and how many, one after another round
-/// the ring's end, hold the keys of any. The last token's row is the first of all, and a token's keys reach as many
-/// rows on as it is before the last, and its keys' count. Keys that the ring's end does not part end where the last
-/// chunk does, or the first starts at row 0; those that it parts are in the ring's own chunks, which none runs past.
-fn chunks(pos: usize, t: usize, cap: usize, window: usize) -> (usize, usize) {
+/// The tiles of 16 positions of the keys of `t` tokens each alone at positions `pos` on, of a cache of `cap` rows and a
+/// window of `window`, as `scores` and `chain` take them: the last token's, and how many from it down, to that of the
+/// first token's first key, or of the position of the ring's last row, the oldest it holds.
+fn tiles(pos: usize, t: usize, cap: usize, window: usize) -> (usize, usize) {
     let last = pos + t.max(1) - 1;
-    let start = cap - 1 - last % cap;
-    let span = (pos..=last).map(|p| last - p + (p + 1).min(window).min(cap)).max().unwrap_or(0).min(cap);
-    let end = start + span;
-    if end <= cap {
-        let count = span.div_ceil(CHUNK);
-        return (end.saturating_sub(count * CHUNK), count);
-    }
-    let base = start / CHUNK * CHUNK;
-    (base, (end - base).div_ceil(CHUNK).min(cap / CHUNK))
+    let oldest = (pos + 1).saturating_sub(window).max((last + 1).saturating_sub(cap));
+    (last / 16, last / 16 - oldest / 16 + 1)
+}
+
+/// The copies of the rows of positions `at` of a ring of `old` rows to one of `cap`: of each run of them that neither
+/// ring wraps within, its first row in each, and how many. A ring of `cap` rows has position `p` at row `cap - 1 - p %
+/// cap`.
+fn moves(at: Range<usize>, old: usize, cap: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+    let mut a = at.start;
+    std::iter::from_fn(move || {
+        (a < at.end).then(|| {
+            let b = at.end.min(a + old - a % old).min(a + cap - a % cap);
+            let run = (old - 1 - (b - 1) % old, cap - 1 - (b - 1) % cap, b - a);
+            a = b;
+            run
+        })
+    })
 }
 
 /// The runs of a batch's `tokens`, at positions `pos` on, whose rows of a cache of `cap` rows, `tokens` at least, go
@@ -1415,18 +1636,19 @@ fn picked(ids: &[u32]) -> [u32; EXPERTS] {
     picked
 }
 
-/// Experts of a batch in slots, as `group_nvfp4` and `group_mxfp8` take them, in sections: of each pair of a token and
-/// an expert of `ids` `[tokens][8]`, `picked` of each expert, whose expert `places` gives a section and a slot, in
-/// items of 32 of a slot, `items[2 y]` the slot and `items[2 y + 1]` the expert, each section's after those of the
-/// sections before, its slots in order, and each slot's pairs in the order of `ids`. Of a section of `count` items
-/// from item `first` on, pair `i` of item `first + y` is row `32 first + 8 (y + (i / 8) count) + i % 8`: its token at
-/// that row of `toks`, `u32::MAX` where the item has fewer pairs, and the row at the pair's place of `rows`, which the
-/// others keep. `counts[s]` takes the count of section `s`, and of none after the last. Experts of one section have
-/// slots of their own.
+/// The items of a batch's experts in slots, as [`products`] takes them, in sections: of the pairs of a token and an
+/// expert, `picked` of each expert, whose expert `places` gives a section and a slot, in items of 32 of a slot, `items[2
+/// y]` the slot and `items[2 y + 1]` the expert, each section's after those of the sections before, its slots in order.
+/// Of a section of `count` items from item `first` on, pair `i` of item `first + y` is row `32 first + 8 (y + (i / 8)
+/// count) + i % 8`: `seats[2 e]` is the row of the first pair of expert `e`, or [`NONE`] of one that no section has,
+/// and `seats[2 e + 1]` how far a run of 8 of an item's rows is past the run before, by which [`seat`] gives each pair
+/// its row. `counts[s]` takes the count of section `s`, and of none after the last. Experts of one section have slots of
+/// their own.
+///
+/// [`seat`]: ik_gpu::experts::kernels
 fn group(
-    ids: &[u32],
     (places, picked): (&[(u32, u32); EXPERTS], &[u32; EXPERTS]),
-    (items, toks, rows): (&mut [u32], &mut [u32], &mut [u32]),
+    (items, seats): (&mut [u32], &mut [u32]),
     counts: &mut [u32],
 ) -> std::result::Result<(), String> {
     let mut order: Vec<usize> = (0..EXPERTS).filter(|&e| places[e].0 != NONE && picked[e] > 0).collect();
@@ -1437,149 +1659,124 @@ fn group(
         *section += picked[e].div_ceil(32);
     }
     let end = counts.iter().sum::<u32>() as usize;
-    if 2 * end > items.len() || 32 * end > toks.len() || rows.len() < ids.len() {
+    if 2 * end > items.len() || seats.len() != 2 * EXPERTS {
         return Err(format!("{end} items of experts in slots, for room of {}", items.len() / 2));
     }
-    // Of each expert in a slot, the row of its first pair and the rows that a pair 8 on in its item is past it, 8 of
-    // its section's count, and how many of its pairs have rows: pair `r` of an expert is pair `r % 32` of its item
-    // `r / 32`. Of each, its items, and the rows past its last pair, none. The pairs then take their rows in one pass:
-    // of a batch of 2048 tokens, the host's call took 93 us, where with the pairs sorted first it took 150.
-    let mut at = [(NONE, 0u32, 0u32); EXPERTS];
+    seats.fill(NONE);
     let (mut first, mut y, mut section) = (0, 0, 0);
     for &e in &order {
         let (s, slot) = places[e];
         if s != section {
             (first, y, section) = (first + counts[section as usize] as usize, 0, s);
         }
-        let (count, mine) = (counts[s as usize], picked[e].div_ceil(32) as usize);
-        at[e] = ((32 * first + 8 * y) as u32, 8 * count, 0);
+        let mine = picked[e].div_ceil(32) as usize;
+        seats[2 * e..2 * e + 2].copy_from_slice(&[(32 * first + 8 * y) as u32, 8 * counts[s as usize]]);
         for item in items[2 * (first + y)..2 * (first + y + mine)].as_chunks_mut::<2>().0 {
             *item = [slot, e as u32];
         }
-        for r in picked[e]..32 * mine as u32 {
-            toks[(at[e].0 + 8 * (r >> 5) + (r >> 3 & 3) * at[e].1 + (r & 7)) as usize] = u32::MAX;
-        }
         y += mine;
     }
-    for (p, &id) in ids.iter().enumerate() {
-        let Some((first, apart, done)) = at.get_mut(id as usize).filter(|a| a.0 != NONE) else { continue };
-        let r = *done;
-        if r >= picked[id as usize] {
-            return Err("a batch of more pairs than were picked".into());
-        }
-        let row = *first + 8 * (r >> 5) + (r >> 3 & 3) * *apart + (r & 7);
-        (*done, toks[row as usize], rows[p]) = (r + 1, p as u32 / USED as u32, row);
-    }
     Ok(())
 }
 
-/// The scales of a bank of experts in slots, of NVFP4 or of MXFP8.
-enum Scales<'a> {
-    Nvfp4(&'a Buffer<u16>),
-    Mxfp8(&'a Buffer<u8>),
-}
-
-impl Bank {
-    /// Its codes and scales.
-    fn parts(&self) -> (&Buffer<u32>, Scales<'_>) {
-        match self {
-            Bank::Nvfp4(codes, scales) => (codes, Scales::Nvfp4(scales)),
-            Bank::Mxfp8(codes, scales) => (codes, Scales::Mxfp8(scales)),
-        }
-    }
-}
-
-/// The memory of the two terms of NVFP4 of the rows that [`products`] multiplies: codes, scales and factors.
+/// The memory of rows quantized as [`ik_gpu::experts`] has them: the codes, the scales of their steps, and their global
+/// scales, which NVFP4 alone has.
 type Quantized = (Mem<Buffer<u32>>, Mem<Buffer<u32>>, Mem<Buffer<f32>>);
 
-/// The rows that [`products`] multiplies as two terms of NVFP4, codes, scales and factors, which [`quantize`] writes.
-type Terms<'a, 'b> =
+/// Those rows, as a call reads them, and as one writes them.
+type QuantizedRef<'a, 'b> = (&'a Part<&'b Buffer<u32>>, &'a Part<&'b Buffer<u32>>, &'a Part<&'b Buffer<f32>>);
+type QuantizedMut<'a, 'b> =
     (&'a mut Part<&'b mut Buffer<u32>>, &'a mut Part<&'b mut Buffer<u32>>, &'a mut Part<&'b mut Buffer<f32>>);
 
-/// Those terms, as [`products`] reads them.
-type ReadTerms<'a, 'b> = (&'a Part<&'b Buffer<u32>>, &'a Part<&'b Buffer<u32>>, &'a Part<&'b Buffer<f32>>);
-
-/// Whether the GPU multiplies experts of `format` in FP4, with `UP` their gate and up, else their down: of NVFP4,
-/// where 4 of the products' tiles of 64 rows go into a block.
-fn fp4<const UP: usize>(hp: &Hp, format: Format) -> bool {
-    let tiles = [hp.n_embd / 64, hp.n_ff_exp / 32][UP];
-    cfg!(feature = "blackwell") && format == Format::Nvfp4 && tiles.is_multiple_of(4)
-}
-
-/// Of experts that the GPU multiplies in FP4, [`fp4`], the two terms of NVFP4 of each of `rows` rows of `x` into
-/// `terms`, which [`products`] multiplies: with `UP`, of the tokens' inputs, f32 `[rows][n]`, which gate and up
-/// multiply, once a visit; else of the pairs' activations, f16 two a word `[rows][nff / 2]`, which down multiplies.
-/// Of 2048 tokens, each round of a visit's took 36 us where it wrote the inputs' again.
-fn quantize<const UP: usize>(
+/// Quantizes `rows` rows of `len` values of `x` to `format` into `to`, as `ik_model::numerics` does.
+fn quantize<const HALF: usize>(
     k: &Kernels,
-    hp: &Hp,
     format: Format,
     x: &impl Reads<f32>,
-    rows: usize,
-    terms: (&mut impl Writes<u32>, &mut impl Writes<u32>, &mut impl Writes<f32>),
+    (rows, len): (usize, usize),
+    (codes, scales, gs): (&mut impl Writes<u32>, &mut impl Writes<u32>, &mut impl Writes<f32>),
 ) -> Done {
-    if !fp4::<UP>(hp, format) || rows == 0 {
+    if rows == 0 {
         return Ok(());
     }
-    #[cfg(feature = "blackwell")]
-    {
-        let ((xc, xs, xg), ex) = (terms, &k.experts);
-        let (q, steps) = (Grid::of([1, rows.div_ceil(4), 1], [32, 4, 1]), [hp.n_ff_exp, hp.n_embd][UP] / 64);
-        let [steps, rows] = [steps, rows].map(|v| v as u32);
-        match UP {
-            1 => ex.quantize::<0>(q, x, xc, xs, xg, steps, rows)?,
-            _ => ex.quantize::<1>(q, x, xc, xs, xg, steps, rows)?,
+    let steps = len / step(format);
+    match format {
+        Format::Nvfp4 => {
+            let g = Grid::of([rows, 1, 1], [4, steps.next_multiple_of(8), 1]);
+            k.experts.quantize_nvfp4::<HALF>(g, x, codes, scales, gs, rows as u32, steps as u32)?
+        }
+        Format::Mxfp8 => {
+            let g = Grid::of([rows, steps.div_ceil(4), 1], [4, 8, 4]);
+            k.experts.quantize_mxfp8::<HALF>(g, x, codes, scales, rows as u32, steps as u32)?
         }
     }
-    #[cfg(not(feature = "blackwell"))]
-    let _ = (k, x, terms);
     Ok(())
 }
 
-/// The products of `count` items of 32 pairs of a bank of `slots` slots, its `codes` and `scales`, whose experts have
-/// `factors`, of `items` and `toks` as [`group`] gives them: with `UP`, gate and up of the pairs' tokens of `x`
-/// `[tokens][n]`, into the SITU of each pair's in `out` `[pairs][nff / 2]`, f16 two a word; else down of the pairs'
-/// rows of `x`, so written, into `out` `[pairs][n / 2]`, BF16 two a word. Of experts that the GPU multiplies in FP4,
-/// [`fp4`], `group_fp4` multiplies the rows' `terms` that [`quantize`] wrote; else the products take `x` as it is, in
-/// f16.
+/// The products of `count` items of 32 pairs of the experts of `format` in the `slots` slots of `bank`, of `factors`,
+/// of `items` and `toks` as [`group`] gives them, for `tokens` tokens: with `UP`, gate and up of the pairs' tokens'
+/// inputs, `x`, into the SITU of each pair's in `out` `[pairs][nff]`; else down of the pairs' activations, `x`, into
+/// `out` `[pairs][n]`.
 #[allow(clippy::too_many_arguments)]
 fn products<const UP: usize>(
     k: &Kernels,
     hp: &Hp,
-    (codes, scales): (&Buffer<u32>, Scales<'_>),
+    (bank, slots): (&Bank, usize),
     factors: &Buffer<f32>,
-    slots: usize,
     (items, toks): (&impl Reads<u32>, &impl Reads<u32>),
-    x: &impl Reads<f32>,
+    (xc, xs, xg): (&impl Reads<u32>, &impl Reads<u32>, &impl Reads<f32>),
     out: &mut impl Writes<f32>,
-    count: usize,
-    tokens: usize,
-    terms: (&impl Reads<u32>, &impl Reads<u32>, &impl Reads<f32>),
+    (format, count, tokens): (Format, usize, usize),
 ) -> Done {
     if count == 0 {
         return Ok(());
     }
     let (n, nff, beta, lb, ex) = (hp.n_embd, hp.n_ff_exp, hp.situ_beta, hp.situ_lb, &k.experts);
-    let (tiles, [quads, groups, slots, last]) = match UP {
-        1 => (nff / 32, [nff / 4, n / 32, slots, tokens]),
-        _ => (n / 64, [n / 4, nff / 32, slots, 32 * count]),
-    };
-    let g = Grid::of([tiles, count, 1], [4, 8, 1]);
-    match scales {
-        // Of the GPU's FP4, 4 of `group_nvfp4`'s blocks in one, of the tiles of 64 rows, where they go into 4.
-        #[cfg(feature = "blackwell")]
-        Scales::Nvfp4(s) if fp4::<UP>(hp, Format::Nvfp4) => {
-            let ((xc, xs, xg), steps) = (terms, groups / 2);
-            let g = Grid::of([tiles / 4, count, 1], [4, 8, 4]);
-            ex.group_fp4::<UP>(g, codes, s, factors, items, toks, xc, xs, xg, out, quads, steps, slots, last, beta, lb)?
-        }
-        Scales::Nvfp4(s) => {
-            let (_, steps) = (terms, groups / 2);
-            ex.group_nvfp4::<UP>(g, codes, s, factors, items, toks, x, out, quads, steps, slots, last, beta, lb)?
-        }
-        Scales::Mxfp8(s) => {
-            ex.group_mxfp8::<UP>(g, codes, s, factors, items, toks, x, out, quads, groups, slots, last, beta, lb)?
-        }
+    let (rows, len, outs) = [(n, nff, n), (2 * nff, n, nff)][UP];
+    let g = Grid::of([rows.div_ceil(256), count, 1], PRODUCT);
+    let (c, s) = (&bank.codes, &bank.scales);
+    let [tiles, steps, slots, quads, tokens] =
+        [rows / 16, len / step(format), slots, outs / 4, tokens].map(|v| v as u32);
+    match format {
+        Format::Nvfp4 => ex.batch::<UP, 0>(
+            g, c, s, factors, items, toks, xc, xs, xg, out, tiles, steps, slots, quads, tokens, beta, lb,
+        )?,
+        Format::Mxfp8 => ex.batch::<UP, 1>(
+            g, c, s, factors, items, toks, xc, xs, xg, out, tiles, steps, slots, quads, tokens, beta, lb,
+        )?,
+    }
+    Ok(())
+}
+
+/// The products of `tokens` tokens each alone of their experts in the `slots` slots of `bank`, of `factors`, expert
+/// `ids[t][k]` in slot `places[t][k]` where it has one: with `UP`, gate and up of the tokens' inputs, `x`, into the
+/// SITU of each pair in `out` `[tokens][8][nff]`; else down of the pairs' activations, `x`, into `out`
+/// `[tokens][8][n]`.
+#[allow(clippy::too_many_arguments)]
+fn alone<const UP: usize>(
+    k: &Kernels,
+    hp: &Hp,
+    (bank, slots): (&Bank, usize),
+    factors: &Buffer<f32>,
+    (ids, places): (&impl Reads<u32>, &impl Reads<u32>),
+    (xc, xs, xg): (&impl Reads<u32>, &impl Reads<u32>, &impl Reads<f32>),
+    out: &mut impl Writes<f32>,
+    (format, tokens): (Format, usize),
+) -> Done {
+    let (n, nff, beta, lb, ex) = (hp.n_embd, hp.n_ff_exp, hp.situ_beta, hp.situ_lb, &k.experts);
+    // A pair's row of `x` is its token's, or its own.
+    let (rows, len, outs, [each, a_token]) = [(n, nff, n, [1, USED]), (2 * nff, n, nff, [0, 1])][UP];
+    let g = Grid::of([tokens, USED, rows.div_ceil(64)], PRODUCT);
+    let (c, s) = (&bank.codes, &bank.scales);
+    let [tiles, steps, slots, each, a_token, outs] =
+        [rows / 16, len / step(format), slots, each, a_token, outs / 2].map(|v| v as u32);
+    match format {
+        Format::Nvfp4 => ex.alone::<UP, 0>(
+            g, c, s, factors, ids, places, xc, xs, xg, out, tiles, steps, slots, each, a_token, outs, beta, lb,
+        )?,
+        Format::Mxfp8 => ex.alone::<UP, 1>(
+            g, c, s, factors, ids, places, xc, xs, xg, out, tiles, steps, slots, each, a_token, outs, beta, lb,
+        )?,
     }
     Ok(())
 }
@@ -1614,11 +1811,10 @@ impl Memory {
                 format!("{tokens} tokens each alone; the engine takes {ALONE} at most, of the GPU's weights").into()
             );
         }
-        if alone && m.ml.len() < tokens * m.partials * KV {
-            return Err(format!(
-                "{tokens} tokens each alone, of room for the partials of one: `Memory::alone` makes it"
-            )
-            .into());
+        if alone && tokens > 1 && m.scores.len() < m.tiles * 3072 {
+            return Err(
+                format!("{tokens} tokens each alone, of room for the scores of one: `Memory::alone` makes it").into()
+            );
         }
         let hp = &given.hp;
         let (n, eps, t) = (hp.n_embd, hp.eps, tokens);
@@ -1668,7 +1864,7 @@ impl Memory {
             k.vision.raw_rows(Grid::of([t, 1, 1], [576, 1, 1]), &x, &mut y, (n / 4) as u32, 0, t32)
         });
         gpu.call(g, (m.a.part(..tn), m.stack.part_mut(..tn)), move |(x, mut y)| {
-            k.dense.rms_norm(norms(t), &x, &w.tok_norm, &mut y, n, t32, n, eps)
+            k.products.norm(norms(t), &x, &w.tok_norm, &mut y, (n / 4) as u32, t32, eps)
         });
         // A picture's rows go in as they are, not normed: of a step that has one.
         let access = (m.token.part(..t), m.a.part(..tn), m.stack.part_mut(..tn));
@@ -1733,82 +1929,105 @@ impl Memory {
                 let s = v.bank;
                 let access = (
                     m.bank.part(..s * tn),
-                    (m.msgs.part_mut(..4 * tn), m.inv.part_mut(Inv::MSGS * t..(Inv::MSGS + 4) * t)),
+                    (
+                        m.ins_y.part_mut(Row::msgs(alone) * tn..(Row::msgs(alone) + 4) * tn),
+                        m.inv.part_mut(Inv::MSGS * t..(Inv::MSGS + 4) * t),
+                    ),
                 );
                 gpu.call(g, access, move |(bank, (mut msgs, mut inv))| {
                     let msg_q = &w.layers[ip].controllers.as_ref().ok_or("no controllers")?.msg_q;
-                    mix(k, s, &bank, msg_q, (&mut msgs, &mut inv), (n, eps), 4, (t, !alone))
+                    mix(k, s, &bank, msg_q, (&mut msgs, &mut inv), (n, eps), 4, (t, true))
                 });
             }
             // The attention's inputs.
             let mut inputs = [Input::Stack(v.x); 3];
             if let Some((_, queries)) = &l.attn_q {
                 let (s, queries) = (v.x + 1, *queries);
-                let outs = (m.ins_y.part_mut(..queries * tn), m.inv.part_mut(Inv::INS * t..(Inv::INS + queries) * t));
+                let ins = Row::ins(queries, alone);
+                let to = m.ins_y.part_mut(ins * tn..(ins + queries) * tn);
+                let outs = (to, m.inv.part_mut(Inv::INS * t..(Inv::INS + queries) * t));
                 gpu.call(g, (m.stack.part(..s * tn), outs), move |(stack, (mut ins, mut inv))| {
                     let aq = &w.layers[ip].attn_q.as_ref().ok_or("no queries")?.0;
-                    mix(k, s, &stack, aq, (&mut ins, &mut inv), (n, eps), queries, (t, !alone))
+                    mix(k, s, &stack, aq, (&mut ins, &mut inv), (n, eps), queries, (t, true))
                 });
-                inputs = [0, 1, 2].map(|j| Input::Ins(j.min(queries - 1)));
+                inputs = [0, 1, 2].map(|j| Input::Own(ins + j.min(queries - 1)));
             }
             if lp {
-                let curs = [0, 1, 2].map(|c| match inputs[if swa { 0 } else { c }] {
-                    Input::Ins(row) => Cur::Ins(row),
-                    _ => Cur::Stack(v.x),
-                });
-                // Of tokens each alone, the three at once, where their inputs are one, or one row after another.
-                let step = match curs {
-                    [a, b, c] if a == b && b == c => Some(0),
-                    [Cur::Ins(a), Cur::Ins(b), Cur::Ins(c)] if b == a + 1 && c == b + 1 => Some(1),
-                    _ => None,
+                // Of a sliding window's, the one mix; of full attention, a mix each.
+                let rows = match (&l.attn_q, swa) {
+                    (Some(_), true) => 1,
+                    (Some((_, 3)), false) => 3,
+                    _ => return Err(format!("controllers of layer {ip}, whose inputs are no mixes").into()),
                 };
-                match step.filter(|_| alone) {
-                    Some(step) => m.control(g, given, gpu, ip, 0..3, curs[0], step, (t, alone)),
-                    None => {
-                        for (c, &cur) in curs.iter().enumerate() {
-                            m.control(g, given, gpu, ip, c..c + 1, cur, 0, (t, alone));
-                        }
-                    }
-                }
-                inputs = [0, 1, 2].map(Input::Ctl);
+                m.control(g, given, gpu, ip, 0..3, Cur::Ins(rows), (t, alone));
+                inputs = [0, 1, 2].map(|j| Input::Own(Row::CTL + j));
             }
             let nin = if swa && !lp { 1 } else { 3 };
             let at_nodes = given.qkv.get(ip).ok_or("a layer past the projections")?;
-            if alone && at_nodes.is_empty() {
-                // A token's projections at once, each of its own input, which it norms: of tokens each alone, each
-                // token's one after another.
-                let (x, apart) = inputs_of(&m.stack, &m.ins_y, &m.ctl, tn, inputs)?;
+            if alone && at_nodes.is_empty() && t == 1 {
+                // A token's projections at once, each of its own input, which it norms.
+                let (x, apart) = inputs_of(&m.stack, &m.ins_y, tn, inputs)?;
                 let all = l.qkv.rows;
                 let (xs, norms) = (if apart == 0 { tn } else { 3 * tn }, if swa { 0 } else { n });
                 gpu.call(g, (x, m.qproj_act.part_mut(..t * all)), move |(x, mut y)| {
-                    let (l, tokens) = (&w.layers[ip], Tokens::of(t, n, all));
+                    let l = &w.layers[ip];
                     let (ends, gs) = ([l.k.at.start, l.v.at.start], if swa { n } else { 3 * n });
-                    gemv_three(k, &l.qkv, ends, &x, xs, &l.in_norms, gs, [apart, norms], &mut y, eps, tokens)
+                    let places = [apart, xs, ends[0], ends[1], norms, gs];
+                    packed_token::<1>(k, &l.qkv, &(0..all), (&x, &l.in_norms), &mut y, eps, places)
                 });
+            } else if at_nodes.is_empty() && !alone {
+                // A batch's projections, each of its input normed and packed, or all of the one input of a sliding
+                // window's, k's and v's after the rows of their rings.
+                for (which, p) in [&l.q, &l.k, &l.v].into_iter().enumerate() {
+                    if which < nin {
+                        let (x, _) = inputs_of(&m.stack, &m.ins_y, tn, [inputs[which]; 3])?;
+                        let norm = if swa { 0..n } else { which * n..(which + 1) * n };
+                        let (xp, xs) = &mut m.x_panels;
+                        gpu.call(g, (x, xp, xs), move |(x, mut xp, mut xs)| -> Done {
+                            let norm = w.layers[ip].in_norms.part(norm.clone())?;
+                            let grid = Grid::of([16, 8, t.div_ceil(PANEL)], [32, packers(n).div_ceil(32), 2]);
+                            let (runs, rounds) = ((n / 8) as u32, n.div_ceil(ROUND) as u32);
+                            Ok(k.products.pack_normed(grid, &x, &norm, &mut xp, &mut xs, runs, rounds, t32, eps)?)
+                        });
+                    }
+                    let (at, rows) = (&p.at, p.rows);
+                    let y = match which {
+                        0 => m.qproj_act.part_mut(..t * rows),
+                        1 => m.kproj.part_mut(3 * rows..(3 + t) * rows),
+                        _ => m.vproj.part_mut(3 * rows..(3 + t) * rows),
+                    };
+                    let (wp, ws) = &mut m.w_panels;
+                    let access = ((&m.x_panels.0, &m.x_panels.1), y, (wp, ws));
+                    gpu.call(g, access, move |((xp, xs), mut y, (mut wp, mut ws))| {
+                        packed_rows(k, &w.layers[ip].qkv, at, (&xp, &xs), &mut y, (&mut wp, &mut ws), t)
+                    });
+                }
             } else {
-                // A batch's inputs normed, and their projections, k's and v's after the rows of their rings.
+                // Else the inputs normed, in the place of the messages, which the attention's controllers are done
+                // with; and their projections at the nodes, or, of tokens each alone, at once, as a token's are.
+                let normed = Row::msgs(alone) * tn;
                 for (j, &at) in inputs.iter().enumerate().take(nin) {
-                    let src = input(&m.stack, &m.ins_y, &m.ctl, tn, at);
+                    let (own, to) = m.ins_y.part_mut(..normed + (j + 1) * tn).split_at(normed + j * tn);
+                    let src = match at {
+                        Input::Stack(row) => m.stack.part(row * tn..(row + 1) * tn),
+                        Input::Own(row) => Read::from(own.split_at((row + 1) * tn).0.split_at(row * tn).1),
+                    };
                     let norm = if swa { 0..n } else { j * n..(j + 1) * n };
-                    gpu.call(g, (src, m.normed.part_mut(j * tn..(j + 1) * tn)), move |(x, mut y)| -> Done {
+                    gpu.call(g, (src, to), move |(x, mut y)| -> Done {
                         let norm = w.layers[ip].in_norms.part(norm.clone())?;
-                        Ok(k.dense.rms_norm(norms(t), &x, &norm, &mut y, n, t32, n, eps)?)
+                        Ok(k.products.norm(norms(t), &x, &norm, &mut y, (n / 4) as u32, t32, eps)?)
                     });
                 }
                 if !at_nodes.is_empty() {
-                    m.qkv_at_nodes(g, given, gpu, cpus, ip, nin, t)?;
-                }
-                let projections = [(0, l.q.rows), (1.min(nin - 1), l.k.rows), (2.min(nin - 1), l.v.rows)];
-                for (which, (j, rows)) in projections.into_iter().enumerate().filter(|_| at_nodes.is_empty()) {
-                    let y = match which {
-                        0 => m.qproj_act.part_mut(..t * rows),
-                        1 => m.kproj_xw.part_mut(3 * rows..(3 + t) * rows),
-                        _ => m.vproj.part_mut(3 * rows..(3 + t) * rows),
-                    };
-                    let x = m.normed.part(j * tn..(j + 1) * tn);
-                    gpu.call(g, (x, y), move |(x, mut y)| {
+                    m.qkv_at_nodes(g, given, gpu, cpus, ip, nin, (t, alone))?;
+                } else {
+                    let (all, x) = (l.qkv.rows, m.ins_y.part(normed..normed + nin * tn));
+                    let access = (x, (&mut m.x_panels.0, &mut m.x_panels.1), m.qproj_act.part_mut(..t * all));
+                    gpu.call(g, access, move |(x, (mut xp, mut xs), mut y)| {
                         let l = &w.layers[ip];
-                        rows_product(k, &l.qkv, &[&l.q, &l.k, &l.v][which].at, &x, &mut y, t)
+                        pack_inputs(k, &x, (&mut xp, &mut xs), (nin * t, n))?;
+                        let inputs = (if nin == 1 { 0 } else { t }, [l.k.at.start, l.v.at.start]);
+                        packed_tokens(k, &l.qkv, &(0..all), (&xp, &xs), &mut y, inputs, t)
                     });
                 }
             }
@@ -1818,13 +2037,13 @@ impl Memory {
         // The output: the mix of the streams by its query; of the last token's, the unembedding, which norms it, and
         // the soft cap.
         let s = last + 1;
-        let outs = (m.out.part_mut(..tn), m.inv.part_mut(Inv::OUT * t..(Inv::OUT + 1) * t));
+        let outs = (m.a.part_mut(..tn), m.inv.part_mut(Inv::OUT * t..(Inv::OUT + 1) * t));
         gpu.call(g, (m.stack.part(..s * tn), outs), move |(stack, (mut out, mut inv))| {
             mix(k, s, &stack, &w.out_q, (&mut out, &mut inv), (n, eps), 1, (t, false))
         });
         for (at, _) in m.tapped.iter().enumerate().filter(|&(_, &target)| target == count) {
-            gpu.call(g, (m.out.part(..tn), m.taps.part_mut(at * tn..(at + 1) * tn)), move |(x, mut y)| {
-                k.dense.rms_norm(norms(t), &x, &w.out_norm, &mut y, n, t32, n, eps)
+            gpu.call(g, (m.a.part(..tn), m.taps.part_mut(at * tn..(at + 1) * tn)), move |(x, mut y)| {
+                k.products.norm(norms(t), &x, &w.out_norm, &mut y, (n / 4) as u32, t32, eps)
             });
         }
         // A step of a prompt but its last makes no logits; of tokens each alone, each token's, `vocab` floats apart. The
@@ -1842,33 +2061,47 @@ impl Memory {
             _ => None,
         };
         let (screens, words) = (rows == vocab && given.weights.sketch.is_some(), hp.n_vocab);
-        let (x, y) = (m.out.part(tn - heads * n..tn), m.logits.part_mut(..heads * rows.max(1)));
+        let (x, y) = (m.a.part(tn - heads * n..tn), m.logits.part_mut(..heads * rows.max(1)));
         let screen = (&mut m.screen_x, &mut m.screen_s, &mut m.screen_lo);
-        let access = ((&m.want, &m.draws, &mut m.screen_k), x, y, screen, &mut m.screen_hi, &mut m.keep);
-        gpu.call(g, access, move |((want, draws, mut bound), x, mut y, (mut xq, mut xs, mut lo), mut hi, mut keep)| {
-            if nothing(want) || w.unembed.rows == 0 {
-                return Ok(());
-            }
-            let tokens = Tokens::of(heads, n, rows);
-            let draw = drawn(want).map(|(scale, least)| (&draws, &mut bound, scale, least));
-            if let Some(sketch) = w.sketch.as_ref().filter(|_| screens && (best(want) || draw.is_some())) {
-                let screen = (&mut xq, &mut xs, &mut lo, &mut hi, &mut keep);
-                let numbers = (eps, cap, words);
-                let input = (&x, &w.out_norm);
-                return screened_head(k, &w.unembed, sketch, input, screen, &mut y, numbers, tokens, draw);
-            }
-            gemv_normed(k, &w.unembed, &x, &w.out_norm, &mut y, eps, tokens)?;
-            if rows < vocab {
-                return Ok(());
-            }
-            Ok(k.dense.softcap(each(heads * vocab, 1), &mut y, heads * vocab, cap)?)
-        });
-        if rows < vocab {
-            gpu.call(g, (&m.want, m.out.part(tn - n..tn), &mut m.head_x), move |(want, x, mut y)| -> Done {
+        let xn = m.ins_y.part_mut(..heads * n);
+        let access = ((&m.want, &m.draws, &mut m.screen_k), (x, xn), y, screen, &mut m.screen_hi, &mut m.keep);
+        gpu.call(
+            g,
+            access,
+            move |((want, draws, mut bound), (x, mut xn), mut y, (mut xq, mut xs, mut lo), mut hi, mut keep)| {
+                if nothing(want) || w.unembed.rows == 0 {
+                    return Ok(());
+                }
+                let tokens = Tokens::of(heads, n, rows);
+                let draw = drawn(want).map(|(scale, least)| (&draws, &mut bound, scale, least));
+                if let Some(sketch) = w.sketch.as_ref().filter(|_| screens && (best(want) || draw.is_some())) {
+                    let screen = (&mut xq, &mut xs, &mut lo, &mut hi, &mut keep);
+                    let numbers = (eps, cap, words);
+                    let input = (&x, &w.out_norm);
+                    return screened_head(k, &w.unembed, sketch, input, &mut xn, screen, &mut y, numbers, tokens, draw);
+                }
+                normed_product(k, &w.unembed, (&x, &w.out_norm), &mut xn, &mut y, eps, tokens, ALL)?;
+                if rows < vocab {
+                    return Ok(());
+                }
+                Ok(k.dense.softcap(each(heads * vocab, 1), &mut y, heads * vocab, cap)?)
+            },
+        );
+        if rows < vocab && nodes == 0 {
+            // The GPU lent its head to a long prompt's steps, and works out the last one's logits as it has it again,
+            // of the output, which the host keeps.
+            gpu.call(g, (&m.want, m.a.part(tn - n..tn), &mut m.head_x), move |(want, x, mut y)| -> Done {
                 if nothing(want) {
                     return Ok(());
                 }
-                Ok(k.dense.rms_norm(norms(1), &x, &w.out_norm, &mut y, n, 1, n, eps)?)
+                Ok(c.copy(&mut y, &x)?)
+            });
+        } else if rows < vocab {
+            gpu.call(g, (&m.want, m.a.part(tn - n..tn), &mut m.head_x), move |(want, x, mut y)| -> Done {
+                if nothing(want) {
+                    return Ok(());
+                }
+                Ok(k.products.norm(norms(1), &x, &w.out_norm, &mut y, (n / 4) as u32, 1, eps)?)
             });
             for (p, &(place, threads)) in cpus.iter().enumerate() {
                 let head = given.head.get(p).ok_or("a node of no rows of the vocabulary head")?.clone();
@@ -2008,9 +2241,9 @@ impl Memory {
     }
 
     /// The attention of a visit: K and V of the tokens into its slot's caches, the queries and relative states clipped,
-    /// the attention, and the output's projection and convolution onto the stream. Of a token, the relative biases,
-    /// the partials of its keys and their merge, and of tokens `alone` each so, the K and V of each after the one's
-    /// before; of a batch, `flash`.
+    /// the attention, and the output's projection and convolution onto the stream. Of tokens `alone`, the K and V of
+    /// each after the one's before, and `scores` and `chain`, which give what `flash` gives of a batch, bit for bit;
+    /// of a batch, `flash`.
     fn attention<'e>(
         &mut self,
         g: &mut W<'e>,
@@ -2027,7 +2260,17 @@ impl Memory {
         let (tn, nh) = (t * n, HEADS * HEAD);
         let l = &given.weights.layers[ip];
         let swa = l.swa;
-        let cap = m.kv.rows[il];
+        // A sliding window's visit of a long prompt's step works in the ring that they share: its window comes first.
+        let shared = swa && m.kv.wide > 0;
+        let cap = if shared { m.kv.wide } else { m.kv.rows[il] };
+        let window = hp.n_swa;
+        if shared {
+            let kv = m.kv.clone();
+            gpu.call(g, &m.pos, move |pos| {
+                let first = pos.first().map_or(0, |&p| p as usize);
+                kv.share(c, il, first.saturating_sub(window)..first, false)
+            });
+        }
         let (qk_clip, rel_clip) = (hp.qk_clip, hp.rel_clip);
         // K and V into the caches, and the queries and the relative states, clipped.
         let cscale = 1.0 / (((if swa { 1 } else { 2 }) * hp.n_conv + 1) as f32).sqrt();
@@ -2044,12 +2287,12 @@ impl Memory {
             At::Window(_) => None,
         };
         let host = m.far.as_ref().map(|far| far.layout).filter(|_| full.is_some());
-        let (all, eh) = (l.qkv.rows, extent * HEADS);
+        let all = l.qkv.rows;
         // A token's projections, k's and v's after q's, and of tokens each alone, each token's after the one's before.
         let of = |i: usize, r: &Range<usize>| i * all + r.start..i * all + r.end;
         if alone {
-            // The tokens' in one launch, which takes the relative biases straight from the relative states, and the K
-            // and V of each token after the one's before, as the rings of K and V go on, and their history.
+            // The tokens' in one launch, of the queries and the relative states, and the K and V of each token after
+            // the one's before, as the rings of K and V go on, and their history.
             let (drafts, lk) = (m.drafts(), m.rings_k.len());
             let kv = m.kv.clone();
             let tokens = |r: &Range<usize>| of(0, r).start..of(t - 1, r).end;
@@ -2069,8 +2312,8 @@ impl Memory {
                 false => (0..ring.len(), 0),
             };
             let hists = (m.hist_k.part_mut(hist.clone()), m.hist_v.part_mut(hist));
-            let (q, bias) = (m.q_ffn.part_mut(..t * nh), m.bias.part_mut(..t * eh));
-            let queries = (post(), m.qproj_act.part(tokens(&qp)), m.qproj_act.part(tokens(&rp)), q, bias);
+            let (q, r) = (m.q_ffn.part_mut(..t * nh), m.r.part_mut(..t * HEADS * REL));
+            let queries = (post(), m.qproj_act.part(tokens(&qp)), m.qproj_act.part(tokens(&rp)), q, r);
             let access = ((heads, rings), hists, queries);
             let strides = [all, if has_kt { all } else { 0 }, if has_vt { all } else { 0 }, slots].map(|s| s as u32);
             gpu.call(
@@ -2079,29 +2322,23 @@ impl Memory {
                 move |(
                     ((pos, (kh, kt), (vh, vt)), (mut kr, mut vr)),
                     (mut kd, mut vd),
-                    (post, qx, rx, mut q, mut bias),
+                    (post, qx, rx, mut q, mut r),
                 )|
                       -> Done {
-                    if extent > 1024 {
-                        return Err(
-                            format!("relative biases of {extent} distances; the engine takes 1024 at most").into()
-                        );
-                    }
-                    let (l, ([kc, vc], at), post) = (&w.layers[ip], kv.caches(il)?, post.part(posts(pos))?);
+                    let (l, ([kc, vc], at), post) = (&w.layers[ip], kv.works(il)?, post.part(posts(pos))?);
                     let (mut kc, mut vc) = (kc.borrow_mut(), vc.borrow_mut());
                     let (mut kc, mut vc) = (kc.part_mut(at.clone())?, vc.part_mut(at)?);
                     let none = || w.no_taps.part(..);
                     let kt = if has_kt { kt } else { none()? };
                     let vt = if has_vt { vt } else { none()? };
-                    let g = Grid::of([11, HEADS, t], [128, 1, 1]);
+                    let g = Grid::of([4, HEADS, t], [128, 1, 1]);
                     let row = (cap - 1 - pos.first().map_or(0, |&p| p as usize) % cap) as u32;
                     let (kc, vc, (kw, vw)) = (&mut kc, &mut vc, (&l.k_conv, &l.v_conv));
-                    let (qs, rs, rproj) = (&l.q_clip, &l.rel_clip, &l.rel_proj);
+                    let (qs, rs) = (&l.q_clip, &l.rel_clip);
                     let ([stride, ks, vs, hs], clips) = (strides, (qk_clip, rel_clip));
                     k.vector.prep(
                         g, &kh, &kt, kw, &mut kr, &mut kd, kc, &vh, &vt, vw, &mut vr, &mut vd, vc, &qx, qs, &rx, rs,
-                        &post, &mut q, rproj, &mut bias, t, stride, ks, vs, hs, row, cap, extent, cscale, clips.0,
-                        clips.1, eps,
+                        &post, &mut q, &mut r, t, stride, ks, vs, hs, row, cap, cscale, clips.0, clips.1, eps,
                     )?;
                     Ok(())
                 },
@@ -2111,7 +2348,7 @@ impl Memory {
             }
         } else {
             for (values, proj, d, rings) in
-                [(0u32, &mut m.kproj_xw, &l.k, &mut m.rings_k), (1, &mut m.vproj, &l.v, &mut m.rings_v)]
+                [(0u32, &mut m.kproj, &l.k, &mut m.rings_k), (1, &mut m.vproj, &l.v, &mut m.rings_v)]
             {
                 let (stride, kv) = (d.rows, m.kv.clone());
                 let taps = d.parts.get(1).cloned();
@@ -2126,7 +2363,7 @@ impl Memory {
                 let taps = taps.map_or(0..0, |p| 3 * stride + p.start..rows + stride);
                 let access = (&m.pos, proj.part(..rows), proj.part(taps));
                 gpu.call(g, access, move |(pos, proj, taps)| -> Done {
-                    let (l, (caches, at)) = (&w.layers[ip], kv.caches(il)?);
+                    let (l, (caches, at)) = (&w.layers[ip], kv.works(il)?);
                     let mut cache = caches.get(values as usize).ok_or("a cache past K and V")?.borrow_mut();
                     let cache = &mut cache.part_mut(at)?;
                     let conv = if values == 0 { &l.k_conv } else { &l.v_conv };
@@ -2175,60 +2412,80 @@ impl Memory {
         let scale = 1.0 / (HEAD as f32).sqrt();
         let first = |pos: &[u32]| pos.first().map_or(0, |&p| p as usize);
         if alone {
-            // The partials of the tokens' keys, in one launch, and their merge, gated, in another: of a slot of full
-            // attention whose positions before the token's window the nodes hold, of a token, theirs first.
-            let window = if swa { hp.n_swa } else { host.map_or(usize::MAX, |h| h.window(cap, usize::MAX)) }.min(cap);
-            let shift = move |pos: &[u32]| host.map_or(0, |h| if h.before(first(pos), cap) > 0 { h.nodes } else { 0 });
+            // The scores of the tokens' keys, a tile of 16 positions a block, and their softmax, each tile in turn, a
+            // warp for each kv head's 16 dimensions, gated: of a slot of full attention whose positions before the
+            // token's window the nodes hold, of token 0, theirs last.
+            let window = if swa { hp.n_swa } else { host.map_or(usize::MAX, |h| h.window) }.min(cap);
             if let (Some(far), Some(j)) = (&mut m.far, full) {
-                far.token(g, gpu, cpus, &given.cuda, &m.pos, &m.q_ffn, &m.qproj_act, sp.clone(), j, cap, scale);
+                far.token(g, gpu, cpus, &given.cuda, &m.pos, &m.q_ffn, &m.qproj_act, sp.clone(), j, scale);
             }
-            let of_all = |p: &Range<usize>| p.start..(t - 1) * all + p.end;
-            let (kv, rows) = (m.kv.clone(), m.partials);
-            let [a0, a1, a2] = &mut m.acc;
-            let access = (
-                (&m.pos, m.q_ffn.part(..t * nh), m.bias.part(..t * eh)),
-                (m.qproj_act.part(of_all(&sp)), a0.part_mut(..), a1.part_mut(..), a2.part_mut(..), &mut m.ml),
-            );
-            gpu.call(g, access, move |((pos, q, bias), (sink, mut a0, mut a1, mut a2, mut ml))| -> Done {
-                let ([kc, vc], at) = kv.caches(il)?;
-                let (kc, vc) = (kc.borrow(), vc.borrow());
-                let (kc, vc) = (kc.part(at.clone())?, vc.part(at)?);
-                let ((base, count), shift) = (chunks(first(pos), t, cap, window), shift(pos));
-                if shift + count > rows || !cap.is_multiple_of(CHUNK) {
-                    return Err(
-                        format!("{} chunks of partials, of room for {rows}, of {cap} rows", shift + count).into()
-                    );
+            let (kv, pad, one) = (m.kv.clone(), given.weights.pad, t == 1);
+            let (sinks, gates) = (sp.start as u32, (gp.start / 4) as u32);
+            let tokens = (m.q_ffn.part(..t * nh), m.r.part(..t * HEADS * REL), m.qproj_act.part(..t * all));
+            gpu.call(g, ((&m.pos, tokens), &mut m.scores), move |((pos, (q, r, qp)), mut s)| -> Done {
+                let ([kc, _], at) = kv.works(il)?;
+                let kc = kc.borrow();
+                let kc = kc.part(at)?;
+                let (newest, count) = tiles(first(pos), t, cap, window);
+                if count * if one { 384 } else { 3072 } > s.len() {
+                    return Err(format!("the scores of {count} tiles, of room for {}", s.len()).into());
                 }
-                let g = Grid::of([t, KV_HEADS, count], [32, 8, 1]);
-                let at = [first(pos), cap, window, extent, shift, base, all, rows].map(|x| x as u32);
-                let quads = (KV / 8) as u32;
-                Ok(k.attention.partials(
-                    g, &kc, &vc, &q, &bias, &sink, &mut a0, &mut a1, &mut a2, &mut ml, quads, at[0], at[1], at[2],
-                    at[3], at[4], at[5], scale, t, at[6], at[7],
-                )?)
+                let g = Grid::of([count, KV_HEADS, 1], [4, 8, 1]);
+                let a = [t, first(pos), cap, window, extent, pad, all / 4, newest, count].map(|x| x as u32);
+                let (scores, p) = (&k.attention, &w.layers[ip].profiles);
+                Ok(match one {
+                    true => scores.scores::<3>(
+                        g, &kc, &q, &r, &qp, p, &mut s, a[0], a[1], a[2], a[3], a[4], a[5], a[6], sinks, a[7], a[8],
+                        scale,
+                    ),
+                    false => scores.scores::<24>(
+                        g, &kc, &q, &r, &qp, p, &mut s, a[0], a[1], a[2], a[3], a[4], a[5], a[6], sinks, a[7], a[8],
+                        scale,
+                    ),
+                }?)
             });
-            if let Some(far) = &m.far.as_ref().filter(|_| full.is_some()) {
-                let [a0, a1, a2] = &mut m.acc;
-                far.merge(g, gpu, &given.cuda, &m.pos, [a0, a1, a2, &mut m.ml], cap);
-            }
-            let [a0, a1, a2] = &m.acc;
-            let access = (
-                (&m.pos, a0.part(..), a1.part(..), a2.part(..)),
-                (&m.ml, m.qproj_act.part(of_all(&gp)), m.att_xn.part_mut(..t * nh)),
-            );
-            gpu.call(g, access, move |((pos, a0, a1, a2), (ml, gate, mut att))| -> Done {
-                let chunks = shift(pos) + chunks(first(pos), t, cap, window).1;
-                let g = Grid::of([4 * KV_HEADS, GROUP, t], [4, 16, 2]);
-                Ok(k.attention.reduce(g, &a0, &a1, &a2, &ml, &gate, &mut att, chunks, rows, all)?)
+            let kv = m.kv.clone();
+            let held = match (&m.far, full) {
+                (Some(far), Some(_)) => &far.held,
+                _ => &m.scores,
+            };
+            let access = ((&m.pos, &m.scores, held), (m.qproj_act.part(..t * all), m.att_xn.part_mut(..t * nh)));
+            gpu.call(g, access, move |((pos, s, held), (qp, mut att))| -> Done {
+                let ([_, vc], at) = kv.works(il)?;
+                let vc = vc.borrow();
+                let vc = vc.part(at)?;
+                let (newest, count) = tiles(first(pos), t, cap, window);
+                let [g, last] = [11, 8].map(|warps| Grid::of([KV_HEADS, HEAD / 16, 1], [4, 8, warps]));
+                let [nodes, rows, blocks, more] = host.map_or([0; 4], |h| h.found(first(pos)));
+                let a = [t, first(pos), cap, newest, count, nodes, rows, blocks, more, all / 4].map(|x| x as u32);
+                let (c, v) = (&k.attention, &vc);
+                Ok(match (one, (3 * t).div_ceil(8)) {
+                    (true, _) => c.chain::<3, 3, 3, 11>(
+                        g, v, &s, &held, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9],
+                        gates,
+                    ),
+                    (_, 1) => c.chain::<8, 24, 2, 11>(
+                        g, v, &s, &held, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9],
+                        gates,
+                    ),
+                    (_, 2) => c.chain::<16, 24, 1, 11>(
+                        g, v, &s, &held, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9],
+                        gates,
+                    ),
+                    _ => c.chain::<24, 24, 1, 8>(
+                        last, v, &s, &held, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9],
+                        gates,
+                    ),
+                }?)
             });
         } else {
             // The query heads of each kv head's place, a launch of `flash`, a warp each: of a slot of full attention
             // whose positions before the queries' windows the nodes hold, after the softmax of those, which it merges.
-            let window = if swa { hp.n_swa } else { host.map_or(cap, |h| h.window(cap, cap)) };
+            let window = if swa { hp.n_swa } else { host.map_or(cap, |h| h.window) }.min(cap);
             let pad = given.weights.pad;
             if let (Some(far), Some(jf)) = (&mut m.far, full) {
                 let given = (&given.cuda, &given.kernels);
-                far.batch(g, gpu, given, &m.pos, (&m.q_ffn, &m.qproj_act), (qrows, sp.clone()), (jf, cap, t, scale));
+                far.batch(g, gpu, given, &m.pos, (&m.q_ffn, &m.qproj_act), (qrows, sp.clone()), (jf, t, scale));
             }
             let kv = m.kv.clone();
             let held = match (&m.far, full) {
@@ -2241,12 +2498,12 @@ impl Memory {
                 m.att_xn.part_mut(..t * nh),
             );
             gpu.call(g, access, move |((pos, q, r, qp), (held, stats), mut out)| -> Done {
-                let ([kc, vc], at) = kv.caches(il)?;
+                let ([kc, vc], at) = kv.works(il)?;
                 let (kc, vc) = (kc.borrow(), vc.borrow());
                 let (kc, vc) = (kc.part(at.clone())?, vc.part(at)?);
                 let first = pos.first().map_or(0, |&p| p as usize);
-                let merged = u32::from(host.is_some_and(|h| h.before(first + t - 1, cap) > 0));
-                let g = Grid::of([KV_HEADS, t.div_ceil(16), 1], [4, 8, GROUP]);
+                let merged = u32::from(host.is_some_and(|h| h.before(first + t - 1) > 0));
+                let g = Grid::of([KV_HEADS, t.div_ceil(QUERIES), 1], [4, QUERIES / 2, GROUP]);
                 let [qstride, sinks, gates] = [qrows / 4, sp.start, gp.start / 4];
                 Ok(k.prefill.flash(
                     g,
@@ -2273,14 +2530,29 @@ impl Memory {
                 )?)
             });
         }
+        // And its last rows go back.
+        if shared {
+            let kv = m.kv.clone();
+            gpu.call(g, &m.pos, move |pos| {
+                let first = pos.first().map_or(0, |&p| p as usize);
+                kv.share(c, il, first + t.saturating_sub(window)..first + t, true)
+            });
+        }
         // The output's projection, and its convolution onto the stream: a visit that starts a block writes it to the
         // row after its input's. Where the nodes hold the projection, each takes a token's rows as many as another, or
         // a batch's tokens so, of the attention's output in page-locked memory, and the GPU takes their products back.
         let at_nodes = given.wo.get(ip).ok_or("a layer past the projections")?;
         if at_nodes.is_empty() {
-            gpu.call(g, (m.att_xn.part(..t * nh), m.a.part_mut(..t * n)), move |(x, mut y)| match alone {
-                true => gemv(k, &w.layers[ip].wo, &x, &mut y, Tokens::of(t, nh, n)),
-                false => product(k, &w.layers[ip].wo, &x, &mut y, t),
+            let (xp, wp) = (&mut m.x_panels, &mut m.w_panels);
+            let panels = ((&mut xp.0, &mut xp.1), (&mut wp.0, &mut wp.1));
+            let access = (m.att_xn.part(..t * nh), panels, m.a.part_mut(..t * n));
+            gpu.call(g, access, move |(x, ((mut xp, mut xs), (mut wp, mut ws)), mut y)| {
+                let d = &w.layers[ip].wo;
+                if t == 1 {
+                    return packed_token::<0>(k, d, &(0..n), (&x, &x), &mut y, 0.0, [0, nh, ONE, ONE, 0, nh]);
+                }
+                pack_inputs(k, &x, (&mut xp, &mut xs), (t, nh))?;
+                packed_rows(k, d, &(0..n), (&xp, &xs), &mut y, (&mut wp, &mut ws), t)
             });
         } else {
             gpu.call(g, (m.att_xn.part(..t * nh), m.att_host.part_mut(..t * nh)), move |(x, mut y)| c.copy(&mut y, &x));
@@ -2326,15 +2598,15 @@ impl Memory {
         cpus: &[(CpuPlace, usize)],
         ip: usize,
         nin: usize,
-        t: usize,
+        (t, alone): (usize, bool),
     ) -> Result<()> {
         let c = &given.cuda;
         let m = self;
         let (n, l) = (given.hp.n_embd, &given.weights.layers[ip]);
         let tn = t * n;
-        gpu.call(g, (m.normed.part(..nin * tn), m.normed_host.part_mut(..nin * tn)), move |(x, mut y)| {
-            c.copy(&mut y, &x)
-        });
+        let msgs = Row::msgs(alone);
+        let normed = m.ins_y.part(msgs * tn..(msgs + nin) * tn);
+        gpu.call(g, (normed, m.normed_host.part_mut(..nin * tn)), move |(x, mut y)| c.copy(&mut y, &x));
         let (ats, inputs) = ([&l.q.at, &l.k.at, &l.v.at].map(Range::clone), [0, 1.min(nin - 1), 2.min(nin - 1)]);
         let copies = given.qkv.get(ip).ok_or("a layer past the projections")?;
         for (p, (&(place, threads), qkv)) in cpus.iter().zip(copies).enumerate() {
@@ -2362,7 +2634,7 @@ impl Memory {
             let to = match (t, which) {
                 (1, _) => m.qproj_act.part_mut(at),
                 (_, 0) => m.qproj_act.part_mut(..t * rows),
-                (_, 1) => m.kproj_xw.part_mut(3 * rows..(3 + t) * rows),
+                (_, 1) => m.kproj.part_mut(3 * rows..(3 + t) * rows),
                 _ => m.vproj.part_mut(3 * rows..(3 + t) * rows),
             };
             gpu.call(g, (from.part(..t * rows), to), move |(x, mut y)| c.copy(&mut y, &x));
@@ -2432,11 +2704,11 @@ impl Memory {
         let s = x + 1;
         let outs = (m.q_ffn.part_mut(..tn), m.inv.part_mut(Inv::FFN * t..(Inv::FFN + 1) * t));
         gpu.call(g, (m.stack.part(..s * tn), outs), move |(stack, (mut out, mut inv))| {
-            mix(k, s, &stack, &w.layers[ip].ffn_q, (&mut out, &mut inv), (n, eps), 1, (t, !alone))
+            mix(k, s, &stack, &w.layers[ip].ffn_q, (&mut out, &mut inv), (n, eps), 1, (t, true))
         });
         let src = if lp {
-            m.control(g, given, gpu, ip, 3..4, Cur::Ffn, 0, (t, alone));
-            m.ctl.part(3 * tn..4 * tn)
+            m.control(g, given, gpu, ip, 3..4, Cur::Ffn, (t, alone));
+            m.ins_y.part(Row::CTL * tn..(Row::CTL + 1) * tn)
         } else {
             m.q_ffn.part(..tn)
         };
@@ -2447,32 +2719,40 @@ impl Memory {
         let (used, outs) = (m.ids.part_mut(..t * USED), (m.wts.part_mut(..t * USED), m.places.part_mut(..t * USED)));
         let host = (m.xn_host.part_mut(..tn), m.ids_host.part_mut(..t * USED), m.wts_host.part_mut(..t * USED));
         let (inputs, logits) = ((src, m.att_xn.part_mut(..tn)), m.logits_r.part_mut(..t * e));
-        let access = ((inputs, logits, used, outs), (m.kproj_xw.part_mut(..tn), host));
-        gpu.call(g, access, move |(((x, mut xn), mut logits, mut ids, outs), (mut xw, host))| -> Done {
-            let ((mut wts, mut slots), (l, (mut xh, mut ih, mut wh), c)) =
-                (outs, (&w.layers[ip], host, cached[ip].borrow()));
-            let (norm, bias, table) = (&l.ffn_norm, &l.router_bias, &c.table);
-            let (g, quads) = (Grid::of([1, t, 1], [128, 1, 1]), n / 4);
-            match alone {
-                true => {
-                    gemv_normed(k, &l.router, &x, norm, &mut logits, eps, Tokens::of(t, n, e))?;
-                    k.experts.route(
-                        g, &logits, bias, table, &x, norm, &mut ids, &mut wts, &mut slots, &mut xn, &mut xh, &mut xw,
-                        &mut ih, &mut wh, t, quads, scale, eps, 1,
-                    )?
-                }
-                // A batch's input normed into `xn`, of which the route reads none.
-                false => {
-                    k.dense.rms_norm(norms(t), &x, norm, &mut xn, n, t, n, eps)?;
-                    product(k, &l.router, &xn, &mut logits, t)?;
-                    k.experts.route(
-                        g, &logits, bias, table, &x, norm, &mut ids, &mut wts, &mut slots, &mut xn, &mut xh, &mut xw,
-                        &mut ih, &mut wh, t, quads, scale, eps, 0,
-                    )?
-                }
-            }
-            Ok(())
-        });
+        // Of tokens each alone, their input quantized too, for the cache's experts.
+        let q = &mut m.x_q;
+        let quantized = (q.0.part_mut(..tn / 8), q.1.part_mut(..tn / 64), q.2.part_mut(..t));
+        let access = ((inputs, logits, used, outs), (quantized, host));
+        gpu.call(
+            g,
+            access,
+            move |(((x, mut xn), mut logits, mut ids, outs), ((mut qc, mut qs, mut qg), host))| -> Done {
+                let ((mut wts, mut slots), (l, (mut xh, mut ih, mut wh), c)) =
+                    (outs, (&w.layers[ip], host, cached[ip].borrow()));
+                let (norm, bias, table) = (&l.ffn_norm, &l.router_bias, &c.table);
+                let steps = n / 64;
+                let lays = match (alone, t) {
+                    (true, 1) => {
+                        gemv_normed(k, &l.router, &x, norm, &mut logits, eps, Tokens::of(t, n, e))?;
+                        1
+                    }
+                    // A batch's input normed into `xn`, of which the route reads none; of tokens each alone, the route
+                    // norms it again, for the experts.
+                    _ => {
+                        k.products.norm(norms(t), &x, norm, &mut xn, (n / 4) as u32, t, eps)?;
+                        product(k, &l.router, &xn, &mut logits, t)?;
+                        usize::from(alone)
+                    }
+                };
+                let (ids, wts, xn) = (&mut ids, &mut wts, &mut xn);
+                let g = Grid::of([1, t, 1], [(4 * steps).next_multiple_of(32).max(128), 1 + lays, 1]);
+                k.experts.route(
+                    g, &logits, bias, table, &x, norm, ids, wts, &mut slots, xn, &mut xh, &mut qc, &mut qs, &mut qg,
+                    &mut ih, &mut wh, t, steps, scale, eps,
+                )?;
+                Ok(())
+            },
+        );
         if alone {
             m.token_experts(g, given, gpu, cpus, v, t);
             return Ok(());
@@ -2482,24 +2762,23 @@ impl Memory {
         let (held, slots) = (given.cached[ip].borrow().held.clone(), given.cached[ip].borrow().slots);
         let format = given.cached[ip].borrow().format;
         let cost = given.stream.as_ref().map(|s| (s.borrow().cost.clone(), s.borrow().round));
-        // The tokens' inputs in two terms of NVFP4 where the GPU multiplies FP4, which each round's gate and up take:
-        // as the host groups the pairs, which they need not wait for. Of steps of 2048 tokens, the GPU's first group of
-        // a visit began a median 297 us after the routing where it came after the grouping, and 260 so.
-        if (slots > 0 || given.stream.is_some()) && fp4::<1>(&given.hp, format) {
-            let terms = (&mut m.x_terms.0, &mut m.x_terms.1, &mut m.x_terms.2);
-            let hp = &given.hp;
-            gpu.call(g, (m.att_xn.part(..tn), terms), move |(x, (mut qc, mut qs, mut qg))| {
-                quantize::<1>(k, hp, format, &x, t, (&mut qc, &mut qs, &mut qg))
+        // The tokens' inputs quantized, which each round's gate and up take: as the host groups the pairs, which they
+        // need not wait for. Of steps of 2048 tokens, the GPU's first group of a visit began a median 297 us after the
+        // routing where it came after the grouping, and 260 so.
+        if slots > 0 || given.stream.is_some() {
+            let q = (&mut m.x_q.0, &mut m.x_q.1, &mut m.x_q.2);
+            gpu.call(g, (m.att_xn.part(..tn), q), move |(x, (mut qc, mut qs, mut qg))| {
+                quantize::<0>(k, format, &x, (t, n), (&mut qc, &mut qs, &mut qg))
             });
         }
         let (cpu0, uses) = (cpus[0].0, &given.uses);
         let mut order = vec![];
-        let access = (&mut m.items_host, &mut m.toks_host, m.rows_host.part_mut(..t * USED));
+        let access = (&mut m.items_host, &mut m.seats_host);
         let mut first = vec![];
         cpu0.call(
             g,
             ((m.ids_host.part(..t * USED), &m.guess), access, (&mut m.count, &mut m.stream_of)),
-            move |((ids, guess), (items, toks, rows), (count, stream_of))| -> Done {
+            move |((ids, guess), (items, seats), (count, stream_of))| -> Done {
                 // The cache's experts, in section 0, and those of each round that the GPU streams in one after: first
                 // those whose copies began before the routing, of which the cache's and those not picked have no
                 // pairs.
@@ -2521,30 +2800,35 @@ impl Memory {
                         }
                     }
                 }
-                rows.fill(NONE);
-                Ok(group(ids, (&places, &picked), (items, toks, rows), count)?)
+                Ok(group((&places, &picked), (items, seats), count)?)
             },
         );
-        // The host's have room for the items of any batch, and the GPU's for those of this one: the batch's, which
-        // the SMs copy, as a copy over the bus waits for those of the experts that the GPU streams.
-        let (ni, nt) = (m.items.len(), m.toks.len());
-        let from = (&m.count, m.items_host.part(..ni), m.toks_host.part(..nt), m.rows_host.part(..t * USED));
-        let to = (&mut m.items, &mut m.toks, m.rows.part_mut(..t * USED));
-        gpu.call(g, (from, to), move |((count, items, toks, rows), (mut i, mut tk, mut r))| -> Done {
+        // The host's have room for the items of any batch, and the GPU's for those of this one. The GPU gives the pairs
+        // their rows, beside the quantizing: of a prompt's steps of 4096 tokens, where the host did and the SMs copied
+        // what it wrote, the GPU waited 0.2 ms of each visit for them.
+        let (ni, pairs) = (m.items.len(), t * USED);
+        let from = (&m.count, m.items_host.part(..ni), &m.seats_host, m.ids.part(..pairs));
+        let to = (&mut m.items, &mut m.seats, &mut m.taken, &mut m.toks, m.rows.part_mut(..pairs));
+        gpu.call(g, (from, to), move |((count, items, seats, ids), to)| -> Done {
+            let (mut i, mut s, mut taken, mut toks, mut rows) = to;
             let end = count.iter().sum::<u32>() as usize;
-            let n = [2 * end, 32 * end, t * USED];
-            let g = Grid::of([n.iter().sum::<usize>().div_ceil(256), 1, 1], [256, 1, 1]);
-            let [ni, nt, nr] = n.map(|n| n as u32);
-            Ok(k.vector.copy_words(g, &items, &mut i, ni, &toks, &mut tk, nt, &rows, &mut r, nr)?)
+            let (n, room, lanes) = (2 * end, 32 * end, 256);
+            if room > toks.len() {
+                return Err(format!("{end} items of experts, for room of {}", toks.len() / 32).into());
+            }
+            let g = Grid::of([(n + 3 * EXPERTS + room).div_ceil(lanes), 1, 1], [lanes, 1, 1]);
+            k.experts.lay(g, &items, &mut i, n, &seats, &mut s, 2 * EXPERTS, &mut taken, EXPERTS, &mut toks, room)?;
+            let g = Grid::of([pairs.div_ceil(lanes), 1, 1], [lanes, 1, 1]);
+            Ok(k.experts.seat(g, &ids, &s, &mut taken, &mut toks, &mut rows, pairs, room)?)
         });
-        // The input of the tokens that the nodes have experts of, whose pairs have no row of the GPU's, to the host in
-        // BF16. Of a prompt of 8192 tokens, 28% of the tokens of a visit had an expert that the cache did not hold, and
+        // The input of the tokens that the nodes have experts of, whose pairs have no row of the GPU's, to the host. Of
+        // a prompt of 8192 tokens, 28% of the tokens of a visit had an expert that the cache did not hold, and
         // 3.9% one that the GPU did not stream either: copied before the grouping, they slowed the bus's copies of the
         // experts.
-        let access = (m.rows.part(..t * USED), m.att_xn.part(..tn), m.xb_host.part_mut(..tn / 2));
-        gpu.call(g, access, move |(rows, xn, mut xb)| -> Done {
+        let access = (m.rows.part(..t * USED), m.att_xn.part(..tn), m.xn_host.part_mut(..tn));
+        gpu.call(g, access, move |(rows, xn, mut xh)| -> Done {
             let octs = (n / 8) as u32;
-            Ok(k.experts.to_host(Grid::of([t, 1, 1], [128, 1, 1]), &rows, &xn, &mut xb, t, octs)?)
+            Ok(k.experts.to_host(Grid::of([t, 1, 1], [128, 1, 1]), &rows, &xn, &mut xh, t, octs)?)
         });
         // The copies of the experts that the GPU streams, beside the work of the cache's.
         if let Some(st) = &given.stream {
@@ -2556,32 +2840,31 @@ impl Memory {
                 st.borrow_mut().begin(c, ip, &order)
             });
         }
-        let hp = &given.hp;
+        let (hp, nff) = (&given.hp, hp.n_ff_exp);
         if slots > 0 {
-            let terms = (&m.x_terms.0, &m.x_terms.1, &m.x_terms.2);
-            let access = ((&m.count, &m.items, &m.toks), m.att_xn.part(..tn), &mut m.qproj_act);
-            gpu.call(g, (access, terms), move |(((count, items, toks), x, mut act), (qc, qs, qg))| {
+            let x = (&m.x_q.0, &m.x_q.1, &m.x_q.2);
+            let access = ((&m.count, &m.items, &m.toks), x, &mut m.qproj_act);
+            gpu.call(g, access, move |((count, items, toks), (qc, qs, qg), mut act)| {
                 let (c, y) = (given.cached[ip].borrow(), count.first().map_or(0, |&y| y as usize));
-                let (q, it) = ((&qc, &qs, &qg), (&items, &toks));
-                products::<1>(k, hp, c.gate_up.parts(), &c.factors[0], c.slots, it, &x, &mut act, y, t, q)
+                let (of, q) = ((c.format, y, t), (&qc, &qs, &qg));
+                products::<1>(k, hp, (&c.gate_up, c.slots), &c.factors[0], (&items, &toks), q, &mut act, of)
             });
-            let terms = (&mut m.terms.0, &mut m.terms.1, &mut m.terms.2);
+            let q = (&mut m.act_q.0, &mut m.act_q.1, &mut m.act_q.2);
             let access = ((&m.count, &m.items, &m.toks), &m.qproj_act, &mut m.ins_y);
-            gpu.call(g, (access, terms), move |(((count, items, toks), act, mut out), (mut qc, mut qs, mut qg))| {
+            gpu.call(g, (access, q), move |(((count, items, toks), act, mut out), (mut qc, mut qs, mut qg))| {
                 let (c, y) = (given.cached[ip].borrow(), count.first().map_or(0, |&y| y as usize));
-                quantize::<0>(k, hp, c.format, &act, 32 * y, (&mut qc, &mut qs, &mut qg))?;
-                let (q, it) = ((&qc, &qs, &qg), (&items, &toks));
-                products::<0>(k, hp, c.down.parts(), &c.factors[1], c.slots, it, &act, &mut out, y, t, q)
+                quantize::<1>(k, c.format, &act, (32 * y, nff), (&mut qc, &mut qs, &mut qg))?;
+                let (of, q) = ((c.format, y, t), (&qc, &qs, &qg));
+                products::<0>(k, hp, (&c.down, c.slots), &c.factors[1], (&items, &toks), q, &mut out, of)
             });
         }
         if let Some(st) = &given.stream {
             let mut order = vec![];
-            let x_terms = (&m.x_terms.0, &m.x_terms.1, &m.x_terms.2);
-            let access = ((&m.count, &m.stream_of, &m.items, &m.toks), m.att_xn.part(..tn), x_terms);
-            let terms = (&mut m.terms.0, &mut m.terms.1, &mut m.terms.2);
-            let outs = (&mut m.qproj_act, &mut m.ins_y, terms);
+            let access = ((&m.count, &m.stream_of, &m.items, &m.toks), (&m.x_q.0, &m.x_q.1, &m.x_q.2));
+            let q = (&mut m.act_q.0, &mut m.act_q.1, &mut m.act_q.2);
+            let outs = (&mut m.qproj_act, &mut m.ins_y, q);
             gpu.call(g, (access, outs), move |(read, (mut act, mut y, (mut qc, mut qs, mut qg)))| {
-                let ((count, stream_of, items, toks), x, (xc, xs, xg)) = read;
+                let ((count, stream_of, items, toks), (xc, xs, xg)) = read;
                 order.clear();
                 order.extend((0..crate::shape::EXPERTS).filter(|&e| stream_of[e] != NONE));
                 order.sort_by_key(|&e| stream_of[e]);
@@ -2592,54 +2875,123 @@ impl Memory {
                 let (cached, rounds) =
                     (given.cached[ip].borrow(), (order.as_slice(), count.get(1..).unwrap_or_default(), first));
                 let outs = (&mut act, &mut y, (&mut qc, &mut qs, &mut qg));
-                st.borrow_mut().run((c, k, hp), &cached, ip, rounds, (&items, &toks), (&x, (&xc, &xs, &xg)), outs, t)
+                st.borrow_mut().run((c, k, hp), &cached, ip, rounds, (&items, &toks), (&xc, &xs, &xg), outs, t)
             });
         }
         // Each node's part of the others, which says what a group of an expert's tokens costs it.
-        for (p, &(place, threads)) in cpus.iter().enumerate() {
-            let (node, held) = (given.at_nodes[ip][p].clone(), given.cached[ip].borrow().held.clone());
-            let format = given.cached[ip].borrow().format;
-            let (room, mut picks) = (m.rooms[p].clone(), vec![]);
-            let cost = given.stream.as_ref().map(|s| s.borrow().cost.clone());
-            let (xb, ids, wts) = (m.xb_host.part(..tn / 2), m.ids_host.part(..t * USED), m.wts_host.part(..t * USED));
-            let access = ((xb, ids, wts, &m.stream_of), m.parts.part_mut(p * tn..(p + 1) * tn));
-            place.call(g, access, move |((xb, ids, wts, stream_of), out)| -> Done {
-                let mut tokens = [0u32; crate::shape::EXPERTS];
-                picks.clear();
-                for (i, (&id, &wt)) in ids.iter().zip(wts).enumerate() {
-                    let e = id as usize;
-                    if held.get(e) == NONE && stream_of.get(e) == Some(&NONE) {
-                        picks.push((i / USED, e, wt));
-                        tokens[e] += 1;
-                    }
-                }
-                let mut room = room.lock().map_err(|_| "a node's room was left by a call that panicked")?;
-                let start = std::time::Instant::now();
-                node.batch(place.grid(1, threads), xb, &picks, &mut room, out)?;
-                if let Some(cost) = &cost {
-                    let groups = tokens.iter().map(|&c| c.div_ceil(4) as usize).sum();
-                    cost.took(format, groups, start.elapsed().as_secs_f64());
-                }
-                Ok(())
-            });
-        }
+        m.node_experts(g, given, cpus, ip, (t, true));
         // Their sum, convolved, onto the stream.
         let nodes = cpus.len();
+        let (most, len) = (t * USED, n / 2 / nodes);
         let access = (&m.count, &m.ins_y, m.wts.part(..t * USED), m.rows.part(..t * USED));
-        gpu.call(g, (access, m.parts.part(..nodes * tn), m.a.part_mut(..tn)), move |(sums, parts, mut a)| {
+        let cpu = (m.cpu.part(..t * USED * n), m.picks_host.part(..t * USED));
+        gpu.call(g, (access, cpu, m.a.part_mut(..tn)), move |(sums, (cpu, picks), mut a)| {
             let (count, y, wts, rows) = sums;
             let (g, pairs, ex) = (each(n / 2, t), 32 * count.iter().sum::<u32>(), &k.experts);
             match nodes {
-                1 => ex.moe_sum::<1>(g, &y, &wts, &rows, &parts, &mut a, n / 2, t, pairs)?,
-                2 => ex.moe_sum::<2>(g, &y, &wts, &rows, &parts, &mut a, n / 2, t, pairs)?,
-                4 => ex.moe_sum::<4>(g, &y, &wts, &rows, &parts, &mut a, n / 2, t, pairs)?,
-                8 => ex.moe_sum::<8>(g, &y, &wts, &rows, &parts, &mut a, n / 2, t, pairs)?,
+                1 => ex.moe_sum::<1>(g, &y, &wts, &rows, &cpu, &picks, &mut a, n / 2, t, pairs, most, len)?,
+                2 => ex.moe_sum::<2>(g, &y, &wts, &rows, &cpu, &picks, &mut a, n / 2, t, pairs, most, len)?,
+                4 => ex.moe_sum::<4>(g, &y, &wts, &rows, &cpu, &picks, &mut a, n / 2, t, pairs, most, len)?,
+                8 => ex.moe_sum::<8>(g, &y, &wts, &rows, &cpu, &picks, &mut a, n / 2, t, pairs, most, len)?,
                 _ => return Err(format!("{nodes} nodes; the engine has 1, 2, 4 or 8").into()),
             }
             Done::Ok(())
         });
         m.convolve(g, given, gpu, ip, |l| &l.ffn_conv, (2 * il + 1) * n * 4, (x, 1), (t, false));
         Ok(())
+    }
+
+    /// Each node's part of the experts of `t` tokens: of their 8, those whose expert the cache has no slot for, and of
+    /// a batch, `batch`, that the GPU does not stream either, as `stream_of` says. Each node's [`Experts::up`] of its
+    /// pairs, and when all the nodes' activations are there, its [`Experts::down`] of its rows, each pick's output at
+    /// its slot of `cpu`, which node 0 writes into `picks_host`, `NONE` of the GPU's picks. A token's input is read
+    /// where it has a pick of the nodes'. Of a batch, what the nodes took says what a group of an expert's tokens
+    /// costs them; of tokens, node 0 counts the uses of the experts.
+    fn node_experts<'e>(
+        &mut self,
+        g: &mut W<'e>,
+        given: &'e Given,
+        cpus: &[(CpuPlace, usize)],
+        ip: usize,
+        (t, batch): (usize, bool),
+    ) {
+        let m = self;
+        let (n, nff, nodes) = (given.hp.n_embd, given.hp.n_ff_exp, cpus.len());
+        let (most, len) = (t * USED, n / nodes);
+        let (held, format) = (given.cached[ip].borrow().held.clone(), given.cached[ip].borrow().format);
+        let cost = given.stream.as_ref().filter(|_| batch).map(|s| s.borrow().cost.clone());
+        // The node's picks, each a token's number and an expert's, and the number of each of the tokens' 8s.
+        let all = held.clone();
+        let choose = move |ids: &[u32], stream_of: &[u32], picks: &mut Vec<(usize, usize)>, at: &mut Vec<usize>| {
+            picks.clear();
+            at.clear();
+            for (i, &id) in ids.iter().enumerate() {
+                let e = id as usize;
+                if held.get(e) == NONE && (!batch || stream_of.get(e) == Some(&NONE)) {
+                    picks.push((i / USED, e));
+                    at.push(i);
+                }
+            }
+        };
+        let grid = move |place: CpuPlace, threads: usize| match batch {
+            true => place.grid(1, threads),
+            false => place.grid(1, threads).spin(NODE_SPIN),
+        };
+        for (p, &(place, threads)) in cpus.iter().enumerate() {
+            let (node, room, choose, all) =
+                (given.at_nodes[ip][p].clone(), m.rooms[p].clone(), choose.clone(), all.clone());
+            let uses = (p == 0 && !batch).then_some(&given.uses);
+            let ((mut picks, mut at), own) = ((vec![], vec![]), node.pairs());
+            let reads = (m.xn_host.part(..t * n), m.ids_host.part(..most), &m.stream_of);
+            let table = if p == 0 { ..most } else { ..0 };
+            let writes = (m.acts.part_mut(most * own.start..most * own.end), m.picks_host.part_mut(table));
+            place.call(g, (reads, writes), move |((xn, ids, stream_of), (act, table))| -> Done {
+                if let Some(uses) = uses {
+                    uses.add(ip, &picked(ids), &all.all());
+                }
+                choose(ids, stream_of, &mut picks, &mut at);
+                table.fill(NONE);
+                if picks.is_empty() {
+                    return Ok(());
+                }
+                let mut room = room.lock().map_err(|_| "a node's room was left by a call that panicked")?;
+                let start = Instant::now();
+                node.up(grid(place, threads), xn, &picks, &mut room.0, &mut act[..picks.len() * own.len()])?;
+                room.1 = start.elapsed().as_secs_f64();
+                if !table.is_empty() {
+                    for (&i, &slot) in at.iter().zip(room.0.slots()) {
+                        table[i] = slot as u32;
+                    }
+                }
+                Ok(())
+            });
+        }
+        let owns: Vec<Range<usize>> = (0..nodes).map(|q| experts::pairs(nff, q, nodes)).collect();
+        for (p, &(place, threads)) in cpus.iter().enumerate() {
+            let (node, room, choose, owns) =
+                (given.at_nodes[ip][p].clone(), m.rooms[p].clone(), choose.clone(), owns.clone());
+            let (mut picks, mut at, cost) = (vec![], vec![], cost.clone());
+            let reads = (m.ids_host.part(..most), &m.stream_of, m.acts.part(..most * nff));
+            let out = m.cpu.part_mut(p * most * len..(p + 1) * most * len);
+            place.call(g, (reads, out), move |((ids, stream_of, acts), out)| -> Done {
+                choose(ids, stream_of, &mut picks, &mut at);
+                if picks.is_empty() {
+                    return Ok(());
+                }
+                let parts: Vec<&[f32]> =
+                    owns.iter().map(|o| &acts[most * o.start..][..picks.len() * o.len()]).collect();
+                let mut room = room.lock().map_err(|_| "a node's room was left by a call that panicked")?;
+                let start = Instant::now();
+                node.down(grid(place, threads), &parts, &picks, &mut room.0, &mut out[..picks.len() * len])?;
+                if let Some(cost) = &cost {
+                    let mut each = [0usize; EXPERTS];
+                    picks.iter().for_each(|&(_, e)| each[e] += 1);
+                    let groups = each.iter().map(|c| c.div_ceil(4)).sum();
+                    cost.took(format, groups, room.1 + start.elapsed().as_secs_f64());
+                }
+                Ok(())
+            });
+        }
     }
 
     /// The experts of a token, after the router: the cache's on the GPU, each node's part of the others, and their sum,
@@ -2660,156 +3012,57 @@ impl Memory {
         let (n, nff, ip, il) = (hp.n_embd, hp.n_ff_exp, v.ip, v.il);
         let tn = t * n;
         let x = if v.starts { v.x + 1 } else { v.x };
-        let (beta, lb) = (hp.situ_beta, hp.situ_lb);
         let slots = given.cached[ip].borrow().slots;
         if slots > 0 {
-            let routed = (m.ids.part(..t * USED), m.places.part(..t * USED));
-            let access = (routed, (m.att_xn.part(..tn), m.kproj_xw.part(..tn)));
-            gpu.call(g, (access, &mut m.qproj_act), move |(((ids, places), (x, xw)), mut act)| -> Done {
+            let (most, words) = (t * USED, t * USED * nff / 2);
+            // Of NVFP4, the input as `route` quantized it; of MXFP8, quantized here.
+            let q = (&mut m.x_q.0, &mut m.x_q.1, &mut m.x_q.2);
+            let access = ((m.ids.part(..most), m.places.part(..most), m.att_xn.part(..tn)), q, &mut m.qproj_act);
+            gpu.call(g, access, move |((ids, places, x), (mut qc, mut qs, mut qg), mut act)| -> Done {
                 let c = e[ip].borrow();
-                let (rows, blocks) = (2 * nff, 2 * nff / EXPERT_ROWS);
-                let g = |threads| Grid::of([t, USED, blocks], threads);
-                let [k32, slots] = [n / 32, c.slots];
-                // A token's input is `n` floats on: in runs of 4 of `xw`, of 32 of `x`.
-                let [runs4, runs32] = [n / 4, n / 32];
-                match &c.gate_up {
-                    Bank::Nvfp4(codes, scales) => k.experts.nvfp4::<1>(
-                        g(NVFP4_THREADS),
-                        codes,
-                        scales,
-                        &c.factors[0],
-                        &ids,
-                        &places,
-                        &xw,
-                        &mut act,
-                        rows,
-                        k32 / 2,
-                        slots,
-                        0,
-                        blocks,
-                        nff,
-                        beta,
-                        lb,
-                        runs4,
-                    )?,
-                    Bank::Mxfp8(codes, scales) => k.experts.mxfp8::<1>(
-                        g(MXFP8_THREADS),
-                        codes,
-                        scales,
-                        &places,
-                        &x,
-                        &mut act,
-                        rows,
-                        k32,
-                        slots,
-                        0,
-                        blocks,
-                        nff,
-                        beta,
-                        lb,
-                        runs32,
-                    )?,
+                if c.format == Format::Mxfp8 {
+                    quantize::<0>(k, c.format, &x, (t, n), (&mut qc, &mut qs, &mut qg))?;
                 }
-                Ok(())
+                let (q, of) = ((&qc, &qs, &qg), (c.format, t));
+                alone::<1>(k, hp, (&c.gate_up, c.slots), &c.factors[0], (&ids, &places), q, &mut act, of)
             });
-            let access = ((m.ids.part(..t * USED), m.places.part(..t * USED)), &m.qproj_act, &mut m.ins_y);
-            gpu.call(g, access, move |((ids, places), act, mut y)| -> Done {
+            let q = (&mut m.act_q.0, &mut m.act_q.1, &mut m.act_q.2);
+            let routed = (m.ids.part(..most), m.places.part(..most));
+            let access = (routed, m.qproj_act.part(..words), (q, &mut m.ins_y));
+            gpu.call(g, access, move |((ids, places), act, ((mut qc, mut qs, mut qg), mut y))| -> Done {
                 let c = e[ip].borrow();
-                let blocks = n / EXPERT_ROWS;
-                let g = |threads| Grid::of([t, USED, blocks], threads);
-                let [k32, slots] = [nff / 32, c.slots];
-                // A token's input is its 8 experts' activations, in runs of 32.
-                let runs = (USED * nff / 32) as u32;
-                match &c.down {
-                    Bank::Nvfp4(codes, scales) => k.experts.nvfp4::<0>(
-                        g(NVFP4_THREADS),
-                        codes,
-                        scales,
-                        &c.factors[1],
-                        &ids,
-                        &places,
-                        &act,
-                        &mut y,
-                        n,
-                        k32 / 2,
-                        slots,
-                        k32,
-                        blocks,
-                        n,
-                        beta,
-                        lb,
-                        runs,
-                    )?,
-                    Bank::Mxfp8(codes, scales) => k.experts.mxfp8::<0>(
-                        g(MXFP8_THREADS),
-                        codes,
-                        scales,
-                        &places,
-                        &act,
-                        &mut y,
-                        n,
-                        k32,
-                        slots,
-                        k32,
-                        blocks,
-                        n,
-                        beta,
-                        lb,
-                        runs,
-                    )?,
-                }
-                Ok(())
+                quantize::<1>(k, c.format, &act, (most, nff), (&mut qc, &mut qs, &mut qg))?;
+                let (q, of) = ((&qc, &qs, &qg), (c.format, t));
+                alone::<0>(k, hp, (&c.down, c.slots), &c.factors[1], (&ids, &places), q, &mut y, of)
             });
         }
         // Each node's part of the others, of the tokens at once, each token's as of it alone.
-        for (p, &(place, threads)) in cpus.iter().enumerate() {
-            let (node, held) = (given.at_nodes[ip][p].clone(), given.cached[ip].borrow().held.clone());
-            let uses = (p == 0).then_some(&given.uses);
-            let (room, mut picks, mine) = (m.rooms[p].clone(), vec![], p * ALONE * n);
-            let access = (
-                m.xn_host.part(..tn),
-                m.ids_host.part(..t * USED),
-                m.wts_host.part(..t * USED),
-                (m.parts.part_mut(p * tn..(p + 1) * tn), m.ordered.part_mut(mine..mine + tn)),
-            );
-            place.call(g, access, move |(xn, ids, wts, (out, ordered))| -> Done {
-                if let Some(uses) = &uses {
-                    uses.add(ip, &picked(ids), &held.all());
-                }
-                picks.clear();
-                let tokens = xn.chunks_exact(n).zip(ids.as_chunks::<USED>().0).zip(wts.as_chunks::<USED>().0);
-                for (i, ((xn, ids), wts)) in tokens.enumerate() {
-                    let first = picks.len();
-                    let misses = ids.iter().zip(wts).filter(|&(&id, _)| held.get(id as usize) == NONE);
-                    picks.extend(misses.map(|(&id, &wt)| (i, id as usize, wt)));
-                    if picks.len() > first {
-                        order(&[xn], &mut ordered[i * n..(i + 1) * n]);
-                    }
-                }
-                // Tokens whose experts the GPU all has give parts of 0, with no launch to wake the node's threads.
-                if picks.is_empty() {
-                    out.fill(0.0);
-                    return Ok(());
-                }
-                let mut room = room.lock().map_err(|_| "a node's room was left by a call that panicked")?;
-                Ok(node.step(place.grid(1, threads).spin(NODE_SPIN), ordered, &picks, &mut room, out)?)
-            });
-        }
+        m.node_experts(g, given, cpus, ip, (t, false));
         // Their sum, convolved, onto the stream: of a token, in one launch; of tokens each alone, the sums as one
         // token's, and their convolutions as a batch's, which are each as a token's.
         let nodes = cpus.len();
         let pscale = 1.0 / ((hp.n_conv + 1) as f32).sqrt();
         let ring = (2 * il + 1) * n * 4;
+        let (most, len) = (t * USED, n / 2 / nodes);
+        let cpu = (m.cpu.part(..t * USED * n), m.picks_host.part(..t * USED));
         if t > 1 {
-            let access = (&m.ins_y, m.wts.part(..t * USED), m.ids.part(..t * USED), m.parts.part(..nodes * tn));
-            gpu.call(g, (access, m.a.part_mut(..tn)), move |((y, wts, ids, parts), mut a)| -> Done {
+            let access = (&m.ins_y, m.wts.part(..t * USED), m.ids.part(..t * USED), cpu);
+            gpu.call(g, (access, m.a.part_mut(..tn)), move |((y, wts, ids, (cpu, picks)), mut a)| -> Done {
                 let (c, ex) = (e[ip].borrow(), &k.experts);
-                let (g, slots) = (each(n, t), c.slots);
+                let (g, slots, table) = (each(n, t), c.slots, &c.table);
                 match nodes {
-                    1 => ex.moe_rows::<1>(g, &y, &wts, &ids, &c.table, &parts, &mut a, n, slots, t)?,
-                    2 => ex.moe_rows::<2>(g, &y, &wts, &ids, &c.table, &parts, &mut a, n, slots, t)?,
-                    4 => ex.moe_rows::<4>(g, &y, &wts, &ids, &c.table, &parts, &mut a, n, slots, t)?,
-                    8 => ex.moe_rows::<8>(g, &y, &wts, &ids, &c.table, &parts, &mut a, n, slots, t)?,
+                    1 => {
+                        ex.moe_rows::<1>(g, &y, &wts, &ids, table, &cpu, &picks, &mut a, n / 2, slots, t, most, len)?
+                    }
+                    2 => {
+                        ex.moe_rows::<2>(g, &y, &wts, &ids, table, &cpu, &picks, &mut a, n / 2, slots, t, most, len)?
+                    }
+                    4 => {
+                        ex.moe_rows::<4>(g, &y, &wts, &ids, table, &cpu, &picks, &mut a, n / 2, slots, t, most, len)?
+                    }
+                    8 => {
+                        ex.moe_rows::<8>(g, &y, &wts, &ids, table, &cpu, &picks, &mut a, n / 2, slots, t, most, len)?
+                    }
                     _ => return Err(format!("{nodes} nodes; the engine has 1, 2, 4 or 8").into()),
                 }
                 Ok(())
@@ -2818,18 +3071,18 @@ impl Memory {
             return;
         }
         let access = (
-            (&m.ins_y, m.wts.part(..USED), m.places.part(..USED), m.parts.part(..nodes * n)),
+            (&m.ins_y, m.wts.part(..USED), m.places.part(..USED), cpu),
             (m.rings_n.part_mut(ring..ring + n * 4), m.stack.part_mut(x * n..(x + 1) * n)),
         );
-        gpu.call(g, access, move |((y, wts, places, parts), (mut ring, mut x))| -> Done {
+        gpu.call(g, access, move |((y, wts, places, (cpu, picks)), (mut ring, mut x))| -> Done {
             let (c, conv) = (e[ip].borrow(), &w.layers[ip].ffn_conv);
-            let (g, slots) = (each(n, 1), c.slots);
-            let ex = &k.experts;
+            let (g, slots, ex) = (each(n, 1), c.slots, &k.experts);
+            let (r, s) = ((&mut ring, &mut x), (n / 2, slots, most, len, pscale));
             match nodes {
-                1 => ex.moe_res::<1>(g, &y, &wts, &places, &parts, conv, &mut ring, &mut x, n, slots, pscale)?,
-                2 => ex.moe_res::<2>(g, &y, &wts, &places, &parts, conv, &mut ring, &mut x, n, slots, pscale)?,
-                4 => ex.moe_res::<4>(g, &y, &wts, &places, &parts, conv, &mut ring, &mut x, n, slots, pscale)?,
-                8 => ex.moe_res::<8>(g, &y, &wts, &places, &parts, conv, &mut ring, &mut x, n, slots, pscale)?,
+                1 => ex.moe_res::<1>(g, &y, &wts, &places, &cpu, &picks, conv, r.0, r.1, s.0, s.1, s.2, s.3, s.4)?,
+                2 => ex.moe_res::<2>(g, &y, &wts, &places, &cpu, &picks, conv, r.0, r.1, s.0, s.1, s.2, s.3, s.4)?,
+                4 => ex.moe_res::<4>(g, &y, &wts, &places, &cpu, &picks, conv, r.0, r.1, s.0, s.1, s.2, s.3, s.4)?,
+                8 => ex.moe_res::<8>(g, &y, &wts, &places, &cpu, &picks, conv, r.0, r.1, s.0, s.1, s.2, s.3, s.4)?,
                 _ => return Err(format!("{nodes} nodes; the engine has 1, 2, 4 or 8").into()),
             }
             Ok(())
@@ -2909,10 +3162,9 @@ impl Memory {
         }
     }
 
-    /// Controllers `cs` of layer `ip`'s visit, of each of `t` tokens: each of its input and its message, into its row of
-    /// `ctl`. The input of the first is at `at`, and of each after it `step` rows on, 0 or 1; more than one are of
-    /// tokens `alone`, in one launch of the gates' products and one of the controllers. Tokens `alone` have each
-    /// token's gates as a token's, the token along x.
+    /// Controllers `cs` of layer `ip`'s visit, of each of `t` tokens: of their inputs, at `at`, and their messages, into
+    /// the rows of `ins_y` from [`Row::CTL`] on. Their gates are of the input and the message normed, by the inverses
+    /// of their rms, which `mix` wrote. Of tokens `alone` the kernels are others, whose sums are in the same order.
     #[allow(clippy::too_many_arguments)]
     fn control<'e>(
         &mut self,
@@ -2922,119 +3174,100 @@ impl Memory {
         ip: usize,
         cs: Range<usize>,
         at: Cur,
-        step: usize,
         (t, alone): (usize, bool),
     ) {
         let (k, w) = (&given.kernels, &given.weights);
         let m = self;
-        let (n, eps) = (given.hp.n_embd, given.hp.eps);
+        let (n, count) = (given.hp.n_embd, cs.len());
         let tn = t * n;
-        let (first, count) = (cs.start, cs.len());
-        // A controller's words of its down product, and of its forget and gain rows.
-        let (downs, fgs) = (GATES * n, n * GATES);
-        let ins = if step == 0 { 1 } else { count };
-        // The gates of each token's input and message, each normed: of a token in one product, which norms them; of a
-        // batch, by the inverses of their rms, which `mix` wrote, or `rms` of a row of the stack.
-        let src = cur(&m.stack, &m.ins_y, &m.q_ffn, tn, at, ins);
-        if alone {
-            let access = (src, m.msgs.part(first * tn..(first + count) * tn), m.gates.part_mut(..t * count * GATES));
-            gpu.call(g, access, move |(x, msg, mut y)| -> Done {
-                let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
-                let down = c.down.w.part(first * downs..(first + count) * downs)?;
-                let quads = (n / 8) as u32;
-                let block = Grid::of([t, GATES / 4, count], [32 * (2 * n).div_ceil(256).min(16), 1, 1]);
-                let [rows, zx, zx2, xs, xs2] = [GATES, step * tn / 8, tn / 8, ins * tn / 8, count * tn / 8];
-                Ok(k.dense.gemv::<4, 2>(
-                    block,
-                    &down,
-                    &x,
-                    &msg,
-                    &w.ones,
-                    &mut y,
-                    rows,
-                    quads,
-                    eps,
-                    zx,
-                    zx2,
-                    xs,
-                    xs2,
-                    count,
-                    ONE,
-                    ONE,
-                    0,
-                    quads,
-                    quads,
-                    quads,
-                    count * rows,
-                    t,
-                )?)
-            });
-        } else {
-            let row = match at {
-                Cur::Ins(row) => Inv::INS + row,
-                Cur::Ffn => Inv::FFN,
-                Cur::Stack(_) => Inv::INS,
-            };
-            if let Cur::Stack(_) = at {
-                gpu.call(g, (src, m.inv.part_mut(row * t..(row + 1) * t)), move |(x, mut inv)| -> Done {
-                    Ok(k.vector.rms(Grid::of([1, 1, t], [256, 1, 1]), &x, &mut inv, n / 4, t, eps)?)
-                });
+        // A controller's words of its down product, and of its forget and gain rows; and the sums of each gate.
+        let (downs, fgs, sums) = (GATES * n, n * GATES, if alone { 8 } else { 1 });
+        let (first, held) = match at {
+            Cur::Ins(rows) => (Inv::INS, rows),
+            Cur::Ffn => (Inv::FFN, 1),
+        };
+        let (ins, msgs) = (Row::ins(held, alone), Row::msgs(alone));
+        let x = match at {
+            Cur::Ins(_) => m.ins_y.part(ins * tn..(ins + held) * tn),
+            Cur::Ffn => m.q_ffn.part(..tn),
+        };
+        let access = (
+            (x, m.ins_y.part((msgs + cs.start) * tn..(msgs + cs.end) * tn)),
+            (
+                m.inv.part(first * t..(first + held) * t),
+                m.inv.part((Inv::MSGS + cs.start) * t..(Inv::MSGS + cs.end) * t),
+            ),
+            m.gates.part_mut(..count * t * sums * GATES),
+        );
+        // The rows from a controller's inputs to the next's.
+        let (of, apart) = (cs.clone(), if held > 1 { t } else { 0 });
+        gpu.call(g, access, move |((x, msg), (ix, im), mut y)| -> Done {
+            let down = &w.layers[ip].controllers.as_ref().ok_or("no controllers")?.down.w;
+            let down = down.part(of.start * downs..of.end * downs)?;
+            let (quads, runs) = (GATES / 4, n / 8);
+            if !alone {
+                let grid = Grid::of([1, t.div_ceil(32), count], [4, 8, 8]);
+                return Ok(k.vector.gates(grid, &down, &x, &msg, &ix, &im, &mut y, quads, runs, t, apart)?);
             }
-            let (src, msg) =
-                (cur(&m.stack, &m.ins_y, &m.q_ffn, tn, at, ins), m.msgs.part(first * tn..(first + 1) * tn));
-            let invs =
-                (m.inv.part(row * t..(row + 1) * t), m.inv.part((Inv::MSGS + first) * t..(Inv::MSGS + first + 1) * t));
-            gpu.call(
-                g,
-                ((src, msg), invs, m.gates.part_mut(..t * GATES)),
-                move |((x, msg), (ix, im), mut y)| -> Done {
-                    let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
-                    let down = c.down.w.part(first * downs..(first + 1) * downs)?;
-                    let grid = Grid::of([1, t.div_ceil(32), 1], [4, 8, 8]);
-                    Ok(k.vector.gates::<8>(grid, &down, &x, &msg, &ix, &im, &mut y, GATES / 4, n / 8, t)?)
-                },
-            );
-        }
-        if !alone {
-            // A batch's controller, of its sums of forget's and gain's rows times each token's gates, on the tensor
-            // cores, of each 8 channels whole.
-            let access = (
-                (cur(&m.stack, &m.ins_y, &m.q_ffn, tn, at, ins), m.msgs.part(first * tn..(first + 1) * tn)),
-                m.gates.part(..t * GATES),
-                m.ctl.part_mut(first * tn..(first + 1) * tn),
-            );
+            if n > 2304 || t > ALONE {
+                return Err(format!("controllers of {n} channels, of {t} tokens each alone").into());
+            }
+            let grid = Grid::of([GATES / 16, 8, count], [4, 8, 2]);
+            Ok(k.vector.gates_alone(grid, &down, &x, &msg, &ix, &im, &mut y, quads, runs, t, apart)?)
+        });
+        // Each controller's, or all of them at once where no output is in an input's place.
+        let each = if held > 1 && !alone { 1 } else { count };
+        for of in (0..count).step_by(each).map(|c| c..c + each) {
+            // Of the visit's rows, the outputs' to write, and the inputs and the messages to read, one after another.
+            let first = if held > 1 { of.start } else { 0 };
+            let (rows, _) = m.ins_y.part_mut(..).split_at((msgs + cs.start + of.end) * tn);
+            let (rows, msg) = rows.split_at((msgs + cs.start + of.start) * tn);
+            let (rows, cur) = rows.split_at((ins + first) * tn);
+            let out = rows.split_at((Row::CTL + of.end) * tn).0.split_at((Row::CTL + of.start) * tn).1;
+            let x = match at {
+                Cur::Ins(_) => Read::from(cur.split_at(held.min(each) * tn).0),
+                Cur::Ffn => m.q_ffn.part(..tn),
+            };
+            let gate = t * sums * GATES;
+            let access = ((x, Read::from(msg)), m.gates.part(of.start * gate..of.end * gate), out);
+            let fg = (cs.start + of.start) * fgs..(cs.start + of.end) * fgs;
             gpu.call(g, access, move |((cur, msg), gates, mut out)| -> Done {
                 if !n.is_multiple_of(8) {
-                    return Err(format!("a controller of {n} channels, not of 8 each").into());
+                    return Err(format!("controllers of {n} channels, not of 8 each").into());
                 }
-                let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
-                let fg = c.fg.part(first * fgs..(first + 1) * fgs)?;
-                let g = Grid::of([n.div_ceil(64), t.div_ceil(16), 1], [4, 8, 1]);
-                Ok(k.vector.control_batch(g, &cur, &msg, &gates, &fg, &mut out, n / 4, t)?)
+                let fg = w.layers[ip].controllers.as_ref().ok_or("no controllers")?.fg.part(fg.clone())?;
+                let quads = n / 4;
+                match alone {
+                    true => {
+                        let grid = Grid::of([(n / 8).div_ceil(4), t.div_ceil(8), each], [4, 8, 4]);
+                        k.vector.control::<8, 1>(grid, &cur, &msg, &gates, &fg, &mut out, quads, t, apart)?;
+                    }
+                    false => {
+                        let grid = Grid::of([n.div_ceil(64), t.div_ceil(16), each], [4, 8, 1]);
+                        k.vector.control::<1, 8>(grid, &cur, &msg, &gates, &fg, &mut out, quads, t, apart)?;
+                    }
+                }
+                Ok(())
             });
-            return;
         }
-        let access = (
-            cur(&m.stack, &m.ins_y, &m.q_ffn, tn, at, ins),
-            m.msgs.part(first * tn..(first + count) * tn),
-            m.gates.part(..t * count * GATES),
-            m.ctl.part_mut(first * tn..(first + count) * tn),
-        );
-        // The tokens along y and the controllers along z, each its own input and rows of `fg`.
-        let (cs, fs) = (step * tn, fgs / 4);
-        gpu.call(g, access, move |(cur, msg, gates, mut out)| -> Done {
-            let c = w.layers[ip].controllers.as_ref().ok_or("no controllers")?;
-            let fg = c.fg.part(first * fgs..(first + count) * fgs)?;
-            // Blocks of 64, so that a controller's rows of `fg` are read by 36 SMs rather than 9.
-            let g = Grid::of([n.div_ceil(64), t, count], [64, 1, 1]);
-            Ok(k.vector.control(g, &cur, &msg, &gates, &fg, &mut out, n, t, count, cs, fs)?)
-        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The token of each of `room` rows and the row of each pair of `ids`, as [`ik_gpu::experts`]' `seat` gives them by
+    /// `seats` where an expert's pairs take its rows in order.
+    fn seated(ids: &[u32], seats: &[u32], room: usize) -> (Vec<u32>, Vec<u32>) {
+        let (mut toks, mut rows, mut taken) = (vec![u32::MAX; room], vec![NONE; ids.len()], [0u32; EXPERTS]);
+        for (p, &id) in ids.iter().enumerate().filter(|&(_, &id)| seats[2 * id as usize] != NONE) {
+            let (r, e) = (taken[id as usize], 2 * id as usize);
+            let row = seats[e] + 8 * (r / 32) + (r / 8 % 4) * seats[e + 1] + r % 8;
+            (taken[id as usize], toks[row as usize], rows[p]) = (r + 1, (p / USED) as u32, row);
+        }
+        (toks, rows)
+    }
 
     /// `group` lays the pairs out by section and slot, each slot's in the order of the batch, as sorting the pairs
     /// does: of batches at random, of slots that hold all experts, some, none, and of the rounds after of streamed
@@ -3053,9 +3286,9 @@ mod tests {
                 places[e] = (1 + k as u32 / 4, 3 - k as u32 % 4);
             }
             let room = 2 * tokens * USED + 64;
-            let (mut items, mut toks, mut rows) = (vec![7; 2 * room], vec![7; 32 * room], vec![NONE; ids.len()]);
-            let mut counts = vec![9; 1 + EXPERTS];
-            group(&ids, (&places, &picked(&ids)), (&mut items, &mut toks, &mut rows), &mut counts).unwrap();
+            let (mut items, mut seats, mut counts) = (vec![7; 2 * room], vec![7; 2 * EXPERTS], vec![9; 1 + EXPERTS]);
+            group((&places, &picked(&ids)), (&mut items, &mut seats), &mut counts).unwrap();
+            let (toks, rows) = seated(&ids, &seats, 32 * room);
             let mut sorted: Vec<((u32, u32), u32)> = (0..ids.len())
                 .map(|p| (places[ids[p] as usize], p as u32))
                 .filter(|(place, _)| place.0 != NONE)
@@ -3111,7 +3344,7 @@ mod tests {
         let (twin, again) = (2900, 3100);
         values.copy_within(twin * n..(twin + 1) * n, again * n);
         let words: Vec<u32> = values.chunks(2).map(|p| u32::from(p[0]) | u32::from(p[1]) << 16).collect();
-        let head = Dense { w: cuda.upload(&words).unwrap(), rows, k: n, parts: std::iter::once(0..rows).collect() };
+        let head = Dense { w: cuda.upload(&words).unwrap(), rows, k: n };
         let sketch = Sketch::of(&cuda, &k.dense, &head).unwrap();
         let near: Vec<f32> = (0..n).map(|_| 1.0 + 0.5 * u()).collect();
         let value = |r: usize, j: usize| f32::from_bits(u32::from(values[r * n + j]) << 16);
@@ -3145,7 +3378,8 @@ mod tests {
             let (x, g) = (cuda.upload(&x).unwrap(), cuda.upload(&g).unwrap());
             let tokens = Tokens::of(count, n, rows);
             let (mut y, mut most) = (cuda.alloc::<f32>(count * rows).unwrap(), cuda.alloc::<u32>(count).unwrap());
-            gemv_normed(&k, &head, &x, &g, &mut y, eps, tokens).unwrap();
+            let mut xn = cuda.alloc::<f32>(count * n).unwrap();
+            normed_product(&k, &head, (&x, &g), &mut xn, &mut y, eps, tokens, ALL).unwrap();
             let logits = y.read().unwrap();
             k.dense.softcap(each(count * rows, 1), &mut y, count * rows, cap).unwrap();
             let block = Grid::of([count, 1, 1], [1024, 1, 1]);
@@ -3157,7 +3391,8 @@ mod tests {
             let (mut keep, mut y) = (cuda.alloc::<u32>(tiles).unwrap(), cuda.alloc::<f32>(count * rows).unwrap());
             let screen = (&mut xq, &mut xs, &mut lo, &mut hi, &mut keep);
             let draw = None::<(&Buffer<u32>, &mut Buffer<f32>, f32, f32)>;
-            screened_head(&k, &head, &sketch, (&x, &g), screen, &mut y, (eps, cap, vocab), tokens, draw).unwrap();
+            let numbers = (eps, cap, vocab);
+            screened_head(&k, &head, &sketch, (&x, &g), &mut xn, screen, &mut y, numbers, tokens, draw).unwrap();
             let q32 = rows / 4;
             k.dense.best(block, &y, &keep, &mut most, tiles, q32, vocab, cap).unwrap();
             assert_eq!(most.read().unwrap(), want, "{count} tokens, the norm's weights {times} times");
@@ -3280,26 +3515,22 @@ mod tests {
         assert_eq!(keys(1, 5, 5), [(3, 2), (0, 0)]);
     }
 
-    /// The chunks of `partials` of keys that the ring's end does not part end where the keys do, or start at row 0;
-    /// of keys that it parts they are the ring's, from the one of the last token's row on, as many as hold any keys.
+    /// The tiles of tokens each alone go from the last token's down to that of the first token's first key, or of the
+    /// oldest position a ring holds.
     #[test]
-    fn the_chunks_of_the_partials_end_with_the_keys_or_are_the_ring_s() {
-        // Position 0 of 1024 rows: row 1023, of the last chunk.
-        assert_eq!(chunks(0, 1, 1024, usize::MAX), (896, 1));
-        // Positions 0 to 299: rows 1023 to 724, of the last 3 chunks.
-        assert_eq!(chunks(0, 300, 1024, usize::MAX), (640, 3));
-        // A window of 1024 in a ring of 1280 rows: position 5000 at row 1279 - 5000 % 1280 = 119, rows 119 to 1142,
-        // 8 chunks from row 119; position 4819 at row 300, rows 300 to 1279 and 0 to 43, the ring's chunks 2 to 9 and
-        // 0; position 5180 at row 1219, rows 1219 to 1279 and 0 to 962, chunks 9 and 0 to 7.
-        assert_eq!(chunks(5000, 1, 1280, 1024), (119, 8));
-        assert_eq!(chunks(4819, 1, 1280, 1024), (256, 9));
-        assert_eq!(chunks(5180, 1, 1280, 1024), (1152, 9));
-        // Tokens at 5179 and 5180: from the last's row on, to the first's last key's, a row further.
-        assert_eq!(chunks(5179, 2, 1280, 1024), (1152, 9));
-        // A window as long as the ring, which its keys fill: all its chunks, each once.
-        assert_eq!(chunks(2000, 1, 1024, 1024), (0, 8));
-        // Position 1270 at row 9, of a window of 1000: rows 9 to 1008, which 8 chunks from row 0 hold.
-        assert_eq!(chunks(1270, 1, 1280, 1000), (0, 8));
+    fn the_tiles_go_from_the_last_token_s_to_the_first_key_s() {
+        // Position 0: its own tile alone.
+        assert_eq!(tiles(0, 1, 1024, usize::MAX), (0, 1));
+        // Positions 0 to 299 of a ring of 1024 rows: tiles 18 down to 0.
+        assert_eq!(tiles(0, 300, 1024, usize::MAX), (18, 19));
+        // A window of 1024 in a ring of 1280 rows: position 5000's keys from 3977, tiles 312 down to 248.
+        assert_eq!(tiles(5000, 1, 1280, 1024), (312, 65));
+        // Tokens at 5179 and 5180: from 5180's tile, 323, to 5179's first key's, 4156's, 259.
+        assert_eq!(tiles(5179, 2, 1280, 1024), (323, 65));
+        // A window as long as the ring: position 2000's keys from 977, the ring's oldest, tiles 125 down to 61.
+        assert_eq!(tiles(2000, 1, 1024, 1024), (125, 65));
+        // Tokens 1000 to 1007 of a ring of 1004 rows past them: the ring's oldest, 4, of tile 0.
+        assert_eq!(tiles(1000, 8, 1004, usize::MAX), (62, 63));
     }
 
     /// A batch's tokens go into a cache's rows down from the first one's, and on from the cache's last row where they
@@ -3339,15 +3570,15 @@ mod tests {
             ids.extend([3, 7, 50, 51, 52, 53, 54, 55].map(|e| if e == 7 && t % 2 == 1 { 60 } else { e }));
             ids.rotate_right(t as usize % 3);
         }
-        let (mut items, mut toks, mut rows) = (vec![0; 20], vec![0; 320], vec![NONE; 8 * tokens]);
+        let (mut items, mut seats) = (vec![0; 20], vec![0; 2 * EXPERTS]);
         let places: [(u32, u32); EXPERTS] = std::array::from_fn(|e| match (held[e], streamed[e]) {
             (NONE, NONE) => (NONE, NONE),
             (NONE, slot) => (1, slot),
             (slot, _) => (0, slot),
         });
         let (picked, mut counts) = (picked(&ids), [0; 3]);
-        let outs = (&mut items[..], &mut toks[..], &mut rows[..]);
-        group(&ids, (&places, &picked), outs, &mut counts).unwrap();
+        group((&places, &picked), (&mut items, &mut seats), &mut counts).unwrap();
+        let (toks, rows) = seated(&ids, &seats, 320);
         // 20 pairs of slot 0 and 10 of slot 1: an item each; and of the stream's, 10 of slot 0 and 20 of slot 1.
         let [count, more, none] = counts.map(|c| c as usize);
         assert_eq!((count, more, none), (2, 2, 0));
@@ -3376,13 +3607,13 @@ mod tests {
             assert_eq!(!seen, toks[row] == u32::MAX, "row {row}");
         }
         // No room for the items: an error.
-        let outs = (&mut items[..2], &mut toks[..], &mut rows[..]);
-        assert!(group(&ids, (&places, &picked), outs, &mut counts).is_err());
+        assert!(group((&places, &picked), (&mut items[..2], &mut seats), &mut counts).is_err());
     }
 
     /// A sliding window's ring made again of another size has the window's positions before the sequence's end at the
     /// rows of the new ring that they go to, `cap - 1 - p % cap`, where either ring wraps, and nothing else; and the
-    /// other windows', after it. It runs where a GPU is.
+    /// other windows', after it. So has the ring that the visits share, once a window is copied to it, and the window's
+    /// own once it is copied back. It runs where a GPU is.
     #[test]
     fn a_ring_made_again_has_the_windows_positions_at_their_rows_in_the_new() {
         let Ok(cuda) = Cuda::new() else {
@@ -3405,8 +3636,24 @@ mod tests {
             };
             let upload = |v| RefCell::new(cuda.upload(&rings(old, v)).unwrap());
             let at = vec![At::Window(0), At::Full(0), At::Window(old)];
-            let mut kv =
-                Kv { windows: [upload(0), upload(1)], fulls: vec![], rows: vec![old, 64, old], at, full: vec![1] };
+            let shared = [(); 2].map(|_| RefCell::new(cuda.alloc(1).unwrap()));
+            let windows = [upload(0), upload(1)];
+            let rows = vec![old, 64, old];
+            let mut kv = Kv { windows, shared, wide: 0, fulls: vec![], rows, at, full: vec![1] };
+            // The second window's in the ring that the visits share, of `cap` rows, and back in its own.
+            kv.widen(&cuda, cap).unwrap();
+            let positions = || pos.saturating_sub(window)..pos;
+            kv.share(&cuda, 2, positions(), false).unwrap();
+            for (v, shared) in kv.shared.iter().enumerate() {
+                assert_eq!(shared.borrow().read().unwrap(), rings(cap, v)[cap * KV..], "shared, of {cap} at {pos}");
+            }
+            for windows in &mut kv.windows {
+                windows.get_mut().part_mut(old * KV..).unwrap().write(&vec![0; old * KV]).unwrap();
+            }
+            kv.share(&cuda, 2, positions(), true).unwrap();
+            for (v, windows) in kv.windows.iter().enumerate() {
+                assert_eq!(windows.borrow().read().unwrap(), rings(old, v), "back, of {cap} rows to {old} at {pos}");
+            }
             kv.rewindow(&cuda, cap, pos, window).unwrap();
             for (v, buffer) in kv.windows.iter().enumerate() {
                 assert_eq!(buffer.borrow().read().unwrap(), rings(cap, v), "{old} rows to {cap} at {pos}");

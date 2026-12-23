@@ -6,6 +6,7 @@ pub mod checkpoint;
 pub mod config;
 pub mod decoder;
 pub mod draft;
+pub mod numerics;
 pub mod reference;
 pub mod sampler;
 pub mod tokenizer;

@@ -11,14 +11,35 @@ use kernite_cuda::{Buffer, Cuda, Grid, Plain};
 use crate::Result;
 use crate::shape::{GATES, HEAD, HEADS, KV, KV_HEADS, REL, WARP_ROWS, att_col};
 
-/// A BF16 matrix, its rows as words of two values, the first in the low half, as `gemv` reads them; made of parts, the
-/// rows of tensors one after another, each part's rounded up to a warp's 32 with rows of 0.
+/// A BF16 matrix, its rows as words of two values, the first in the low half, as `gemv` reads them.
 pub struct Dense {
     pub w: Buffer<u32>,
     pub rows: usize,
     pub k: usize,
-    /// The rows of each part.
-    pub parts: Vec<Range<usize>>,
+}
+
+/// A BF16 matrix of `rows` rows of `k` values, packed in 12 bits a value with no loss, as [`packed`](ik_gpu::packed)
+/// has it; whose buffers hold nothing where the nodes hold the matrix.
+pub struct Packed {
+    pub codes: Buffer<u32>,
+    pub marks: Buffer<u32>,
+    pub sides: Buffer<u32>,
+    /// The words of its rows, as [`rows`](ik_gpu::packed::rows) has them.
+    pub words: Buffer<u32>,
+    pub base: u32,
+    /// The sides.
+    pub count: u32,
+    pub rows: usize,
+    pub k: usize,
+}
+
+impl Packed {
+    /// The GPU's memory that a matrix of `rows` rows of `k` values takes packed, in granules of `granule`: its codes', and
+    /// of its rows' words, its marks and its sides as much as one value in 1000 with a side takes, which no matrix of
+    /// Inkling-2 has.
+    pub fn bytes(rows: usize, k: usize, granule: usize) -> usize {
+        (rows * k / 2 * 3).next_multiple_of(granule) + rows * 40 + rows * k / 1000 * 32
+    }
 }
 
 /// The 6-bit sketch of the vocabulary head, which [`sketch`](kernite_dense::kernels) makes of each row: its values
@@ -62,7 +83,6 @@ impl Sketch {
         let [chunks, supers] = [cols / 16, cols / 128];
         let c = SKETCH_ROUNDING;
         k.sketch(grid, &head.w, &mut codes, &mut s, &mut e, rows, chunks, supers, c)?;
-        cuda.sync()?;
         Ok(Sketch { codes, s, e })
     }
 }
@@ -93,7 +113,7 @@ pub struct Layer {
     pub ffn_q: Buffer<f32>,
     pub ffn_norm: Buffer<f32>,
     /// The projections of the q, k and v inputs, one after another, so that a token's take one launch.
-    pub qkv: Dense,
+    pub qkv: Packed,
     /// Of the q input: queries, output gates, relative states and sinks, a part each.
     pub q: Rows,
     /// Of the k and v inputs, and on a full-attention layer their convolutions' taps, a second part.
@@ -104,16 +124,15 @@ pub struct Layer {
     pub v_conv: Buffer<f32>,
     pub post_conv: Buffer<f32>,
     pub ffn_conv: Buffer<f32>,
-    /// The attention's output projection, where the GPU holds it: of no rows where the nodes do.
-    pub wo: Dense,
+    /// The attention's output projection.
+    pub wo: Packed,
     pub router: Dense,
     pub router_bias: Buffer<f32>,
     /// The clips' scales, `[heads][128]` and `[heads][16]`.
     pub q_clip: Buffer<f32>,
     pub rel_clip: Buffer<f32>,
-    /// The relative bias profiles, BF16 `[16][extent]`, and the extent; and the same as `flash` reads them, f16 `[pad +
+    /// The extent of the relative bias profiles, and the profiles as `flash` and `scores` read them, f16 `[pad +
     /// extent][16]` as words, the first `pad` rows 0.
-    pub rel_proj: Buffer<u16>,
     pub extent: usize,
     pub profiles: Buffer<u32>,
     /// Of a layer of the loop's core: its controllers.
@@ -164,10 +183,10 @@ pub struct Weights {
     /// the head's rows of the tokens its guesses may be, in their order.
     pub sketch: Option<Sketch>,
     pub guessed: Option<Sketch>,
-    /// The weights of a norm that has none, 1s, `[n]`, and the taps of a layer that has none, 0s, `[8][4]`.
-    pub ones: Buffer<f32>,
+    /// The taps of a layer that has none, 0s, `[8][4]`.
     pub no_taps: Buffer<f32>,
-    /// The rows of 0 before each layer's `profiles`: as many as `flash` takes of a batch's most tokens.
+    /// The rows of 0 before each layer's `profiles`: as many as `flash` takes of a batch's most tokens, and 16 more,
+    /// as it reads from the end of the tile of 16 positions of a block's last token.
     pub pad: usize,
 }
 
@@ -220,7 +239,22 @@ impl Loader<'_> {
     pub fn matrix(&self, mut words: Vec<u32>, k: usize) -> Result<Dense> {
         let rows = words.len() / (k / 2);
         words.resize(words.len().max(1), 0);
-        Ok(Dense { w: self.upload(&words)?, rows, k, parts: std::iter::once(0..rows).collect() })
+        Ok(Dense { w: self.upload(&words)?, rows, k })
+    }
+
+    /// The BF16 matrix of `words`, `[rows][k / 2]`, packed on the GPU, whose `parts`, each of as many rows, a prompt's
+    /// products take one at a time; or of no words, its shape alone, of a matrix that the nodes hold.
+    pub fn packed(&self, words: &[u32], parts: &[usize], k: usize) -> Result<Packed> {
+        let mut p = ik_gpu::packed::pack(words, k);
+        let mut own = ik_gpu::packed::rows(words, k, parts);
+        let count = u32::try_from(p.sides.len() / 8)?;
+        // A buffer has an element at least.
+        for x in [&mut p.codes, &mut p.marks, &mut p.sides, &mut own] {
+            x.resize(x.len().max(1), 0);
+        }
+        let [codes, marks, sides, words] = [&p.codes, &p.marks, &p.sides, &own].map(|x| self.upload(x));
+        let rows = parts.iter().sum();
+        Ok(Packed { codes: codes?, marks: marks?, sides: sides?, words: words?, base: p.base, count, rows, k })
     }
 
     /// Float tensor `name` of `shape` on the GPU.
@@ -230,8 +264,8 @@ impl Loader<'_> {
 
     /// The BF16 matrix of the tensors `parts`, each its name and rows, of `k` values each.
     pub fn dense(&self, parts: &[(String, usize)], k: usize) -> Result<Dense> {
-        let (ranges, rows) = layout(parts);
-        Ok(Dense { w: self.upload(&self.words_of(parts, k)?)?, rows, k, parts: ranges })
+        let (_, rows) = layout(parts);
+        Ok(Dense { w: self.upload(&self.words_of(parts, k)?)?, rows, k })
     }
 
     /// The words of the BF16 matrix of the tensors `parts`, as [`layout`] places their rows, of `k` values each.
@@ -334,15 +368,15 @@ impl Loader<'_> {
             false => self.conv(&name(&format!("attn.{c}_sconv.static_w")), KV, true),
         };
         let (k_conv, v_conv) = (conv("k")?, conv("v")?);
-        // Its shape: the engine places its words, on the GPU or the nodes.
+        // Its shape: the engine places its words, on the GPU or the nodes, as it does the output projection's.
         let (parts, rows) = layout(&self.qkv_parts(i));
-        let qkv = Dense { w: self.upload(&[0u32])?, rows, k: n, parts };
+        let qkv = self.packed(&[], &[rows], n)?;
         // q's 4 parts, then k's and v's, 1 or 2 each.
         let each = if swa { 1 } else { 2 };
         let rows = |from: usize, count: usize| -> Result<Rows> {
-            let ps = qkv.parts.get(from..from + count).ok_or("fewer parts of q, k and v than their tensors")?;
+            let ps = parts.get(from..from + count).ok_or("fewer parts of q, k and v than their tensors")?;
             let start = ps.first().map_or(0, |p| p.start);
-            let end = qkv.parts.get(from + count).map_or(qkv.rows, |p| p.start);
+            let end = parts.get(from + count).map_or(qkv.rows, |p| p.start);
             let parts = ps.iter().map(|p| p.start - start..p.end - start).collect();
             Ok(Rows { at: start..end, rows: end - start, parts })
         };
@@ -378,13 +412,12 @@ impl Loader<'_> {
             v_conv,
             post_conv: self.conv(&name("attn_sconv.weight"), n, false)?,
             ffn_conv: self.conv(&name("mlp_sconv.weight"), n, false)?,
-            wo: self.matrix(vec![], HEADS * HEAD)?,
+            wo: self.packed(&[], &[n], HEADS * HEAD)?,
             router: self.dense(&[(name("mlp.gate.weight"), hp.n_expert)], n)?,
             router_bias: self.vector(&name("mlp.gate.bias"), &[hp.n_expert])?,
             q_clip: self.vector(&name("attn.q_l2_clip.scale"), &[HEADS, HEAD])?,
             rel_clip: self.vector(&name("attn.rel_l2_clip.scale"), &[HEADS, REL])?,
             profiles: self.upload(&profiles(&rel, extent, self.pad))?,
-            rel_proj: self.upload(&rel)?,
             extent,
             controllers,
         })
@@ -402,7 +435,6 @@ impl Loader<'_> {
             unembed: self.head(vec![])?,
             sketch: None,
             guessed: None,
-            ones: self.upload(&vec![1.0; n])?,
             no_taps: self.upload(&[0.0; KV_HEADS * 4])?,
             pad: self.pad,
         })

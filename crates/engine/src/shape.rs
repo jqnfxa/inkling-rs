@@ -22,8 +22,6 @@ pub const USED: usize = 8;
 pub const CHUNK: usize = 128;
 /// Rows of a warp of a dense product, which the matrices' row counts are rounded up to.
 pub const WARP_ROWS: usize = 32;
-/// Rows of a block of the GPU's experts: 4 warps of 8.
-pub const EXPERT_ROWS: usize = 32;
 /// The most states that a mix takes.
 pub const STATES: usize = 6;
 /// The context that the GPU keeps room for the caches of before it gives the nodes rows of its vocabulary head: a
@@ -36,6 +34,11 @@ pub const T_MAX: usize = ik_model::decoder::BRANCH;
 /// The most tokens of a step of tokens each alone, whose sums are each those of a step of it alone, bit for bit: a
 /// draft's tokens, which the model checks at once.
 pub const ALONE: usize = 8;
+
+/// The tokens of a block of queries of `flash`, and so the positions past a sequence's end that a batch's last block
+/// may read the keys of, beside those to the end of a tile of 16, and the rows of zeros before the relative profiles
+/// past a batch's.
+pub const QUERIES: usize = 32;
 
 /// Where the attention's output has dimension `d` of head `h`, as `flash` and `reduce` write it: the heads of a query
 /// head's place in its kv head, `h % 3`, by 1024 floats, then the 16 dimensions of each run of 16 of each kv head, so
@@ -62,7 +65,7 @@ pub fn check(hp: &Hp) -> Result<(), String> {
         }
     }
     let multiples = [
-        ("hidden size", hp.n_embd, EXPERT_ROWS),
+        ("hidden size", hp.n_embd, 64),
         ("experts' intermediate size", hp.n_ff_exp, 64),
         ("padded vocabulary", hp.n_vocab_padded, WARP_ROWS),
     ];

@@ -1,4 +1,5 @@
-//! The experts' activation of a pair of gate and up rows, `beta tanh(g / beta) sigmoid(g) lb tanh(u / lb)`.
+//! The experts' activation of a pair of gate and up rows, `beta tanh(g / beta) sigmoid(g) lb tanh(u / lb)`, rounded to
+//! the nearest BF16.
 
 /// The activations of the pairs in `gu`, in blocks of 16: 8 gates and then their 8 ups, into `a`, 8 a block.
 pub fn situ(gu: &[f32], a: &mut [f32], beta: f32, lb: f32) {
@@ -33,8 +34,9 @@ mod kernels {
     /// The activations of the pairs in `gu`, in blocks of 8 gates and then their 8 ups, into `a`, 8 a block: as many
     /// blocks as `a` has room for, while `gu` has them. Of `e1 = e^(g scale_g) - 1`, `e2 = e^-g - 1` and `e3 = e^(u
     /// scale_u) - 1`, with `scale_g = 2 / beta` and `scale_u = 2 / lb`, the activation is `product e1 e3 / ((e1 + 2)
-    /// (e2 + 2) (e3 + 2))`, with `product = beta lb`. The exponents of e1 and e3 are clamped to -20 to 20, past which
-    /// the tanh is 1 to a float, and that of e2 to -20 to 80, past which the activation is less than the least float.
+    /// (e2 + 2) (e3 + 2))`, with `product = beta lb`, rounded to BF16. The exponents of e1 and e3 are clamped to -20 to
+    /// 20, past which the tanh is 1 to a float, and that of e2 to -20 to 80, past which the activation is less than the
+    /// least float.
     pub extern "sysv64" fn situ(gu: &[f32], a: &mut [f32], scale_g: f32, scale_u: f32, product: f32) {
         let (i, j, end): (gpr, gpr, gpr);
         let (sg, su, pr, e1, e2, e3, n, r, y): (ymm, ymm, ymm, ymm, ymm, ymm, ymm, ymm, ymm);
@@ -71,6 +73,12 @@ mod kernels {
         vmulps(e1, e1, e3);
         vmulps(e1, e1, pr);
         vdivps(e1, e1, n);
+        // To the nearest BF16, of ties the even one: no activation is a NaN, and the high half has the BF16.
+        vpsrld(n, e1, 16);
+        vpand(n, n, [[1u32; 8]]);
+        vpaddd(e1, e1, n);
+        vpaddd(e1, e1, [[0x7fffu32; 8]]);
+        vpand(e1, e1, [[0xffff_0000u32; 8]]);
         vmovups([a + i * 4], e1);
         add(i, 8);
         add(j, 16);
@@ -80,32 +88,25 @@ mod kernels {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::tests::floats;
 
-    /// The activation in f64.
-    pub(crate) fn exact(g: f32, u: f32, beta: f32, lb: f32) -> f64 {
-        let (g, u, beta, lb) = (f64::from(g), f64::from(u), f64::from(beta), f64::from(lb));
-        beta * (g / beta).tanh() / (1.0 + (-g).exp()) * lb * (u / lb).tanh()
-    }
-
-    /// Gates and ups from -80 to 80, and near 0, to a few parts in a million of the activation.
+    /// The kernel's activations are `ik_model::numerics`' as the nearest BF16, bit for bit, of gates and ups from -80
+    /// to 80, near 0 and of the bounds of the clamps.
     #[test]
-    fn the_kernel_gives_the_activation() {
+    fn the_kernel_is_the_numerics_activation() {
         let (beta, lb) = (4.0, 25.0);
-        let mut gu: Vec<f32> = floats(1, 2048).iter().map(|x| 40.0 * x).collect();
-        gu[0] = 0.0;
-        gu[1] = 1e-6;
-        gu[8] = -1e-5;
-        gu[17] = 3e-7;
-        let mut a = vec![f32::NAN; 1024];
+        let mut gu: Vec<f32> = floats(2, 1 << 16).iter().map(|x| 40.0 * x).collect();
+        for (i, v) in [0.0, 1e-6, -1e-5, 3e-7, 10.0, -20.0, 80.0, -80.0, 250.0, 500.0, -0.0].into_iter().enumerate() {
+            (gu[i], gu[i + 8], gu[16 * i + 7]) = (v, -v, v);
+        }
+        let mut a = vec![f32::NAN; gu.len() / 2];
         situ(&gu, &mut a, beta, lb);
         for (b, (gu, a)) in gu.as_chunks::<16>().0.iter().zip(a.as_chunks::<8>().0).enumerate() {
             for (c, &got) in a.iter().enumerate() {
-                let want = exact(gu[c], gu[8 + c], beta, lb);
-                let got = f64::from(got);
-                assert!((got - want).abs() <= 4e-6 * want.abs() + 1e-30, "block {b} pair {c}: {got} {want}");
+                let want = ik_model::numerics::bf16(ik_model::numerics::situ(gu[c], gu[8 + c], beta, lb));
+                assert_eq!(got.to_bits(), want.to_bits(), "block {b} pair {c}: {got} {want}");
             }
         }
     }

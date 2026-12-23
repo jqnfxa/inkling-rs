@@ -155,6 +155,7 @@ dependencies = [
 name = "ik-cpu"
 version = "0.1.0"
 dependencies = [
+ "ik-model",
  "kernite-cpu",
  "kernite-macros",
 ]
@@ -182,7 +183,10 @@ name = "ik-gpu"
 version = "0.1.0"
 dependencies = [
  "ik-cpu",
+ "ik-model",
+ "kernite-cpu",
  "kernite-cuda",
+ "kernite-dense",
  "kernite-macros",
 ]
 
@@ -245,9 +249,9 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "kernite"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eebc268600e143d6f0b470f25dc8dd96a0a68845da3fbe497a28ed04232e3e77"
+checksum = "030b3cbf397021244669f3a41e42eac1ee0c7569ffa2f5621c4b01c6bd908ffd"
 dependencies = [
  "kernite-build",
  "kernite-lang",
@@ -257,9 +261,9 @@ dependencies = [
 
 [[package]]
 name = "kernite-build"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9548bcdfa5cc0a424c216033fe03b509f3f97ebe5659696e1a8cdbe24aac4dba"
+checksum = "6b141e26dfed52bd4631b1d69051b5d13b2894e027a8f76889b4f0832b9b3f6e"
 dependencies = [
  "kernite-compile",
  "kernite-lang",
@@ -267,42 +271,42 @@ dependencies = [
 
 [[package]]
 name = "kernite-compile"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea0355522f49d1b5e65ca4876c7690d1fa5c95374e64bd286141731b769fcae9"
+checksum = "2445f571bd95cbb6a4ab47f4a407730ec117bda974ae8943b3709f441ed59fbb"
 dependencies = [
  "kernite-core",
 ]
 
 [[package]]
 name = "kernite-core"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "118c6ddfe086e7728d0f18b9588f51208dffefb69bd2dc09465ea2e7d98ae276"
+checksum = "526644c62a9df1b91b8fae3b66ffbb040b8d3251b82d4243ecee0a8dfe5f5a2d"
 
 [[package]]
 name = "kernite-cpu"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8fe6f48785624572079cfe28cf722f99e8f4bfbf61e2fcbb93b203d315f2758"
+checksum = "9e1f09a11243aa87121aae43c757a964f73f261c736459cd3406b6dd94ed8bdf"
 dependencies = [
  "kernite-launch",
 ]
 
 [[package]]
 name = "kernite-cuda"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "024d0a5e1a3eee83abea9a07bf2022d1a61e8775571a7bd79a8fdf7e23180dc2"
+checksum = "e31fbd4182cbcecd8e8e8678307aec59d931222cf663bab061fc09b931ca2f41"
 dependencies = [
  "kernite-launch",
 ]
 
 [[package]]
 name = "kernite-dense"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbf98cf93c4074e1aa18f88e5213159c15252cc79e25bfe5e175c48f0ea9fac9"
+checksum = "fa28070eea9b225a7c2a65b24f418feaafdaada23483abf3a67d4315f902f4d9"
 dependencies = [
  "kernite-cuda",
  "kernite-macros",
@@ -310,9 +314,9 @@ dependencies = [
 
 [[package]]
 name = "kernite-graph"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a2b9a7c211af319a514c5330389abea1f815da226a97ded1ca0e788dcdd4427"
+checksum = "552a56adae89af23aacc44d0a07409a701a75d7767bb0e59f2e3312c29fd8bbc"
 dependencies = [
  "kernite-cpu",
  "kernite-cuda",
@@ -320,9 +324,9 @@ dependencies = [
 
 [[package]]
 name = "kernite-graph-engine"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "080cb84aec9f0933a1eb3ba79881be3490156e3ed9cb57fbb5c5af397aa9af17"
+checksum = "4d117d3552abf94e8830077e85c2162fd9b026ac4019c4d582200af55aaacf64"
 dependencies = [
  "kernite-cpu",
  "kernite-cuda",
@@ -331,30 +335,30 @@ dependencies = [
 
 [[package]]
 name = "kernite-lang"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e16515345d179aa987966deb5cb5aedbef8143dba75b5f2dc3aba5826cd1cc1d"
+checksum = "c6444058c524065e611cf662684ae2799cc1c1e574fa35de6262386ae6c85e6c"
 
 [[package]]
 name = "kernite-launch"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bcd62c5437564e2859e7465c6ffe690cf6ebab1849b07cbca1d18a68eaba1795"
+checksum = "fcf10ef475953a7cf921a4389ea427c604d6f781d54e1ef3230f7804ee45ea4a"
 
 [[package]]
 name = "kernite-macros"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc01339ddecc4ea1bf7151322d97965af8e7f63b74fca788c33efa94394419e9"
+checksum = "bdf0ec9d77ec32c20feaf49c69f8534de8e9adb403453846043ba9d58e6eb8fd"
 dependencies = [
  "kernite",
 ]
 
 [[package]]
 name = "kernite-ptx"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8141b5d622d74f69f39a466c6e0864d83903d14ae2c2dc9aa887c69104b9f705"
+checksum = "79711aa84fb84d758b8255dddad8b41bd36cfad83392c0d56cd90459a8a28218"
 dependencies = [
  "kernite-build",
  "kernite-compile",
@@ -364,9 +368,9 @@ dependencies = [
 
 [[package]]
 name = "kernite-x86"
-version = "0.10.1"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ad7dccd7e2aac4cd222c5f0358c57bac575877ceb63448d0248d22b69a7d467"
+checksum = "cdf8a8b1a7c0e8f9d4d90a4df043127f8eeb3f4bbbe988fb8507fe88e52c6110"
 dependencies = [
  "kernite-build",
  "kernite-compile",

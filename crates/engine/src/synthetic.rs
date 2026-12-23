@@ -4,8 +4,9 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use ik_cpu::{Format, mxfp8, nvfp4};
+use ik_cpu::Format;
 use ik_model::config::Hp;
 use ik_model::reference::{Expert, Mat, Numbers, Weights};
 use ik_model::vision::{self, VisionHp, VisionWeights};
@@ -112,25 +113,31 @@ fn conv(t: &mut Tensors, name: String, w: &[f32], c: usize, is_static: bool) {
     floats(t, name, &shape, &out);
 }
 
-/// The experts of layer `i` in `format`, from `r`, as tensors of `t`, and as the reference has them: each value the
-/// checkpoint's times its expert's factor. Each row is about `1 / sqrt(k)` long.
-fn experts(t: &mut Tensors, r: &mut Numbers, hp: &Hp, format: Format, i: usize) -> Vec<Expert> {
+/// An expert's matrix as the reference has it: its codes, its scales and its factor.
+type Matrix = (Vec<u8>, Vec<u8>, f32);
+
+/// The experts of layer `i` in `format`, from `r`, as tensors of `t`, and as the reference has them: the checkpoint's
+/// codes, a code a value, and scales, and of NVFP4 the factors. Each value is about `1 / sqrt(k)`, and of the down
+/// projections of `silent` experts 2^-20 of that.
+fn experts(t: &mut Tensors, r: &mut Numbers, hp: &Hp, format: Format, i: usize, silent: bool) -> Vec<Expert> {
     let (n, nff, ne) = (hp.n_embd, hp.n_ff_exp, hp.n_expert);
     let name = |w: &str, part: &str| format!("model.llm.layers.{i}.mlp.experts.{w}_{part}");
-    let mut mats: [Vec<Mat>; 2] = [vec![], vec![]];
+    let mut mats: [Vec<Matrix>; 2] = [vec![], vec![]];
     for (m, (w, rows, k)) in [("w13", 2 * nff, n), ("w2", n, nff)].into_iter().enumerate() {
         let [qw, sw] = format.row(k);
+        // The power of 2 that a silent expert's down projection is under.
+        let under = if silent && m == 1 { 20 } else { 0 };
         let (mut codes, mut scales, mut amax) = (vec![], vec![], vec![]);
         for _ in 0..ne {
             let factor = match format {
                 Format::Nvfp4 => {
-                    let a = 0.5 / (k as f32).sqrt() * (1.0 + r.float(0.25)) * DENOMINATOR;
+                    let a = 0.5 / (k as f32).sqrt() * (1.0 + r.float(0.25)) * DENOMINATOR / (1u32 << under) as f32;
                     amax.push(a);
                     a / DENOMINATOR
                 }
                 Format::Mxfp8 => 1.0,
             };
-            let mut values = Vec::with_capacity(rows * k);
+            let (mut each, mut scaled) = (Vec::with_capacity(rows * k), Vec::with_capacity(rows * k / 16));
             for _ in 0..rows {
                 let (c, s): (Vec<u8>, Vec<u8>) = match format {
                     // Scales from 0.5 to 1.875.
@@ -146,17 +153,18 @@ fn experts(t: &mut Tensors, r: &mut Numbers, hp: &Hp, format: Format, i: usize) 
                                 (w as u8 & 0x80) | ((4 + (w >> 8) % 5) as u8) << 3 | (w >> 16) as u8 & 7
                             })
                             .collect(),
-                        (0..sw).map(|_| 122 + (r.word() % 3) as u8).collect(),
+                        (0..sw).map(|_| 122 - under + (r.word() % 3) as u8).collect(),
                     ),
                 };
-                values.extend((0..k).map(|j| match format {
-                    Format::Nvfp4 => nvfp4::e2m1(c[j / 2] >> (4 * (j % 2)) & 15) * nvfp4::e4m3_abs(s[j / 16]) * factor,
-                    Format::Mxfp8 => mxfp8::e4m3(c[j]) * 2f32.powi(i32::from(s[j / 32]) - 127),
-                }));
+                match format {
+                    Format::Nvfp4 => each.extend(c.iter().flat_map(|b| [b & 15, b >> 4])),
+                    Format::Mxfp8 => each.extend(&c),
+                }
+                scaled.extend(&s);
                 codes.extend(c);
                 scales.extend(s);
             }
-            mats[m].push(Mat::new(rows, k, values));
+            mats[m].push((each, scaled, factor));
         }
         let (qt, st) = match format {
             Format::Nvfp4 => ("U8", "F8_E4M3"),
@@ -170,30 +178,40 @@ fn experts(t: &mut Tensors, r: &mut Numbers, hp: &Hp, format: Format, i: usize) 
         }
     }
     let [gate_up, down] = mats;
-    gate_up.into_iter().zip(down).map(|(gate_up, down)| Expert { gate_up, down }).collect()
+    let expert = |((gc, gs, gf), (dc, ds, df))| match format {
+        Format::Nvfp4 => Expert::Nvfp4 { gate_up: (gc, gs, gf), down: (dc, ds, df) },
+        Format::Mxfp8 => Expert::Mxfp8 { gate_up: (gc, gs), down: (dc, ds) },
+    };
+    gate_up.into_iter().zip(down).map(expert).collect()
 }
 
 impl Synthetic {
     /// The checkpoint of [`hp`] from `seed`.
     pub fn new(seed: u64) -> Synthetic {
-        Synthetic::of(hp(), seed, false)
+        Synthetic::of(hp(), seed, false, false)
     }
 
     /// The checkpoint of [`hp`] from `seed`, its router's bias such that each layer's tokens all take the same 8
-    /// experts. A batch's products round their inputs to BF16 or F16 for the tensor cores, and a random router's near
-    /// ties then take other experts than the reference's, which moves the logits by more than the rounding: the logits
-    /// of batches are the reference's for a router of no near ties.
+    /// experts.
     pub fn pinned(seed: u64) -> Synthetic {
-        Synthetic::of(hp(), seed, true)
+        Synthetic::of(hp(), seed, true, false)
+    }
+
+    /// The checkpoint of [`pinned`](Synthetic::pinned), whose experts give next to nothing. An expert takes its input
+    /// as codes of 4 bits, and the last bit of a value may move its code by a step: of loud experts of random weights,
+    /// the reference's logits move by a fifth of the largest where its dense weights do by what BF16 rounds, so that
+    /// none are close to them. Of these the engine's are, whatever else it does.
+    pub fn silent(seed: u64) -> Synthetic {
+        Synthetic::of(hp(), seed, true, true)
     }
 
     /// The checkpoint of [`pinned`](Synthetic::pinned), of experts of 512 pairs: more bytes than the caches of full
     /// attention of a sequence of 2048 tokens.
     pub fn wide(seed: u64) -> Synthetic {
-        Synthetic::of(Hp { n_ff_exp: 512, ..hp() }, seed, true)
+        Synthetic::of(Hp { n_ff_exp: 512, ..hp() }, seed, true, false)
     }
 
-    fn of(hp: Hp, seed: u64, pinned: bool) -> Synthetic {
+    fn of(hp: Hp, seed: u64, pinned: bool, silent: bool) -> Synthetic {
         let mut w = Weights::random(&hp, seed);
         if pinned {
             for (i, l) in w.layers.iter_mut().enumerate() {
@@ -265,7 +283,7 @@ impl Synthetic {
                 msg.0[2 * j * n..(2 * j + 2) * n].copy_from_slice(&lp.q_mlp);
                 msg.1[2 * j * n..(2 * j + 2) * n].copy_from_slice(&lp.k_v);
             }
-            l.experts = experts(&mut t, &mut r, &hp, format(&hp, i), i);
+            l.experts = experts(&mut t, &mut r, &hp, format(&hp, i), i, silent);
         }
         floats(&mut t, "model.llm.middle_cycle_cross_pass_queries".into(), &[2 * core, n], &msg.0);
         floats(&mut t, "model.llm.middle_cycle_cross_pass_kv_queries".into(), &[2 * core, n], &msg.1);
@@ -504,12 +522,32 @@ fn config(hp: &Hp) -> serde_json::Value {
     })
 }
 
-/// A directory for a test's files, which is removed when this is dropped.
-pub struct Scratch(pub PathBuf);
+/// A directory for a test's files, which is removed when this is dropped, and the test's share of the GPU until then.
+pub struct Scratch(pub PathBuf, #[allow(dead_code)] Share);
+
+/// A test's share of the GPU: beside others', or all of it.
+#[allow(dead_code)]
+enum Share {
+    Beside(RwLockReadGuard<'static, ()>),
+    Alone(RwLockWriteGuard<'static, ()>),
+}
+
+/// The GPU, which the tests share.
+static GPU: RwLock<()> = RwLock::new(());
 
 impl Scratch {
+    /// Of a test that runs beside others.
     pub fn new(what: &str) -> Scratch {
-        Scratch(std::env::temp_dir().join(format!("ik-engine-{what}-{}", std::process::id())))
+        Scratch::of(what, Share::Beside(GPU.read().unwrap_or_else(PoisonError::into_inner)))
+    }
+
+    /// Of a test that runs while no other has a [`Scratch`], as one that counts the GPU's free memory does.
+    pub fn alone(what: &str) -> Scratch {
+        Scratch::of(what, Share::Alone(GPU.write().unwrap_or_else(PoisonError::into_inner)))
+    }
+
+    fn of(what: &str, share: Share) -> Scratch {
+        Scratch(std::env::temp_dir().join(format!("ik-engine-{what}-{}", std::process::id())), share)
     }
 }
 
@@ -527,7 +565,7 @@ mod tests {
     use ik_model::Decoder;
     use ik_model::checkpoint::Checkpoint;
     use ik_model::decoder::Cancelled;
-    use ik_model::reference::{Model, Run, situ};
+    use ik_model::reference::{Model, Run};
     use ik_model::sampler::argmax;
     use ik_model::{Sampler, SamplingParams};
 
@@ -536,10 +574,56 @@ mod tests {
     use crate::shape::{self, USED};
     use crate::{Engine, Options, experts};
 
-    /// How far from the reference's a prompt's logits are, of 1 or of the largest: the GPU takes the experts' inputs of
-    /// a batch as two terms of NVFP4 where it multiplies FP4, each value to about 8 bits, a rounding that a small
-    /// difference before it may move a step; else in f16.
-    const PROMPT: f32 = if cfg!(feature = "blackwell") { 0.1 } else { 1e-2 };
+    /// How far from the reference's the logits of a [`silent`](Synthetic::silent) checkpoint are at most, of 1 or of the
+    /// largest: the products round to BF16 and F16 for the tensor cores.
+    const CLOSE: f32 = 2e-2;
+
+    /// A sequence, and the logits after it.
+    type After = (Vec<u32>, Vec<f32>);
+
+    /// `d`'s sequence, and the logits after `prompt` fed.
+    fn fed(d: &mut dyn Decoder, prompt: &[u32]) -> After {
+        let logits = d.feed(prompt, &mut |_, _| {}).unwrap().0;
+        (d.tokens().to_vec(), logits)
+    }
+
+    /// `d`'s sequence, and the logits after `token` decoded.
+    fn decoded(d: &mut dyn Decoder, token: u32) -> After {
+        let logits = d.decode(token).unwrap();
+        (d.tokens().to_vec(), logits)
+    }
+
+    /// That the logits after each of the sequences of `got`, whatever steps gave them, are what `d` gives as it decodes
+    /// the sequence's tokens one at a time from the first, bit for bit: no training on what the engine samples is of
+    /// other logits than those it samples from.
+    fn by_token(d: &mut dyn Decoder, mut got: Vec<After>) {
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        d.reset().unwrap();
+        let mut want = vec![];
+        for (tokens, logits) in &got {
+            if !tokens.starts_with(d.tokens()) {
+                d.reset().unwrap();
+            }
+            for &t in &tokens[d.tokens().len()..] {
+                want = d.decode(t).unwrap();
+            }
+            assert!(same(logits, &want), "after {} tokens: {:?} apart", tokens.len(), apart(logits, &want));
+        }
+    }
+
+    fn same(a: &[f32], b: &[f32]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+
+    /// That the logits `got` are as close to the reference's `want` as [`CLOSE`] says.
+    fn close(got: &[After], want: &[After]) {
+        assert_eq!(got.len(), want.len());
+        for (k, ((sequence, got), (of, want))) in got.iter().zip(want).enumerate() {
+            assert_eq!(sequence, of, "the sequence of logits {k}");
+            let (worst, most) = apart(got, want);
+            assert!(worst <= CLOSE * most.max(1.0), "logits {k}: {worst} apart");
+        }
+    }
 
     /// The largest difference of `got` and `want`, infinite where one is NaN, and the largest of `want`.
     fn apart(got: &[f32], want: &[f32]) -> (f32, f32) {
@@ -634,8 +718,31 @@ mod tests {
         assert_eq!(again, want[at..count]);
     }
 
+    /// A checkpoint of NVFP4 with a scale that is not 0 and under 2^-5 is refused as its layer is read, and one of 2^-5
+    /// is not: of a smaller, the GPU's products may drop a last bit that the nodes' keep.
     #[test]
-    fn the_checkpoint_has_what_the_engine_reads_and_its_nodes_give_the_references_experts() {
+    fn a_scale_too_small_for_the_same_products_everywhere_is_refused() {
+        let mut s = Synthetic::new(5);
+        let i = (0..s.hp.n_phys).find(|&i| super::format(&s.hp, i) == Format::Nvfp4).unwrap();
+        let name = format!("model.llm.layers.{i}.mlp.experts.w2_weight_scale");
+        let dir = Scratch::new("scales");
+        // Of an E4M3, exponent 2 is 2^-5, and 1.875 times 2^-6 the greatest below it.
+        for (scale, taken) in [(0x10, true), (0x0f, false), (0, true)] {
+            let bytes = &mut s.tensors.get_mut(&name).unwrap().bytes;
+            *bytes.last_mut().unwrap() = scale;
+            s.write(&dir.0).unwrap();
+            let ck = Checkpoint::open(&dir.0).unwrap();
+            let hp = Hp::from_config(&ck.config).unwrap();
+            let said = experts::read(&ck, &hp, i).err().map(|e| e.to_string());
+            assert_eq!(said.is_none(), taken, "a scale of {scale:#x}: {said:?}");
+            assert!(said.is_none_or(|e| e.contains(&name) && e.contains("under 2^-5")));
+        }
+    }
+
+    /// The checkpoint has what the engine reads: each expert's codes and scales are the reference's values. And the
+    /// nodes give the output of each pick of an expert that `ik_model::numerics` gives of the codes, bit for bit.
+    #[test]
+    fn the_checkpoint_has_what_the_engine_reads_and_its_nodes_give_the_numerics_experts() {
         let s = Synthetic::new(5);
         let dir = Scratch::new("experts");
         s.write(&dir.0).unwrap();
@@ -644,108 +751,139 @@ mod tests {
         shape::check(&hp).unwrap();
         assert_eq!(hp.is_swa, s.hp.is_swa);
         let nodes = kernite_graph_engine::nodes::<2>().unwrap();
+        let (n, nff) = (hp.n_embd, hp.n_ff_exp);
         let mut r = Numbers::new(9);
-        let x = r.floats(hp.n_embd, 1.0);
-        let mut ordered = vec![0.0; hp.n_embd];
-        ik_cpu::order(&[&x], &mut ordered);
-        let chosen = [(5, 0.25), (17, 0.5), (127, 0.125)];
+        let x = r.floats(n, 1.0);
+        let picks = [(0, 5), (0, 17), (0, 127)];
+        let grid = kernite_cpu::Grid::new(1, 4);
         for (i, l) in s.weights.layers.iter().enumerate() {
             let layer = experts::read(&ck, &hp, i).unwrap();
-            assert_eq!(layer.format, format(&hp, i));
-            let mut got = vec![0.0; hp.n_embd];
-            for node in experts::at_nodes(&hp, &layer, &nodes, None).unwrap() {
-                let (picks, mut out) = (chosen.map(|(e, wt)| (0, e, wt)), vec![0.0; hp.n_embd]);
-                node.step(kernite_cpu::Grid::new(1, 4), &ordered, &picks, &mut ik_cpu::Room::default(), &mut out)
-                    .unwrap();
-                got.iter_mut().zip(&out).for_each(|(g, o)| *g += o);
+            let format = layer.format;
+            assert_eq!(format, super::format(&hp, i));
+            let at = experts::at_nodes(&hp, &layer, &nodes, None).unwrap();
+            let mut rooms: Vec<ik_cpu::Room> = at.iter().map(|_| ik_cpu::Room::default()).collect();
+            let mut acts: Vec<Vec<f32>> = at.iter().map(|node| vec![0.0; picks.len() * node.pairs().len()]).collect();
+            for ((node, room), act) in at.iter().zip(&mut rooms).zip(&mut acts) {
+                node.up(grid, &x, &picks, room, act).unwrap();
             }
-            let mut want = vec![0.0; hp.n_embd];
-            for &(e, wt) in &chosen {
-                let ex = &l.experts[e];
-                let gu = ex.gate_up.times(&x);
-                let act: Vec<f32> =
-                    gu.as_chunks().0.iter().map(|&[g, u]| situ(g, u, hp.situ_beta, hp.situ_lb)).collect();
-                want.iter_mut().zip(ex.down.times(&act)).for_each(|(w, y)| *w += wt * y);
+            let parts: Vec<&[f32]> = acts.iter().map(Vec::as_slice).collect();
+            let mut outs: Vec<Vec<u16>> = at.iter().map(|node| vec![0; picks.len() * node.rows().len()]).collect();
+            for ((node, room), out) in at.iter().zip(&mut rooms).zip(&mut outs) {
+                node.down(grid, &parts, &picks, room, out).unwrap();
             }
-            let (worst, most) = apart(&got, &want);
-            assert!(worst <= 1e-4 * most, "layer {i}: {worst} apart of {most}");
+            for (p, &(_, e)) in picks.iter().enumerate() {
+                let of = |m: usize, rows: usize, k: usize| {
+                    let [q, s] = format.row(k);
+                    (&layer.codes[m][e * rows * q..][..rows * q], &layer.scales[m][e * rows * s..][..rows * s])
+                };
+                let ((gq, gs), (dq, ds)) = (of(0, 2 * nff, n), of(1, n, nff));
+                let nibbles = |q: &[u8]| q.iter().flat_map(|b| [b & 15, b >> 4]).collect::<Vec<u8>>();
+                let (gs, ds) = (gs.to_vec(), ds.to_vec());
+                let read = match format {
+                    Format::Nvfp4 => Expert::Nvfp4 {
+                        gate_up: (nibbles(gq), gs, layer.factors[0][e]),
+                        down: (nibbles(dq), ds, layer.factors[1][e]),
+                    },
+                    Format::Mxfp8 => Expert::Mxfp8 { gate_up: (gq.to_vec(), gs), down: (dq.to_vec(), ds) },
+                };
+                assert!(read == l.experts[e], "layer {i}, expert {e}: the checkpoint's is not the reference's");
+                let want = l.experts[e].output(&x, nff, hp.situ_beta, hp.situ_lb);
+                let slot = rooms[0].slots()[p];
+                let got: Vec<f32> = outs
+                    .iter()
+                    .flat_map(|o| o.chunks_exact(o.len() / picks.len()).nth(slot))
+                    .flatten()
+                    .map(|&b| f32::from_bits(u32::from(b) << 16))
+                    .collect();
+                let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&want), "layer {i}, expert {e}");
+            }
         }
     }
 
     /// The logits of a server's operations on a sequence of `d`: prompts that go on from the sequence, or from the end
     /// of the last prompt, or start again; a branch and the checkpoint it comes back to; a rollback; a reset.
-    fn script(d: &mut dyn Decoder) -> Vec<Vec<f32>> {
+    fn script(d: &mut dyn Decoder) -> Vec<After> {
         let mut out = vec![];
         let feed = |d: &mut dyn Decoder, prompt: &[u32], reuse: usize| {
             let (logits, reused) = d.feed(prompt, &mut |_, _| {}).unwrap();
             assert_eq!(reused, reuse, "{prompt:?}");
-            logits
+            (d.tokens().to_vec(), logits)
         };
         out.push(feed(d, &[3, 17, 42, 3], 0));
-        out.extend([9, 49].map(|t| d.decode(t).unwrap()));
+        out.extend([9, 49].map(|t| decoded(d, t)));
         out.push(feed(d, &[3, 17, 42, 3, 9, 49, 0, 21], 6));
-        out.push(d.decode(5).unwrap());
+        out.push(decoded(d, 5));
         out.push(feed(d, &[3, 17, 42, 3, 9, 49, 0, 21, 8, 8], 8));
         d.checkpoint().unwrap();
-        out.push(d.extend(&[1, 2, 3], &mut |_| {}).unwrap());
+        let logits = d.extend(&[1, 2, 3], &mut |_| {}).unwrap();
+        out.push((d.tokens().to_vec(), logits));
         d.back_to_checkpoint().unwrap();
         // The most likely token after 7 is the greatest of the logits after it.
         d.checkpoint().unwrap();
         let best = d.decode_sampled(7, &mut Sampler::greedy()).unwrap();
         d.back_to_checkpoint().unwrap();
-        out.push(d.decode(7).unwrap());
-        assert_eq!(best, argmax(out.last().unwrap()), "the most likely token after 7");
+        out.push(decoded(d, 7));
+        assert_eq!(best, argmax(&out.last().unwrap().1), "the most likely token after 7");
         assert_eq!(d.rollback(0).unwrap(), 10);
-        out.push(d.decode(6).unwrap());
+        out.push(decoded(d, 6));
         d.reset().unwrap();
         out.push(feed(d, &[21, 3], 0));
         assert_eq!(d.tokens(), [21, 3]);
         out
     }
 
-    /// The logits of single tokens fed and decoded, after a reset too.
-    fn tokens(d: &mut dyn Decoder) -> Vec<Vec<f32>> {
-        let mut out = vec![d.feed(&[3], &mut |_, _| {}).unwrap().0];
-        out.extend([17, 42, 3, 9, 49].map(|t| d.decode(t).unwrap()));
-        d.reset().unwrap();
-        out.push(d.feed(&[21], &mut |_, _| {}).unwrap().0);
-        out
+    /// The logits of a server's operations, batches among them, are those of each token decoded alone, bit for bit,
+    /// with a random router: with the experts on the GPU, on the nodes, and on both, whose logits are the same too; and
+    /// with the attention's projections and the vocabulary head's rows on the nodes, some or all, whose sums are in
+    /// other steps than the GPU's, and whose logits are others, each case's one. It runs where a GPU is.
+    #[test]
+    fn a_servers_operations_give_the_logits_of_each_token_decoded_alone() {
+        if kernite_cuda::Cuda::new().is_err() {
+            eprintln!("no GPU: the engine is not run");
+            return;
+        }
+        let s = Synthetic::new(11);
+        let dir = Scratch::new("routes");
+        s.write(&dir.0).unwrap();
+        let mut first: Option<Vec<After>> = None;
+        let cases = [
+            (1, None, [None; 3]),
+            (2, Some(0), [None; 3]),
+            (2, Some(40), [None; 3]),
+            (2, Some(0), [Some(0); 3]),
+            (2, Some(40), [Some(1), Some(2), Some(32)]),
+        ];
+        for (nodes, slots, [outputs, qkv, head]) in cases {
+            let options = Options { ctx: 64, nodes: Some(nodes), slots, outputs, qkv, head, ..Options::default() };
+            let mut engine = Engine::load(&dir.0, &options).unwrap();
+            let got = script(&mut engine);
+            by_token(&mut engine, got.clone());
+            if [outputs, qkv, head] == [None; 3] {
+                for ((_, got), (_, want)) in got.iter().zip(first.get_or_insert_with(|| got.clone())) {
+                    assert!(same(got, want), "{nodes} nodes, {slots:?} slots: {:?} apart", apart(got, want));
+                }
+            }
+        }
     }
 
-    /// The engine's logits are the reference's: of single tokens with a random router, close to the sums' order; of a
-    /// server's operations, batches among them, with a router of no near ties, as close as [`PROMPT`] says. With the
-    /// experts on the GPU, on the nodes, and on both, and the attention's output projections and the vocabulary head's
-    /// rows likewise. It runs where a GPU is.
+    /// The engine's logits are the reference's, as close as [`CLOSE`] says, of a server's operations, batches among
+    /// them: with the experts on the GPU, on the nodes, and on both, and the attention's projections and the vocabulary
+    /// head's rows likewise. It runs where a GPU is.
     #[test]
     fn the_engine_gives_the_references_logits() {
         if kernite_cuda::Cuda::new().is_err() {
             eprintln!("no GPU: the engine is not run");
             return;
         }
-        type Script = fn(&mut dyn Decoder) -> Vec<Vec<f32>>;
-        let cases: [(_, Script, f32); 2] =
-            [(Synthetic::new(11), tokens, 2e-3), (Synthetic::pinned(11), script, PROMPT)];
-        for (s, script, close) in cases {
-            let dir = Scratch::new("engine");
-            s.write(&dir.0).unwrap();
-            let want = script(&mut Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 64));
-            let cases = [
-                (1, None, [None, None, None]),
-                (2, Some(0), [Some(0), Some(0), Some(0)]),
-                (2, Some(40), [Some(1), Some(2), Some(32)]),
-            ];
-            for (nodes, slots, [outputs, qkv, head]) in cases {
-                let options = Options { ctx: 64, nodes: Some(nodes), slots, outputs, qkv, head, ..Options::default() };
-                let got = script(&mut Engine::load(&dir.0, &options).unwrap());
-                for (k, (got, want)) in got.iter().zip(&want).enumerate() {
-                    let (worst, most) = apart(got, want);
-                    assert!(
-                        worst <= close * most.max(1.0),
-                        "{nodes} nodes, {slots:?} slots, {outputs:?} output and {qkv:?} q, k and v projections, \
-                         {head:?} rows of the head, logits {k}: {worst} apart"
-                    );
-                }
-            }
+        let s = Synthetic::silent(11);
+        let dir = Scratch::new("engine");
+        s.write(&dir.0).unwrap();
+        let want = script(&mut Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 64));
+        let cases = [(1, None, [None; 3]), (2, Some(0), [Some(0); 3]), (2, Some(40), [Some(1), Some(2), Some(32)])];
+        for (nodes, slots, [outputs, qkv, head]) in cases {
+            let options = Options { ctx: 64, nodes: Some(nodes), slots, outputs, qkv, head, ..Options::default() };
+            close(&script(&mut Engine::load(&dir.0, &options).unwrap()), &want);
         }
     }
 
@@ -759,7 +897,8 @@ mod tests {
         bytes.into_inner()
     }
 
-    /// A prompt that has pictures between its tokens gives the reference's logits, of the GPU's tower's rows, which
+    /// A prompt that has pictures between its tokens gives the logits of each token, and each cell of a picture,
+    /// decoded alone, bit for bit, and the reference's as close as [`CLOSE`] says, of the GPU's tower's rows, which
     /// are the reference's to some 0.3%: two pictures of 2 by 2 cells and 1 by 3, and a token after them. A picture
     /// sent again keeps its ids, and another in its place moves the logits, as the reference's: by 0.59 of 1.4. It
     /// runs where a GPU is.
@@ -769,7 +908,7 @@ mod tests {
             eprintln!("no GPU: the engine is not run");
             return;
         }
-        let s = Synthetic::pinned(5);
+        let s = Synthetic::silent(5);
         let dir = Scratch::new("vision");
         s.write(&dir.0).unwrap();
         let (vhp, vw) = s.write_vision(&dir.0, 9).unwrap();
@@ -784,20 +923,18 @@ mod tests {
             prompt.extend([9, 42]);
         }
         assert_eq!(engine.picture(&a).unwrap(), prompt[2]..prompt[2] + 4);
-        let want = [reference.feed(&prompt, &mut |_, _| {}).unwrap().0, reference.decode(5).unwrap()];
-        let got = [engine.feed(&prompt, &mut |_, _| {}).unwrap().0, engine.decode(5).unwrap()];
-        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
-            let (worst, most) = apart(got, want);
-            assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart");
-        }
+        let want = [fed(&mut reference, &prompt), decoded(&mut reference, 5)];
+        let mut got = vec![fed(&mut engine, &prompt), decoded(&mut engine, 5)];
         let other = engine.picture(&c).unwrap();
         assert_eq!(reference.picture(&c).unwrap(), other);
         let swapped: Vec<u32> = [&prompt[..2], &other.collect::<Vec<_>>(), &prompt[6..]].concat();
-        let want_moved = reference.feed(&swapped, &mut |_, _| {}).unwrap().0;
-        let moved = engine.feed(&swapped, &mut |_, _| {}).unwrap().0;
-        let ((worst, most), (by, _)) = (apart(&moved, &want_moved), apart(&want_moved, &want[0]));
-        assert!(worst <= PROMPT * most.max(1.0), "logits of another picture: {worst} apart");
-        assert!(by > 2.0 * PROMPT * most.max(1.0), "another picture moves the logits by {by} alone");
+        let [first, second] = want;
+        let want = [first, second, fed(&mut reference, &swapped)];
+        got.push(fed(&mut engine, &swapped));
+        close(&got, &want);
+        let (by, most) = apart(&want[2].1, &want[0].1);
+        assert!(by > 2.0 * CLOSE * most.max(1.0), "another picture moves the logits by {by} alone");
+        by_token(&mut engine, got);
     }
 
     /// Tokens each alone, in one step, give the logits that each gives decoded alone, bit for bit: after a prompt, of
@@ -823,57 +960,42 @@ mod tests {
             d.back_to_checkpoint().unwrap();
             let got = [d.alone(&tokens).unwrap(), d.alone(&[4, 4, 4]).unwrap()].concat();
             for (k, (got, want)) in got.iter().zip(&want).enumerate() {
-                let same = got.iter().zip(want).all(|(g, w)| g.to_bits() == w.to_bits());
-                assert!(same, "{nodes} nodes, {slots:?} slots, token {k}: {:?} apart", apart(got, want));
+                assert!(same(got, want), "{nodes} nodes, {slots:?} slots, token {k}: {:?} apart", apart(got, want));
             }
             assert_eq!(d.tokens(), decoded);
         }
     }
 
     /// A decoding past [`SETTLE`] tokens has its steps take [`REST`] at most, and gives the memory of its batch's to
-    /// the cache of experts, which the next prompt's steps take back: the logits are the reference's all the while, as
-    /// close as [`PROMPT`] says, and a drafter's cycles decode the tokens of greedy decoding across both. It runs where
-    /// a GPU is.
+    /// the cache of experts, which the next prompt's steps take back: the logits are those of each token decoded alone
+    /// all the while, and a drafter's cycles decode the tokens of greedy decoding across both. It runs where a GPU is.
     #[test]
     fn a_long_decoding_gives_its_batch_to_the_cache_and_a_prompt_takes_it_back() {
         if kernite_cuda::Cuda::new().is_err() {
             eprintln!("no GPU: the engine is not run");
             return;
         }
-        let s = Synthetic::pinned(11);
+        let s = Synthetic::new(11);
         let dir = Scratch::new("settle");
         s.write(&dir.0).unwrap();
         s.write_draft(&dir.0, &draft_hp(&s.hp), 5).unwrap();
         let count = SETTLE + 44;
         let prompt: Vec<u32> = (0..40).map(|i| (i * 7 % 50) as u32).collect();
-        let decoded: Vec<u32> = (0..count).map(|i| (i * 11 % 50) as u32).collect();
+        let run: Vec<u32> = (0..count).map(|i| (i * 11 % 50) as u32).collect();
         let more: Vec<u32> = (0..30).map(|i| (i * 13 % 50) as u32).collect();
-        let sequence = [&prompt[..], &decoded, &more].concat();
-        // The logits of the prompt and of each token decoded; then of the prompt after them, and of some tokens after
-        // it; and of the engine, the batch of its steps after each.
-        let first = |d: &mut dyn Decoder| -> Vec<Vec<f32>> {
-            let mut logits = vec![d.feed(&prompt, &mut |_, _| {}).unwrap().0];
-            logits.extend(decoded.iter().map(|&t| d.decode(t).unwrap()));
-            logits
-        };
-        let then = |d: &mut dyn Decoder| -> Vec<Vec<f32>> {
-            let mut logits = vec![d.feed(&sequence, &mut |_, _| {}).unwrap().0];
-            logits.extend(more.iter().take(3).map(|&t| d.decode(t).unwrap()));
-            logits
-        };
-        let mut reference = Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 512);
-        let want = [first(&mut reference), then(&mut reference)].concat();
+        let sequence = [&prompt[..], &run, &more].concat();
         let options = Options { ctx: 512, nodes: Some(1), batch: Some(64), ..Options::default() };
         let mut engine = Engine::load(&dir.0, &options).unwrap();
-        let mut got = first(&mut engine);
+        // The logits of the prompt and of each token decoded; then of the prompt after them, and of some tokens after
+        // it; and the batch of the engine's steps after each.
+        let mut got = vec![fed(&mut engine, &prompt)];
+        got.extend(run.iter().map(|&t| decoded(&mut engine, t)));
         let rested = engine.steps_batch();
-        got.extend(then(&mut engine));
+        got.push(fed(&mut engine, &sequence));
+        got.extend(more.iter().take(3).map(|&t| decoded(&mut engine, t)));
         assert_eq!((rested, engine.steps_batch()), (REST, 64));
+        by_token(&mut engine, got);
         drop(engine);
-        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
-            let (worst, most) = apart(got, want);
-            assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart");
-        }
         // Greedy decoding across both, of plain steps and of a drafter's cycles.
         let greedy = |options: &Options| {
             let mut d = Engine::load(&dir.0, options).unwrap();
@@ -894,20 +1016,19 @@ mod tests {
 
     /// A sequence goes back to the end of its last prompt past steps that wrote over the rows of the sliding windows of
     /// it, which the engine copies to the host before: past a batch's step that wrote over the first of them, and past
-    /// a rebatch that kept the window of the sequence's end alone. The logits of the tokens after are those after the
-    /// prompt fed again, of the same steps: 1e-4 apart at most of the largest, where the rows lost moved them 2e-3
-    /// at least. It runs where a GPU is.
+    /// a rebatch that kept the window of the sequence's end alone. The logits of the tokens after are those of each token
+    /// decoded alone from the first, bit for bit. It runs where a GPU is.
     #[test]
     fn a_sequence_goes_back_to_its_prompt_past_steps_that_wrote_over_the_windows_rows() {
         if kernite_cuda::Cuda::new().is_err() {
             eprintln!("no GPU: the engine is not run");
             return;
         }
-        let s = Synthetic::pinned(11);
+        let s = Synthetic::new(11);
         let dir = Scratch::new("windows");
         s.write(&dir.0).unwrap();
         let tokens = |n: usize, k: usize| -> Vec<u32> { (0..n).map(|i| (i * k % 50) as u32).collect() };
-        let (first, more, decoded) = (tokens(1024, 7), tokens(1024, 13), tokens(SETTLE + 8, 11));
+        let (first, more, run) = (tokens(1024, 7), tokens(1024, 13), tokens(SETTLE + 8, 11));
         let second = [&first[..], &[33]].concat();
         let after = [5, 21, 8];
         let options = Options { ctx: 4096, nodes: Some(1), batch: Some(512), ..Options::default() };
@@ -921,30 +1042,19 @@ mod tests {
         }
         d.extend(&more, &mut |_| {}).unwrap();
         assert_eq!(d.rollback(0).unwrap(), first.len());
-        let mut got = after.map(|t| d.decode(t).unwrap()).to_vec();
+        let mut got = after.map(|t| decoded(&mut d, t)).to_vec();
         assert_eq!(d.feed(&second, &mut |_, _| {}).unwrap().1, first.len());
-        for &t in &decoded {
+        for &t in &run {
             d.decode(t).unwrap();
         }
         assert_eq!(d.rollback(0).unwrap(), second.len());
-        got.extend(after.map(|t| d.decode(t).unwrap()));
-        drop(d);
-        let mut d = Engine::load(&dir.0, &options).unwrap();
-        let mut want = vec![];
-        for prompt in [&first, &second] {
-            d.reset().unwrap();
-            d.feed(prompt, &mut |_, _| {}).unwrap();
-            want.extend(after.map(|t| d.decode(t).unwrap()));
-        }
-        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
-            let (worst, most) = apart(got, want);
-            assert!(worst <= 1e-4 * most.max(1.0), "logits {k}: {worst} apart");
-        }
+        got.extend(after.map(|t| decoded(&mut d, t)));
+        by_token(&mut d, got);
     }
 
     /// The caches of full attention grow as a sequence does, past their first granule, with its rows where they were,
     /// and give the memory back to the cache of experts as a shorter one starts, which reads the experts it takes again
-    /// from the checkpoint: the logits are the reference's all the while, as close as [`PROMPT`] says. The cache of
+    /// from the checkpoint: the logits are those of each token decoded alone all the while. The cache of
     /// experts holds all the experts at first, and leaves free less than the growth takes, so that the growth takes
     /// some of its slots: the experts are wide, so that the sequence that the memory holds without them is long enough
     /// to grow past twice its first rows. Then the memory holds half of them at first: the GPU streams the others and
@@ -957,12 +1067,9 @@ mod tests {
             return;
         };
         let s = Synthetic::wide(5);
-        let dir = Scratch::new("growth");
+        let dir = Scratch::alone("growth");
         s.write(&dir.0).unwrap();
         let prompt: Vec<u32> = (0..1100).map(|i| (i * 7 % 50) as u32).collect();
-        let mut reference = Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 4096);
-        let mut want = vec![reference.feed(&prompt, &mut |_, _| {}).unwrap().0, reference.decode(9).unwrap()];
-        want.push(reference.feed(&[21, 3], &mut |_, _| {}).unwrap().0);
         // What the engine leaves free with no experts, and with all of them.
         let options = |slots, reserve| Options {
             ctx: 4096,
@@ -984,78 +1091,91 @@ mod tests {
         for (reserve, holds_all) in [(left - all.0 - (8 << 20), true), (left - all.0 / 2, false)] {
             let mut engine = Engine::load(&dir.0, &options(None, reserve)).unwrap();
             let at_load = engine.slots();
-            let mut got = vec![engine.feed(&prompt, &mut |_, _| {}).unwrap().0];
+            let mut got = vec![fed(&mut engine, &prompt)];
             let grown = engine.slots();
-            got.push(engine.decode(9).unwrap());
-            got.push(engine.feed(&[21, 3], &mut |_, _| {}).unwrap().0);
-            let (shorter, _) = (engine.slots(), drop(engine));
+            got.push(decoded(&mut engine, 9));
+            got.push(fed(&mut engine, &[21, 3]));
+            let shorter = engine.slots();
             let says = format!("expert slots: {at_load} at load, {grown} as the caches grew, {shorter} after");
             assert!((at_load == all.1) == holds_all && grown < at_load && shorter > grown, "{says}");
-            for (k, (got, want)) in got.iter().zip(&want).enumerate() {
-                let (worst, most) = apart(got, want);
-                assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart; {says}");
-            }
+            by_token(&mut engine, got);
         }
     }
 
-    /// A sequence longer than the rings of full attention, whose positions before a token's window the nodes hold:
-    /// the logits are those of the engine whose caches hold all the positions, which the reference's are in tests
-    /// above, of tokens decoded past the window and of a prompt gone back to, whose window the rings have moved past,
-    /// which the nodes give back. Of prompts whose batches' queries take positions before their windows, of the blocks
-    /// of both nodes, and of tokens after them, they are as close as [`PROMPT`] says of the reference's: the softmax of
-    /// those positions and that of the window, merged, round to F16 apart from the softmax of all, and both engines'
-    /// logits are as far from the reference's, 8e-3 of a prompt of 1800 positions with the experts' inputs in f16.
-    /// Without the nodes' they are 2e-2 apart of that one, whose last token takes 8 of theirs. It runs where a GPU is.
+    /// A sequence longer than the rings of full attention, whose positions before a token's window the nodes hold: the
+    /// logits are those of each token decoded alone, bit for bit, of a long prompt whose batches' queries take
+    /// positions before their windows, of the blocks of both nodes, of a longer one that goes on from it, and of
+    /// tokens decoded past the window; and of a prompt gone back to, whose window the rings have moved past, which the
+    /// nodes give back. It runs where a GPU is.
     #[test]
-    fn the_nodes_hold_the_positions_past_the_rings_and_the_logits_stay_those_of_caches_of_all() {
+    fn the_nodes_hold_the_positions_past_the_rings_and_the_logits_stay_those_of_tokens_alone() {
         if kernite_cuda::Cuda::new().is_err() {
             eprintln!("no GPU: the engine is not run");
             return;
         }
-        let s = Synthetic::pinned(7);
+        let s = Synthetic::new(7);
         let dir = Scratch::new("ring");
         s.write(&dir.0).unwrap();
-        let prompt: Vec<u32> = (0..1700).map(|i| (i * 7 % 50) as u32).collect();
-        let tail: Vec<u32> = (0..1500).map(|i| (i * 11 % 50) as u32).collect();
-        // Rings of 2048 rows, whose windows are 1792 positions, past a batch's 256 after them.
-        let options = |ring| Options { ctx: 4096, nodes: Some(2), batch: Some(128), ring, ..Options::default() };
-        let (mut all, mut ring) = (Engine::load(&dir.0, &options(None)), Engine::load(&dir.0, &options(Some(2048))));
-        let (all, ring) = (all.as_mut().unwrap(), ring.as_mut().unwrap());
-        let within = |part: f32| {
-            move |k: usize, got: &[f32], want: &[f32]| {
-                let (worst, most) = apart(got, want);
-                assert!(worst <= part * most.max(1.0), "logits {k}: {worst} apart");
-            }
-        };
-        let (close, near) = (within(1e-3), within(PROMPT));
-        let feed = |d: &mut Engine, prompt: &[u32]| d.feed(prompt, &mut |_, _| {}).unwrap().0;
-        close(0, &feed(ring, &prompt), &feed(all, &prompt));
-        for (k, &t) in tail.iter().enumerate() {
-            close(1 + k, &ring.decode(t).unwrap(), &all.decode(t).unwrap());
-        }
-        // The window of position 1700 is from 0; the rings hold 1152 on.
-        let again: Vec<u32> = prompt.iter().copied().chain([9]).collect();
-        close(1501, &feed(ring, &again), &feed(all, &again));
-        for (k, t) in [5, 6, 7].into_iter().enumerate() {
-            close(1502 + k, &ring.decode(t).unwrap(), &all.decode(t).unwrap());
-        }
-        let long: Vec<u32> = (0..1800).map(|i| (i * 13 % 47) as u32).collect();
-        near(1505, &feed(ring, &long), &feed(all, &long));
+        let mut engine = Engine::load(&dir.0, &RING).unwrap();
+        let mut got = vec![];
         let long: Vec<u32> = (0..3300).map(|i| (i * 13 % 47) as u32).collect();
-        near(1506, &feed(ring, &long), &feed(all, &long));
         let longer: Vec<u32> = long.iter().copied().chain((0..400).map(|i| (i * 3 % 50) as u32)).collect();
-        near(1507, &feed(ring, &longer), &feed(all, &longer));
-        for (k, t) in [1, 2, 3].into_iter().enumerate() {
-            near(1508 + k, &ring.decode(t).unwrap(), &all.decode(t).unwrap());
+        for prompt in [&long[..1800], &long, &longer] {
+            got.push(fed(&mut engine, prompt));
+            got.extend([1, 2, 3].map(|t| decoded(&mut engine, t)));
         }
+        by_token(&mut engine, got);
+        // The window of position 1700 is from 0; the rings hold 1152 on.
+        let prompt = &long[..1700];
+        let mut got = vec![fed(&mut engine, prompt)];
+        got.extend((0..1500).map(|i| decoded(&mut engine, (i * 11 % 50) as u32)));
+        got.push(fed(&mut engine, &[prompt, &[9]].concat()));
+        got.extend([5, 6, 7].map(|t| decoded(&mut engine, t)));
+        by_token(&mut engine, got);
     }
 
-    /// The experts of a batch that the GPU streams give the reference's logits, as close as [`PROMPT`] says: of a cache
-    /// of none, with every expert that a batch picks streamed, of NVFP4 and of MXFP8, in rounds of 4, which the copies
+    /// Rings of 2048 rows, whose windows are 1792 positions, past the 256 that the rings keep for steps.
+    const RING: Options = Options {
+        ctx: 4096,
+        nodes: Some(2),
+        reserve: None,
+        slots: None,
+        batch: Some(128),
+        long: None,
+        outputs: None,
+        qkv: None,
+        head: None,
+        ring: Some(2048),
+        draft: 0,
+    };
+
+    /// The softmax of the positions that the nodes hold and that of the window, merged, is the softmax of all: the
+    /// logits are, as close as [`CLOSE`] says, those of the engine whose caches hold all the positions, of prompts whose
+    /// batches' queries take positions before their windows, and of tokens after. It runs where a GPU is.
+    #[test]
+    fn the_logits_of_positions_at_the_nodes_are_those_of_caches_of_all() {
+        if kernite_cuda::Cuda::new().is_err() {
+            eprintln!("no GPU: the engine is not run");
+            return;
+        }
+        let s = Synthetic::silent(7);
+        let dir = Scratch::new("ring_of_all");
+        s.write(&dir.0).unwrap();
+        let long: Vec<u32> = (0..3300).map(|i| (i * 13 % 47) as u32).collect();
+        let [ring, all] = [RING.ring, None].map(|ring| {
+            let mut engine = Engine::load(&dir.0, &Options { ring, ..RING }).unwrap();
+            let mut got = vec![fed(&mut engine, &long[..1800]), fed(&mut engine, &long)];
+            got.extend([1, 2, 3].map(|t| decoded(&mut engine, t)));
+            got
+        });
+        close(&ring, &all);
+    }
+
+    /// The experts of a batch that the GPU streams give the logits of each token decoded alone: of a cache of none, with every expert that a batch picks streamed, of NVFP4 and of MXFP8, in rounds of 4, which the copies
     /// beside lay in a stage by the layer's format while the GPU works out the round before. The router of each layer
     /// chooses the same 8 experts for every token. It runs where a GPU is.
     #[test]
-    fn the_experts_that_the_gpu_streams_give_the_references_logits() {
+    fn the_experts_that_the_gpu_streams_give_the_logits_of_tokens_alone() {
         if kernite_cuda::Cuda::new().is_err() {
             eprintln!("no GPU: the engine is not run");
             return;
@@ -1064,68 +1184,54 @@ mod tests {
         let dir = Scratch::new("stream");
         s.write(&dir.0).unwrap();
         let prompt: Vec<u32> = (0..300).map(|i| (i * 13 % 50) as u32).collect();
-        let mut reference = Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 512);
-        let want =
-            [reference.feed(&prompt, &mut |_, _| {}).unwrap().0, reference.feed(&[21, 3], &mut |_, _| {}).unwrap().0];
         let options = Options { ctx: 512, nodes: Some(2), slots: Some(0), batch: Some(128), ..Options::default() };
         let mut engine = Engine::load(&dir.0, &options).unwrap();
         let stream = engine.stream_all().expect("a cache of no slots streams");
-        let got = [engine.feed(&prompt, &mut |_, _| {}).unwrap().0, engine.feed(&[21, 3], &mut |_, _| {}).unwrap().0];
-        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
-            let (worst, most) = apart(got, want);
-            assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart");
-        }
+        let got = vec![fed(&mut engine, &prompt), fed(&mut engine, &[21, 3])];
         // 3 batches of the prompt, and one of 2 tokens, each of 8 experts of each layer the tokens visit.
         let streamed = stream.borrow().streamed;
         assert!(streamed >= 4 * 8 * s.hp.n_phys, "{streamed} experts streamed");
+        by_token(&mut engine, got);
     }
 
-    /// A prompt of more than [`LONG`](crate::engine::LONG) batches is taken in steps of the most tokens of a long one,
-    /// with memory that the cache of experts gives back, and the sliding windows' rings made again for them, of more
-    /// rows, and back, with the window's positions where they go: the logits are the reference's, as close as
-    /// [`PROMPT`] says, of the prompt, of a token decoded after it, of a few tokens more in steps of a batch, and of a
+    /// A prompt of more tokens than a batch is taken in equal steps, of the most tokens of a long one's at most, with
+    /// memory that the cache of experts gives back, and the sliding windows' rings made again for them, of more
+    /// rows, and back, with the window's positions where they go: the logits are those of each token decoded alone, of the
+    /// prompt, of a token decoded after it, of a few tokens more in steps of a batch, and of a
     /// long run of them after those, in steps of fewer. It runs where a GPU is.
     #[test]
-    fn a_long_prompt_in_steps_of_more_tokens_gives_the_references_logits() {
+    fn a_long_prompt_in_steps_of_more_tokens_gives_the_logits_of_tokens_alone() {
         if kernite_cuda::Cuda::new().is_err() {
             eprintln!("no GPU: the engine is not run");
             return;
         }
-        let s = Synthetic::pinned(5);
+        let s = Synthetic::new(5);
         let dir = Scratch::new("long");
         s.write(&dir.0).unwrap();
         let tokens: Vec<u32> = (0..1000).map(|i| (i * 11 % 50) as u32).collect();
-        let fed = |d: &mut dyn Decoder, n: usize| d.feed(&tokens[..n], &mut |_, _| {}).unwrap().0;
-        let script = |d: &mut dyn Decoder| [fed(d, 600), d.decode(7).unwrap(), fed(d, 700), fed(d, 1000)];
-        let want = script(&mut Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 1024));
         let options = Options { ctx: 1024, nodes: Some(2), batch: Some(64), long: Some(512), ..Options::default() };
         let mut engine = Engine::load(&dir.0, &options).unwrap();
-        let steps = [600, 100, 300].map(|len| engine.long(len).unwrap());
-        assert_eq!(steps, [512, 64, 304], "the most tokens of a step");
-        let got = script(&mut engine);
-        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
-            let (worst, most) = apart(got, want);
-            assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart");
-        }
+        let steps = [600, 43, 350].map(|len| engine.long(len).unwrap());
+        assert_eq!(steps, [304, 64, 352], "the most tokens of a step");
+        let d = &mut engine;
+        let got = vec![fed(d, &tokens[..600]), decoded(d, 7), fed(d, &tokens[..650]), fed(d, &tokens)];
+        by_token(d, got);
     }
 
-    /// A prompt of more than 4 steps of more tokens than a batch's, of an engine that streams experts, lends its steps
-    /// the GPU's vocabulary head, which the nodes hold all of: the logits of its last step, which the nodes work out,
-    /// are the reference's, as close as [`PROMPT`] says, and so are those of the tokens decoded after it, of the head
-    /// that the GPU copied back beside that step, and those of a second prompt that lends it. It runs where a GPU is.
+    /// A prompt of more than 2 steps of more tokens than a batch's, of an engine that streams experts, lends its steps
+    /// the GPU's vocabulary head, which the nodes hold all of: the logits of its last token, which the GPU works out
+    /// once it has the head again, are those of each token decoded alone, bit for bit, and so are those of the tokens
+    /// decoded after it, and those of a second prompt that lends it. It runs where a GPU is.
     #[test]
-    fn a_prompt_that_lends_its_steps_the_vocabulary_head_gives_the_references_logits() {
+    fn a_prompt_that_lends_its_steps_the_vocabulary_head_gives_the_logits_of_tokens_alone() {
         if kernite_cuda::Cuda::new().is_err() {
             eprintln!("no GPU: the engine is not run");
             return;
         }
-        let s = Synthetic::pinned(5);
+        let s = Synthetic::new(5);
         let dir = Scratch::new("lend");
         s.write(&dir.0).unwrap();
         let tokens: Vec<u32> = (0..700).map(|i| (i * 7 % 50) as u32).collect();
-        let fed = |d: &mut dyn Decoder, n: usize| d.feed(&tokens[..n], &mut |_, _| {}).unwrap().0;
-        let script = |d: &mut dyn Decoder| [fed(d, 400), d.decode(7).unwrap(), fed(d, 700), d.decode(3).unwrap()];
-        let want = script(&mut Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 1024));
         let options = Options {
             ctx: 1024,
             nodes: Some(2),
@@ -1137,56 +1243,53 @@ mod tests {
         let mut engine = Engine::load(&dir.0, &options).unwrap();
         assert!(engine.lends(), "the nodes hold all of the head");
         assert_eq!([400, 300].map(|len| engine.long(len).unwrap()), [64, 64], "the most tokens of a step");
-        let got = script(&mut engine);
-        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
-            let (worst, most) = apart(got, want);
-            assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart");
-        }
+        let d = &mut engine;
+        let got = vec![fed(d, &tokens[..400]), decoded(d, 7), fed(d, &tokens), decoded(d, 3)];
+        by_token(d, got);
     }
 
     /// A feed whose flag is set stops at the end of the step it is in, with [`Cancelled`], and the sequence keeps the
     /// tokens of its steps: of a long prompt, a step of more tokens than a batch, whose memory goes back to the cache
-    /// of experts. The prompt fed again goes on from them, and its logits are the reference's, as close as [`PROMPT`]
-    /// says, and those of a token decoded after it. It runs where a GPU is.
+    /// of experts. The prompt fed again goes on from them, and its logits are those of each token decoded
+    /// alone, and so are those of a token after it. It runs where a GPU is.
     #[test]
     fn a_cancelled_feed_keeps_the_tokens_of_its_steps_and_the_prompt_goes_on_from_them() {
         if kernite_cuda::Cuda::new().is_err() {
             eprintln!("no GPU: the engine is not run");
             return;
         }
-        let s = Synthetic::pinned(5);
+        let s = Synthetic::new(5);
         let dir = Scratch::new("cancel");
         s.write(&dir.0).unwrap();
         let tokens: Vec<u32> = (0..600).map(|i| (i * 11 % 50) as u32).collect();
-        let mut reference = Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 1024);
-        let want = [reference.feed(&tokens, &mut |_, _| {}).unwrap().0, reference.decode(7).unwrap()];
         let options = Options { ctx: 1024, nodes: Some(2), batch: Some(64), long: Some(512), ..Options::default() };
         let mut engine = Engine::load(&dir.0, &options).unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         engine.cancel_on(Some(cancel.clone()));
         let stopped = engine.feed(&tokens, &mut |_, _| cancel.store(true, Ordering::Relaxed));
         assert!(stopped.is_err_and(|e| e.is::<Cancelled>()), "the feed stops with `Cancelled`");
-        assert_eq!(engine.tokens(), &tokens[..512], "the tokens of the first step");
+        assert_eq!(engine.tokens(), &tokens[..304], "the tokens of the first step");
         cancel.store(false, Ordering::Relaxed);
         let (logits, reused) = engine.feed(&tokens, &mut |_, _| {}).unwrap();
-        assert_eq!(reused, 512, "the prompt goes on from the tokens of the first step");
-        let got = [logits, engine.decode(7).unwrap()];
-        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
-            let (worst, most) = apart(got, want);
-            assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart");
-        }
+        assert_eq!(reused, 304, "the prompt goes on from the tokens of the first step");
+        let got = vec![(tokens, logits), decoded(&mut engine, 7)];
+        by_token(&mut engine, got);
     }
 
-    /// The taps that the steps write for a drafter are the reference's: the inputs of a visit of the prelude, of one of
-    /// the loop's second pass, and the output normed, of the first tokens decoded as close as their logits, and of a
-    /// batch after them, and a token after it, as close as [`PROMPT`] says. It runs where a GPU is.
+    /// The taps that the steps write for a drafter, the inputs of a visit of the prelude, of one of the loop's second
+    /// pass, and the output normed, are those of each token decoded alone, bit for bit, of the first tokens, of a batch
+    /// after them, and of a token after it; and the reference's, as close as [`CLOSE`] says. Of loud experts, the
+    /// first token's input of the visit after the first is the reference's to 4 steps of BF16 of the largest, of more
+    /// than half of the first 7 models: a sum in 100 of the attention's is a rounding of FP16 from the reference's, by
+    /// which some of an expert's outputs round to the BF16 beside the reference's, and in some models a code of its
+    /// input moves by a step, and then all after it. It runs where a GPU is.
     #[test]
     fn the_taps_of_the_steps_are_the_references() {
         if kernite_cuda::Cuda::new().is_err() {
             eprintln!("no GPU: the engine is not run");
             return;
         }
-        let s = Synthetic::pinned(7);
+        let s = Synthetic::silent(7);
         let dir = Scratch::new("taps");
         s.write(&dir.0).unwrap();
         let count = s.hp.schedule().len();
@@ -1194,29 +1297,53 @@ mod tests {
         let model = Model { hp: s.hp.clone(), w: &s.weights };
         let mut seq = ik_model::reference::Sequence::new(&s.hp);
         let tokens: Vec<u32> = (0..21).map(|i| (i * 13 % 50) as u32).collect();
-        let want: Vec<Vec<Vec<f32>>> = tokens.iter().map(|&t| model.tapped(&mut seq, t, &targets).1).collect();
         let options = Options { ctx: 64, nodes: Some(2), ..Options::default() };
         let mut engine = Engine::load(&dir.0, &options).unwrap();
         engine.tap(&targets).unwrap();
         let n = s.hp.n_embd;
-        for (from, to, close) in [(0, 1, 2e-3), (1, 2, 2e-3), (2, 3, 2e-3), (3, 20, PROMPT), (20, 21, PROMPT)] {
+        let mut alone = vec![];
+        for (i, &t) in tokens.iter().enumerate() {
+            engine.extend(&[t], &mut |_| {}).unwrap();
+            alone.push(engine.taps(1).unwrap());
+            for (k, (got, want)) in alone[i].chunks_exact(n).zip(&model.tapped(&mut seq, t, &targets).1).enumerate() {
+                let (worst, most) = apart(got, want);
+                assert!(worst <= CLOSE * most.max(1.0), "tap {k} of token {i}: {worst} apart of {most}");
+            }
+        }
+        engine.reset().unwrap();
+        for (from, to) in [(0, 1), (1, 3), (3, 20), (20, 21)] {
             engine.extend(&tokens[from..to], &mut |_| {}).unwrap();
-            let (t, got) = (to - from, engine.taps(to - from).unwrap());
-            for (k, tap) in got.chunks_exact(t * n).enumerate() {
+            let got = engine.taps(to - from).unwrap();
+            for (k, tap) in got.chunks_exact((to - from) * n).enumerate() {
                 for (i, got) in tap.chunks_exact(n).enumerate() {
-                    let (worst, most) = apart(got, &want[from + i][k]);
-                    assert!(worst <= close * most.max(1.0), "tap {k} of token {}: {worst} apart", from + i);
+                    let want = &alone[from + i][k * n..][..n];
+                    assert!(same(got, want), "tap {k} of token {}: {:?} apart", from + i, apart(got, want));
                 }
             }
         }
+        drop(engine);
+        let far = (1..8).map(|seed| {
+            let s = Synthetic::pinned(seed);
+            s.write(&dir.0).unwrap();
+            let mut engine = Engine::load(&dir.0, &options).unwrap();
+            engine.tap(&[1, count]).unwrap();
+            engine.extend(&tokens[..1], &mut |_| {}).unwrap();
+            let model = Model { hp: s.hp.clone(), w: &s.weights };
+            let want = model.tapped(&mut ik_model::reference::Sequence::new(&s.hp), tokens[0], &[1]).1;
+            let (worst, most) = apart(&engine.taps(1).unwrap()[..n], &want[0]);
+            worst / most
+        });
+        let far: Vec<f32> = far.collect();
+        let close = far.iter().filter(|&&far| far <= 4.0 / 256.0).count();
+        assert!(close > far.len() / 2, "of loud experts: {far:?} apart");
     }
 
     /// The experts that the routing chooses come into the cache, which holds others at first, in rounds as tokens are
-    /// decoded, copied from the nodes beside the steps into the slots of those it does not choose: the logits are the
-    /// reference's all the while. The router of each layer chooses the same experts for every token. It runs where a
+    /// decoded, copied from the nodes beside the steps into the slots of those it does not choose: the logits, of the
+    /// nodes' experts and of the GPU's, are the same all the while. The router of each layer chooses the same experts for every token. It runs where a
     /// GPU is.
     #[test]
-    fn the_experts_chosen_come_into_the_cache_and_the_logits_stay_the_references() {
+    fn the_experts_chosen_come_into_the_cache_and_the_logits_stay() {
         if kernite_cuda::Cuda::new().is_err() {
             eprintln!("no GPU: the engine is not run");
             return;
@@ -1225,32 +1352,26 @@ mod tests {
         let dir = Scratch::new("swaps");
         s.write(&dir.0).unwrap();
         let tokens: Vec<u32> = (0..80).map(|i| (i * 13 % 50) as u32).collect();
-        let mut reference = Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 128);
         let options = Options { ctx: 128, nodes: Some(2), slots: Some(USED), ..Options::default() };
         let mut engine = Engine::load(&dir.0, &options).unwrap();
         let chosen = |i: usize, e: usize| (e + 5 * i).is_multiple_of(16);
         assert!(engine.held().iter().all(|held| held.iter().filter(|&&h| h).count() == USED));
-        for (k, &t) in tokens.iter().enumerate() {
-            let (got, want) = match k {
-                0 => (engine.feed(&[t], &mut |_, _| {}).unwrap().0, reference.feed(&[t], &mut |_, _| {}).unwrap().0),
-                _ => (engine.decode(t).unwrap(), reference.decode(t).unwrap()),
-            };
-            let (worst, most) = apart(&got, &want);
-            assert!(worst <= 1e-2 * most.max(1.0), "logits {k}: {worst} apart");
-        }
+        let mut got = vec![fed(&mut engine, &tokens[..1])];
+        got.extend(tokens[1..].iter().map(|&t| decoded(&mut engine, t)));
         for (i, held) in engine.held().iter().enumerate() {
             let wanted: Vec<bool> = (0..held.len()).map(|e| chosen(i, e)).collect();
             assert_eq!(held, &wanted, "the experts of layer {i} that the cache holds");
         }
+        by_token(&mut engine, got);
     }
 
     /// Where the GPU streams a batch's experts, the cache's swaps after a batch's step take the spare stage beside
     /// the next, which puts them in their slots at visits' starts as their copies end: the experts chosen come into
-    /// the cache as a prompt of 5 steps is fed, and the logits of the prompt and of a token decoded after are the
-    /// reference's, as close as [`PROMPT`] says. The router of each layer chooses the same experts for every token.
+    /// the cache as a prompt of 5 steps is fed, and the logits of the prompt and of another after are those
+    /// of each token decoded alone. The router of each layer chooses the same experts for every token.
     /// It runs where a GPU is.
     #[test]
-    fn swaps_beside_a_prompts_steps_give_the_references_logits() {
+    fn swaps_beside_a_prompts_steps_give_the_logits_of_tokens_alone() {
         if kernite_cuda::Cuda::new().is_err() {
             eprintln!("no GPU: the engine is not run");
             return;
@@ -1259,21 +1380,15 @@ mod tests {
         let dir = Scratch::new("swaps_beside");
         s.write(&dir.0).unwrap();
         let prompt: Vec<u32> = (0..320).map(|i| (i * 7 % 50) as u32).collect();
-        let mut reference = Run::new(Model { hp: s.hp.clone(), w: &s.weights }, 512);
-        let want =
-            [reference.feed(&prompt, &mut |_, _| {}).unwrap().0, reference.feed(&[21, 3], &mut |_, _| {}).unwrap().0];
         let options = Options { ctx: 512, nodes: Some(2), slots: Some(USED), batch: Some(64), ..Options::default() };
         let mut engine = Engine::load(&dir.0, &options).unwrap();
-        let got = [engine.feed(&prompt, &mut |_, _| {}).unwrap().0, engine.feed(&[21, 3], &mut |_, _| {}).unwrap().0];
-        for (k, (got, want)) in got.iter().zip(&want).enumerate() {
-            let (worst, most) = apart(got, want);
-            assert!(worst <= PROMPT * most.max(1.0), "logits {k}: {worst} apart");
-        }
+        let got = vec![fed(&mut engine, &prompt), fed(&mut engine, &[21, 3])];
         let chosen = |i: usize, e: usize| (e + 5 * i).is_multiple_of(16);
         for (i, held) in engine.held().iter().enumerate() {
             let wanted: Vec<bool> = (0..held.len()).map(|e| chosen(i, e)).collect();
             assert_eq!(held, &wanted, "the experts of layer {i} that the cache holds");
         }
+        by_token(&mut engine, got);
     }
 
     /// The reference's decoder goes back as it starts again: its script's logits are those of the same tokens fed
@@ -1284,9 +1399,9 @@ mod tests {
         let model = || Model { hp: s.hp.clone(), w: &s.weights };
         let got = script(&mut Run::new(model(), 64));
         let fresh = |tokens: &[u32]| Run::new(model(), 64).extend(tokens, &mut |_| {}).unwrap();
-        assert_eq!(got[5], fresh(&[3, 17, 42, 3, 9, 49, 0, 21, 8, 8]));
-        assert_eq!(got[7], fresh(&[3, 17, 42, 3, 9, 49, 0, 21, 8, 8, 7]));
-        assert_eq!(got[8], fresh(&[3, 17, 42, 3, 9, 49, 0, 21, 8, 8, 6]));
-        assert_eq!(got[9], fresh(&[21, 3]));
+        assert_eq!(got[5].1, fresh(&[3, 17, 42, 3, 9, 49, 0, 21, 8, 8]));
+        assert_eq!(got[7].1, fresh(&[3, 17, 42, 3, 9, 49, 0, 21, 8, 8, 7]));
+        assert_eq!(got[8].1, fresh(&[3, 17, 42, 3, 9, 49, 0, 21, 8, 8, 6]));
+        assert_eq!(got[9].1, fresh(&[21, 3]));
     }
 }
