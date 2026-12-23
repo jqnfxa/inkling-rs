@@ -760,7 +760,7 @@ pub struct Memory {
     ///
     /// The memory that a visit's calls are done with is that of others after: the attention's is the experts', in five
     /// buffers each of a part of each, and the output's mix goes where the attention's projection was. Of a step of
-    /// 4096 tokens, buffers of their own would take some 840 MB more, of the cache of experts.
+    /// 4096 tokens, buffers of their own would take some 330 MB more, of the cache of experts.
     ins_y: Mem<Buffer<f32>>,
     inv: Mem<Buffer<f32>>,
     gates: Mem<Buffer<f32>>,

@@ -83,7 +83,6 @@ impl Sketch {
         let [chunks, supers] = [cols / 16, cols / 128];
         let c = SKETCH_ROUNDING;
         k.sketch(grid, &head.w, &mut codes, &mut s, &mut e, rows, chunks, supers, c)?;
-        cuda.sync()?;
         Ok(Sketch { codes, s, e })
     }
 }
