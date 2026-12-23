@@ -485,6 +485,153 @@ pub mod kernels {
         st.global.f32([at], gq);
     }
 
+    /// Before [`seat`]: the `n` words of `items_h` into `items`, and the `words` of `seats_h` into `seats`, as the host
+    /// wrote them, which the SMs copy, behind no copy over the bus that runs beside the kernels: of a prompt's MXFP8
+    /// layers, a copy of a batch's items waited for the copies of the experts begun before the routing, 1.5 ms; 0 into
+    /// the `experts` of `taken`; and `u32::MAX`, no token, into the `rows` of `toks`. A thread a word, `ctaid.x ntid.x
+    /// + tid.x` of the four one after another.
+    pub extern "ptx-kernel" fn lay(
+        items_h: *const u32,
+        items: *mut u32,
+        n: u32,
+        seats_h: *const u32,
+        seats: *mut u32,
+        words: u32,
+        taken: *mut u32,
+        experts: u32,
+        toks: *mut u32,
+        rows: u32,
+    ) {
+        let (b, size, t, i, v): (u32, u32, u32, u32, u32);
+        let past: pred;
+        let (at, to): (u64, u64);
+        mov.u32(b, ctaid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(t, tid.x);
+        mad.lo.u32(i, b, size, t);
+        setp.ge.u32(past, i, n);
+        if past {
+            bra(seated);
+        }
+        mad.wide.u32(at, i, 4, items_h);
+        mad.wide.u32(to, i, 4, items);
+        ld.global.u32(v, [at]);
+        st.global.u32([to], v);
+        ret();
+        label(seated);
+        sub.u32(i, i, n);
+        setp.ge.u32(past, i, words);
+        if past {
+            bra(counted);
+        }
+        mad.wide.u32(at, i, 4, seats_h);
+        mad.wide.u32(to, i, 4, seats);
+        ld.global.u32(v, [at]);
+        st.global.u32([to], v);
+        ret();
+        label(counted);
+        sub.u32(i, i, words);
+        setp.ge.u32(past, i, experts);
+        if past {
+            bra(emptied);
+        }
+        mad.wide.u32(to, i, 4, taken);
+        st.global.u32([to], 0);
+        ret();
+        label(emptied);
+        sub.u32(i, i, experts);
+        setp.ge.u32(past, i, rows);
+        if past {
+            ret();
+        }
+        mad.wide.u32(to, i, 4, toks);
+        st.global.u32([to], 0xffff_ffff);
+    }
+
+    /// Gives each pair of a batch, a token and an expert of `ids` `[pairs / 8][8]`, a row of its expert's items: where
+    /// `seats` `[128][2]` has the first row of the expert, and how far a run of 8 of an item's rows is past the run
+    /// before, pair r of the expert, as the pairs come, takes row `first + 8 (r / 32) + (r / 8 % 4) apart + r % 8`, its
+    /// token into that row of `toks`, `[room]`, and the row into the pair's place of `rows`, `u32::MAX` of an expert
+    /// whose `seats` has that. `taken` `[128]` counts each expert's pairs, by atomics: which row of an expert's a pair
+    /// takes is another from run to run, and its product the same. A thread a pair, `ctaid.x ntid.x + tid.x`. Of 32768
+    /// pairs the host took 116 us, and the bus 25 for what it wrote.
+    pub extern "ptx-kernel" fn seat(
+        ids: *const u32,
+        seats: *const u32,
+        taken: *mut u32,
+        toks: *mut u32,
+        rows: *mut u32,
+        pairs: u32,
+        room: u32,
+    ) {
+        let (b, size, t, i, e, first, apart, r, row, token): (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32);
+        let past: pred;
+        let (at, to): (u64, u64);
+        mov.u32(b, ctaid.x);
+        mov.u32(size, ntid.x);
+        mov.u32(t, tid.x);
+        mad.lo.u32(i, b, size, t);
+        setp.ge.u32(past, i, pairs);
+        if past {
+            ret();
+        }
+        mad.wide.u32(at, i, 4, ids);
+        ld.global.nc.u32(e, [at]);
+        mov.u32(row, 0xffff_ffff);
+        setp.ge.u32(past, e, 128);
+        if past {
+            bra(seated);
+        }
+        mad.wide.u32(at, e, 8, seats);
+        ld.global.nc.u32(first, [at]);
+        ld.global.nc.u32(apart, [at + 4]);
+        setp.ge.u32(past, first, room);
+        if past {
+            bra(seated);
+        }
+        setp.ge.u32(past, apart, room);
+        if past {
+            bra(seated);
+        }
+        mad.wide.u32(at, e, 4, taken);
+        atom.global.add.u32(r, [at], 1);
+        setp.ge.u32(past, r, pairs);
+        if past {
+            bra(seated);
+        }
+        and.b32(e, r, 7);
+        add.u32(first, first, e);
+        // The item, which is below the pairs' count as `r` is.
+        shr.u32(e, r, 5);
+        setp.ge.u32(past, e, pairs);
+        if past {
+            bra(seated);
+        }
+        mad.lo.u32(first, e, 8, first);
+        // `apart` once for bit 3 of r and twice for bit 4: a product of two numbers loaded no compare bounds.
+        for bit in [8u32, 16, 16] {
+            and.b32(e, r, bit);
+            setp.ne.u32(past, e, 0);
+            selp.u32(e, apart, 0, past);
+            setp.ge.u32(past, e, room);
+            if past {
+                bra(seated);
+            }
+            add.u32(first, first, e);
+        }
+        setp.ge.u32(past, first, room);
+        if past {
+            bra(seated);
+        }
+        shr.u32(token, i, 3);
+        mad.wide.u32(at, first, 4, toks);
+        st.relaxed.gpu.global.u32([at], token);
+        mov.u32(row, first);
+        label(seated);
+        mad.wide.u32(to, i, 4, rows);
+        st.global.u32([to], row);
+    }
+
     /// Of token `ctaid.x` of `tokens`, one of whose 8 pairs `places` `[tokens][8]` gives no place, `u32::MAX`: its
     /// input `x_n` `[tokens][octs]`, runs of 8 floats, into `x_h` alike, memory that the host reads, for the experts
     /// that the CPUs have, which quantize the floats as the checkpoint's training did. Each warp stores 32 runs one
@@ -2463,6 +2610,65 @@ mod tests {
     const BLOCK: [usize; 3] = [4, 8, 4];
 
     use super::kernels::Kernels;
+
+    /// `lay` and then `seat` of pairs of 5000 tokens and of some of 128 experts, of 3 sections of items: the items and
+    /// the seats are the host's; each pair of an expert with a seat has a row of its own, of the first of the expert's
+    /// as many as it has pairs, whose token is the pair's; the rows of no pair have none, and the pairs of the others
+    /// no row. It runs where a GPU is.
+    #[test]
+    fn seat_gives_each_pair_a_row_of_its_experts_items() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: the kernels are not run");
+            return;
+        };
+        let k = Kernels::load(&cuda).unwrap();
+        let mut next = numbers(3);
+        let ids: Vec<u32> = (0..8 * 5000).map(|_| ((next() >> 7) % 128 * (next() >> 9 & 1)) as u32).collect();
+        let count = |e: usize| ids.iter().filter(|&&id| id as usize == e).count();
+        // Every third expert has no seat; the others' items are of the section of their number.
+        let (mut seats, mut items, mut first) = (vec![u32::MAX; 256], vec![], 0);
+        for section in 0..3 {
+            let of: Vec<(usize, usize)> =
+                (0..128).filter(|e| e % 3 != 1 && e / 43 == section).map(|e| (e, count(e).div_ceil(32))).collect();
+            let all: usize = of.iter().map(|x| x.1).sum();
+            let mut y = 0;
+            for &(e, mine) in of.iter().filter(|x| x.1 > 0) {
+                (seats[2 * e], seats[2 * e + 1]) = ((32 * first + 8 * y) as u32, 8 * all as u32);
+                items.extend((0..mine).flat_map(|_| [7 * e as u32, e as u32]));
+                y += mine;
+            }
+            first += all;
+        }
+        let (n, room) = (items.len(), 16 * items.len());
+        let host = |words: &[u32]| {
+            let mut to = cuda.pinned::<u32>(words.len()).unwrap();
+            to.host_mut().unwrap().copy_from_slice(words);
+            to
+        };
+        let some = |len: usize| cuda.upload(&vec![5u32; len]).unwrap();
+        let (mut i, mut s, mut taken, mut toks, mut rows) =
+            (some(n), some(256), some(128), some(room), some(ids.len()));
+        let g = Grid::of([(n + 384 + room).div_ceil(256), 1, 1], [256, 1, 1]);
+        k.lay(g, &host(&items), &mut i, n, &host(&seats), &mut s, 256, &mut taken, 128, &mut toks, room).unwrap();
+        let g = Grid::of([ids.len().div_ceil(256), 1, 1], [256, 1, 1]);
+        k.seat(g, &cuda.upload(&ids).unwrap(), &s, &mut taken, &mut toks, &mut rows, ids.len(), room).unwrap();
+        assert_eq!((i.read().unwrap(), s.read().unwrap()), (items, seats.clone()));
+        let (toks, rows) = (toks.read().unwrap(), rows.read().unwrap());
+        let mut want = vec![u32::MAX; room];
+        for (p, (&id, &row)) in ids.iter().zip(&rows).enumerate() {
+            let e = id as usize;
+            if seats[2 * e] == u32::MAX {
+                assert_eq!(row, u32::MAX, "pair {p}");
+                continue;
+            }
+            // Row `f + 8 (r / 32) + (r / 8 % 4) apart + r % 8`: the pair is r of the expert's.
+            let r = (0..count(e) as u32)
+                .find(|r| seats[2 * e] + 8 * (r / 32) + (r / 8 % 4) * seats[2 * e + 1] + r % 8 == row);
+            assert!(r.is_some(), "pair {p} of expert {e} at row {row}");
+            assert_eq!(std::mem::replace(&mut want[row as usize], p as u32 / 8), u32::MAX, "row {row} of two pairs");
+        }
+        assert_eq!(toks, want);
+    }
 
     /// The words of `bytes`.
     fn words(bytes: &[u8]) -> Vec<u32> {
