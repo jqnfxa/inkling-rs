@@ -765,23 +765,19 @@ pub struct Memory {
     stack: Mem<Buffer<f32>>,
     prelude: Mem<Buffer<f32>>,
     bank: Mem<Buffer<f32>>,
-    /// The mixes of the attention's inputs, `[3][t][n]`, where the experts after have their outputs, `y`; the inputs
-    /// after their controllers, `[3][t][n]`, where the experts have theirs after; the inverses of the rms of the rows that [`mix`]
-    /// writes, of the messages, the attention's inputs, the experts' input and the output, `[9][t]`, as [`Inv`] lays
-    /// them, which the controllers take; the gates of 3 controllers, `[3][t][64]`, or their 8 sums of tokens each alone,
-    /// `[3][8][t][64]`; the messages of the pass before, `[4][t][n]`, the experts' last, where the q, k and v inputs
-    /// normed, `[3][t][n]`, go once the attention's controllers are done.
+    /// A visit's rows of `[t][n]`, as [`Row`] lays them: the mixes of the attention's inputs, the inputs after their
+    /// controllers, the experts' too, and the messages of the pass before, in whose place the q, k and v inputs normed
+    /// go once the attention's controllers are done; and in the place of all, the experts' outputs, `y`, a row a pair
+    /// of a token and an expert. Then the inverses of the rms of the rows that [`mix`] writes, of the messages, the
+    /// attention's inputs, the experts' input and the output, `[9][t]`, as [`Inv`] lays them, which the controllers
+    /// take; the gates of 3 controllers, `[3][t][64]`, or their 8 sums of tokens each alone, `[3][8][t][64]`.
     ///
-    /// The attention's memory and the experts' that a visit's calls reach in turn are one, in five buffers each of a
-    /// part of each: no call reaches both, and neither's is read once the other's calls start. Of a step of 2048
-    /// tokens, they gave the cache of experts 157 MB, of the 1014 MB that the step's buffers took apart. The inputs
-    /// normed, the experts' own after their controller and the output's mix, which take the place of what is done with,
-    /// and a bank of the states it has, gave it as much again, 74 KB a token.
+    /// The memory that a visit's calls are done with is that of others after: the attention's is the experts', in five
+    /// buffers each of a part of each, and the output's mix goes where the attention's projection was. Of a step of
+    /// 4096 tokens, buffers of their own would take some 840 MB more, of the cache of experts.
     ins_y: Mem<Buffer<f32>>,
-    ctl: Mem<Buffer<f32>>,
     inv: Mem<Buffer<f32>>,
     gates: Mem<Buffer<f32>>,
-    msgs: Mem<Buffer<f32>>,
     /// A layer's projections as they were before they were packed, for a batch's products of more than [`FEW`] tokens:
     /// first q, k and v's, then the output's.
     plain: Mem<Buffer<u32>>,
@@ -1101,10 +1097,8 @@ impl Memory {
             prelude: gf(g)?,
             bank: gf(g)?,
             ins_y: gf(g)?,
-            ctl: gf(g)?,
             inv: gf(g)?,
             gates: gf(g)?,
-            msgs: gf(g)?,
             plain: gu(g)?,
             x_panels: (gu(g)?, gf(g)?),
             w_panels: (gu(g)?, gf(g)?),
@@ -1212,11 +1206,9 @@ impl Memory {
             (&mut self.stack, rows * b * n),
             (&mut self.prelude, b * n),
             (&mut self.bank, bank * b * n),
-            (&mut self.ins_y, (3 * b * n).max(rows_of * n)),
-            (&mut self.ctl, 3 * b * n),
+            (&mut self.ins_y, (Row::ALL * b * n).max(rows_of * n)),
             (&mut self.inv, Inv::ROWS * b),
             (&mut self.gates, 3 * b.max(8 * b.min(ALONE)) * GATES),
-            (&mut self.msgs, 4 * b * n),
             (&mut self.x_panels.1, x_panels.1),
             (&mut self.w_panels.1, w_panels.1),
             (&mut self.qproj_act, (b * qrows).max(b.min(ALONE) * qkv).max(rows_of * nff)),
@@ -1452,13 +1444,23 @@ pub type G<E = Given> = Graph<'static, Gpu, E>;
 /// The engine's graph as [`Graph::write`] lends it, whose calls borrow the [`Given`], `&'e`.
 pub type W<'e> = Writing<'e, 'static, Gpu, Given>;
 
-/// Where an input of the attention is: the current stream, a mix of the streams, or a controller's output; each a row
-/// of `t` tokens.
+/// The rows of [`Memory::ins_y`], `[t][n]` each, before the experts' outputs take their place: the mixes of the
+/// attention's inputs, 3; the controllers' outputs, 3; and the messages of the pass before, 4.
+struct Row;
+
+impl Row {
+    const INS: usize = 0;
+    const CTL: usize = 3;
+    const MSGS: usize = 6;
+    const ALL: usize = 10;
+}
+
+/// Where an input of the attention is: the current stream, a row of `t` tokens of the stack, or a [`Row`] of the
+/// visit's, a mix of the streams or a controller's output.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Input {
     Stack(usize),
-    Ins(usize),
-    Ctl(usize),
+    Own(usize),
 }
 
 /// Where controllers' inputs are, of each token: in so many mixes of the streams, a controller's each or one of all, or
@@ -1469,34 +1471,22 @@ enum Cur {
     Ffn,
 }
 
-/// The part of `size` floats that `input` is.
-fn input<'a>(
-    stack: &'a Mem<Buffer<f32>>,
-    ins: &'a Mem<Buffer<f32>>,
-    ctl: &'a Mem<Buffer<f32>>,
-    size: usize,
-    at: Input,
-) -> Read<'a, Buffer<f32>> {
-    match at {
-        Input::Stack(row) => stack.part(row * size..(row + 1) * size),
-        Input::Ins(row) => ins.part(row * size..(row + 1) * size),
-        Input::Ctl(row) => ctl.part(row * size..(row + 1) * size),
-    }
-}
-
-/// A token's three inputs, `inputs`, as one part, and the floats from one to the next: one row where they are one,
-/// else three rows of `ins` or of `ctl` in a row.
+/// A token's three inputs, `inputs`, of `size` floats each, as one part of the stack or of the visit's rows, `own`, and
+/// the floats from one to the next: one row where they are one, else three rows after another.
 fn inputs_of<'a>(
     stack: &'a Mem<Buffer<f32>>,
-    ins: &'a Mem<Buffer<f32>>,
-    ctl: &'a Mem<Buffer<f32>>,
+    own: &'a Mem<Buffer<f32>>,
     size: usize,
     inputs: [Input; 3],
 ) -> Result<(Read<'a, Buffer<f32>>, usize)> {
     match inputs {
-        [a, b, c] if a == b && b == c => Ok((input(stack, ins, ctl, size, a), 0)),
-        [Input::Ins(0), Input::Ins(1), Input::Ins(2)] => Ok((ins.part(..3 * size), size)),
-        [Input::Ctl(0), Input::Ctl(1), Input::Ctl(2)] => Ok((ctl.part(..3 * size), size)),
+        [a, b, c] if a == b && b == c => Ok(match a {
+            Input::Stack(row) => (stack.part(row * size..(row + 1) * size), 0),
+            Input::Own(row) => (own.part(row * size..(row + 1) * size), 0),
+        }),
+        [Input::Own(a), Input::Own(b), Input::Own(c)] if b == a + 1 && c == a + 2 => {
+            Ok((own.part(a * size..(c + 1) * size), size))
+        }
         _ => Err("a token's inputs are neither one row nor three in a row".into()),
     }
 }
@@ -1956,7 +1946,10 @@ impl Memory {
                 let s = v.bank;
                 let access = (
                     m.bank.part(..s * tn),
-                    (m.msgs.part_mut(..4 * tn), m.inv.part_mut(Inv::MSGS * t..(Inv::MSGS + 4) * t)),
+                    (
+                        m.ins_y.part_mut(Row::MSGS * tn..(Row::MSGS + 4) * tn),
+                        m.inv.part_mut(Inv::MSGS * t..(Inv::MSGS + 4) * t),
+                    ),
                 );
                 gpu.call(g, access, move |(bank, (mut msgs, mut inv))| {
                     let msg_q = &w.layers[ip].controllers.as_ref().ok_or("no controllers")?.msg_q;
@@ -1972,7 +1965,7 @@ impl Memory {
                     let aq = &w.layers[ip].attn_q.as_ref().ok_or("no queries")?.0;
                     mix(k, s, &stack, aq, (&mut ins, &mut inv), (n, eps), queries, (t, true))
                 });
-                inputs = [0, 1, 2].map(|j| Input::Ins(j.min(queries - 1)));
+                inputs = [0, 1, 2].map(|j| Input::Own(Row::INS + j.min(queries - 1)));
             }
             if lp {
                 // Of a sliding window's, the one mix; of full attention, a mix each.
@@ -1982,13 +1975,13 @@ impl Memory {
                     _ => return Err(format!("controllers of layer {ip}, whose inputs are no mixes").into()),
                 };
                 m.control(g, given, gpu, ip, 0..3, Cur::Ins(rows), (t, alone));
-                inputs = [0, 1, 2].map(Input::Ctl);
+                inputs = [0, 1, 2].map(|j| Input::Own(Row::CTL + j));
             }
             let nin = if swa && !lp { 1 } else { 3 };
             let at_nodes = given.qkv.get(ip).ok_or("a layer past the projections")?;
             if alone && at_nodes.is_empty() && t == 1 {
                 // A token's projections at once, each of its own input, which it norms.
-                let (x, apart) = inputs_of(&m.stack, &m.ins_y, &m.ctl, tn, inputs)?;
+                let (x, apart) = inputs_of(&m.stack, &m.ins_y, tn, inputs)?;
                 let all = l.qkv.rows;
                 let (xs, norms) = (if apart == 0 { tn } else { 3 * tn }, if swa { 0 } else { n });
                 gpu.call(g, (x, m.qproj_act.part_mut(..t * all)), move |(x, mut y)| {
@@ -1998,11 +1991,17 @@ impl Memory {
                     packed_token::<1>(k, &l.qkv, &(0..all), (&x, &l.in_norms), &mut y, eps, places)
                 });
             } else {
-                // A batch's inputs normed, and their projections, k's and v's after the rows of their rings.
+                // A batch's inputs normed, in the place of the messages, which the attention's controllers are done with,
+                // and their projections, k's and v's after the rows of their rings.
+                let normed = Row::MSGS * tn;
                 for (j, &at) in inputs.iter().enumerate().take(nin) {
-                    let src = input(&m.stack, &m.ins_y, &m.ctl, tn, at);
+                    let (own, to) = m.ins_y.part_mut(..normed + (j + 1) * tn).split_at(normed + j * tn);
+                    let src = match at {
+                        Input::Stack(row) => m.stack.part(row * tn..(row + 1) * tn),
+                        Input::Own(row) => Read::from(own.split_at((row + 1) * tn).0.split_at(row * tn).1),
+                    };
                     let norm = if swa { 0..n } else { j * n..(j + 1) * n };
-                    gpu.call(g, (src, m.msgs.part_mut(j * tn..(j + 1) * tn)), move |(x, mut y)| -> Done {
+                    gpu.call(g, (src, to), move |(x, mut y)| -> Done {
                         let norm = w.layers[ip].in_norms.part(norm.clone())?;
                         Ok(k.products.norm(norms(t), &x, &norm, &mut y, (n / 4) as u32, t32, eps)?)
                     });
@@ -2012,7 +2011,7 @@ impl Memory {
                 }
                 // Of tokens each alone, their projections at once, as a token's are.
                 if alone && at_nodes.is_empty() {
-                    let (all, x) = (l.qkv.rows, m.msgs.part(..nin * tn));
+                    let (all, x) = (l.qkv.rows, m.ins_y.part(normed..normed + nin * tn));
                     let access = (x, (&mut m.x_panels.0, &mut m.x_panels.1), m.qproj_act.part_mut(..t * all));
                     gpu.call(g, access, move |(x, (mut xp, mut xs), mut y)| {
                         let l = &w.layers[ip];
@@ -2033,7 +2032,7 @@ impl Memory {
                         1 => m.kproj.part_mut(3 * rows..(3 + t) * rows),
                         _ => m.vproj.part_mut(3 * rows..(3 + t) * rows),
                     };
-                    let x = m.msgs.part(j * tn..(j + 1) * tn);
+                    let x = m.ins_y.part(normed + j * tn..normed + (j + 1) * tn);
                     let at = &[&l.q, &l.k, &l.v][which].at;
                     let plain = m.plain.part(if t > FEW { at.start * n / 2..at.end * n / 2 } else { 0..0 });
                     // The one input of a sliding window's is packed for q.
@@ -2078,7 +2077,7 @@ impl Memory {
         let (screens, words) = (rows == vocab && given.weights.sketch.is_some(), hp.n_vocab);
         let (x, y) = (m.a.part(tn - heads * n..tn), m.logits.part_mut(..heads * rows.max(1)));
         let screen = (&mut m.screen_x, &mut m.screen_s, &mut m.screen_lo);
-        let xn = m.msgs.part_mut(..heads * n);
+        let xn = m.ins_y.part_mut(..heads * n);
         let access = ((&m.want, &m.draws, &mut m.screen_k), (x, xn), y, screen, &mut m.screen_hi, &mut m.keep);
         gpu.call(
             g,
@@ -2623,9 +2622,8 @@ impl Memory {
         let m = self;
         let (n, l) = (given.hp.n_embd, &given.weights.layers[ip]);
         let tn = t * n;
-        gpu.call(g, (m.msgs.part(..nin * tn), m.normed_host.part_mut(..nin * tn)), move |(x, mut y)| {
-            c.copy(&mut y, &x)
-        });
+        let normed = m.ins_y.part(Row::MSGS * tn..(Row::MSGS + nin) * tn);
+        gpu.call(g, (normed, m.normed_host.part_mut(..nin * tn)), move |(x, mut y)| c.copy(&mut y, &x));
         let (ats, inputs) = ([&l.q.at, &l.k.at, &l.v.at].map(Range::clone), [0, 1.min(nin - 1), 2.min(nin - 1)]);
         let copies = given.qkv.get(ip).ok_or("a layer past the projections")?;
         for (p, (&(place, threads), qkv)) in cpus.iter().zip(copies).enumerate() {
@@ -2727,7 +2725,7 @@ impl Memory {
         });
         let src = if lp {
             m.control(g, given, gpu, ip, 3..4, Cur::Ffn, (t, alone));
-            m.ctl.part(..tn)
+            m.ins_y.part(Row::CTL * tn..(Row::CTL + 1) * tn)
         } else {
             m.q_ffn.part(..tn)
         };
@@ -3168,7 +3166,7 @@ impl Memory {
     }
 
     /// Controllers `cs` of layer `ip`'s visit, of each of `t` tokens: of their inputs, at `at`, and their messages, into
-    /// their rows of `ctl`. Their gates are of the input and the message normed, by the inverses of their rms, which
+    /// the rows of `ins_y` from [`Row::CTL`] on. Their gates are of the input and the message normed, by the inverses of their rms, which
     /// `mix` wrote. Of tokens `alone` the kernels are others, whose sums are in the same order.
     #[allow(clippy::too_many_arguments)]
     fn control<'e>(
@@ -3184,7 +3182,7 @@ impl Memory {
         let (k, w) = (&given.kernels, &given.weights);
         let m = self;
         let (n, count) = (given.hp.n_embd, cs.len());
-        let (tn, rows) = (t * n, cs.start * t * n..cs.end * t * n);
+        let tn = t * n;
         // A controller's words of its down product, and of its forget and gain rows; and the sums of each gate.
         let (downs, fgs, sums) = (GATES * n, n * GATES, if alone { 8 } else { 1 });
         let (first, held) = match at {
@@ -3192,11 +3190,11 @@ impl Memory {
             Cur::Ffn => (Inv::FFN, 1),
         };
         let x = match at {
-            Cur::Ins(_) => &m.ins_y,
-            Cur::Ffn => &m.q_ffn,
+            Cur::Ins(_) => m.ins_y.part(Row::INS * tn..(Row::INS + held) * tn),
+            Cur::Ffn => m.q_ffn.part(..tn),
         };
         let access = (
-            (x.part(..held * tn), m.msgs.part(rows.clone())),
+            (x, m.ins_y.part((Row::MSGS + cs.start) * tn..(Row::MSGS + cs.end) * tn)),
             (
                 m.inv.part(first * t..(first + held) * t),
                 m.inv.part((Inv::MSGS + cs.start) * t..(Inv::MSGS + cs.end) * t),
@@ -3219,11 +3217,15 @@ impl Memory {
             let grid = Grid::of([GATES / 16, 8, count], [4, 8, 2]);
             Ok(k.vector.gates_alone(grid, &down, &x, &msg, &ix, &im, &mut y, quads, runs, t, apart)?)
         });
-        let access = (
-            (x.part(..held * tn), m.msgs.part(rows.clone())),
-            m.gates.part(..count * t * sums * GATES),
-            m.ctl.part_mut(..count * tn),
-        );
+        // Of the visit's rows, the inputs and the messages to read, and the outputs' to write.
+        let (ins, after) = m.ins_y.part_mut(..(Row::MSGS + cs.end) * tn).split_at(Row::CTL * tn);
+        let (out, after) = after.split_at(count * tn);
+        let (_, msgs) = after.split_at((Row::MSGS + cs.start - Row::CTL - count) * tn);
+        let x = match at {
+            Cur::Ins(_) => Read::from(ins.split_at(held * tn).0),
+            Cur::Ffn => m.q_ffn.part(..tn),
+        };
+        let access = ((x, Read::from(msgs)), m.gates.part(..count * t * sums * GATES), out);
         gpu.call(g, access, move |((cur, msg), gates, mut out)| -> Done {
             if !n.is_multiple_of(8) {
                 return Err(format!("controllers of {n} channels, not of 8 each").into());
