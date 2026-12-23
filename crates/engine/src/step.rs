@@ -541,33 +541,27 @@ fn part_of<'a>(
 
 /// `y[t] = d x[t]` of rows `at` of the matrix packed `d`, a part of it, and each of a batch's `tokens` rows of `x`, as
 /// [`packed_token`] has them: of [`FEW`] tokens at most by [`packed_tokens`], and of more by `kernite_dense::packed`'s
-/// `gemm`, of the rows as [`unpack`] writes them, `plain`. Its inputs are packed into `inputs`, but where the product
-/// before took the same, not `fresh`, and the rows into `rows`.
+/// `gemm`, of the rows as [`unpack`] writes them, `plain`, which are packed into `rows`. Its inputs are packed.
 #[allow(clippy::too_many_arguments)]
 fn packed_rows(
     k: &Kernels,
     d: &Packed,
     at: &Range<usize>,
-    (x, fresh): (&impl Reads<f32>, bool),
+    x: (&impl Reads<u32>, &impl Reads<f32>),
     y: &mut impl Writes<f32>,
     plain: &impl Reads<u32>,
-    inputs: (&mut impl Writes<u32>, &mut impl Writes<f32>),
     rows: (&mut impl Writes<u32>, &mut impl Writes<f32>),
     tokens: usize,
 ) -> Done {
-    if fresh {
-        pack_inputs(k, x, (&mut *inputs.0, &mut *inputs.1), (tokens, d.k))?;
-    }
     if tokens <= FEW {
-        return packed_tokens(k, d, at, (&*inputs.0, &*inputs.1), y, (0, [ONE; 2]), tokens);
+        return packed_tokens(k, d, at, x, y, (0, [ONE; 2]), tokens);
     }
     let (runs, rounds, n) = ((d.k / 8) as u32, d.k.div_ceil(ROUND) as u32, at.len());
     let (wide, long) = (n.div_ceil(PANEL), tokens.div_ceil(PANEL));
     let grid = Grid::of([8, 16, wide], [packers(d.k), 2, 1]);
     k.many.pack_rows(grid, plain, rows.0, rows.1, runs, rounds, n as u32)?;
     let grid = Grid::of([wide, long, 1], [4, 32, 2]).with_shared(24576);
-    let (w, x) = ((&*rows.0, &*rows.1), (&*inputs.0, &*inputs.1));
-    Ok(k.many.gemm(grid, w.0, w.1, x.0, x.1, y, rounds, (n / 4) as u32, tokens as u32)?)
+    Ok(k.many.gemm(grid, &*rows.0, &*rows.1, x.0, x.1, y, rounds, (n / 4) as u32, tokens as u32)?)
 }
 
 /// The matrix packed `d` as it was, two values a word, into `plain`.
@@ -1990,9 +1984,41 @@ impl Memory {
                     let places = [apart, xs, ends[0], ends[1], norms, gs];
                     packed_token::<1>(k, &l.qkv, &(0..all), (&x, &l.in_norms), &mut y, eps, places)
                 });
+            } else if at_nodes.is_empty() && !alone {
+                // A batch's projections, each of its input normed and packed, or all of the one input of a sliding
+                // window's, k's and v's after the rows of their rings.
+                if t > FEW {
+                    let plain = m.plain.part_mut(..l.qkv.rows * n / 2);
+                    gpu.call(g, plain, move |mut plain| unpack(k, &w.layers[ip].qkv, &mut plain));
+                }
+                for (which, p) in [&l.q, &l.k, &l.v].into_iter().enumerate() {
+                    if which < nin {
+                        let (x, _) = inputs_of(&m.stack, &m.ins_y, tn, [inputs[which]; 3])?;
+                        let norm = if swa { 0..n } else { which * n..(which + 1) * n };
+                        let (xp, xs) = &mut m.x_panels;
+                        gpu.call(g, (x, xp, xs), move |(x, mut xp, mut xs)| -> Done {
+                            let norm = w.layers[ip].in_norms.part(norm.clone())?;
+                            let grid = Grid::of([16, 8, t.div_ceil(PANEL)], [32, packers(n).div_ceil(32), 2]);
+                            let (runs, rounds) = ((n / 8) as u32, n.div_ceil(ROUND) as u32);
+                            Ok(k.products.pack_normed(grid, &x, &norm, &mut xp, &mut xs, runs, rounds, t32, eps)?)
+                        });
+                    }
+                    let (at, rows) = (&p.at, p.rows);
+                    let y = match which {
+                        0 => m.qproj_act.part_mut(..t * rows),
+                        1 => m.kproj.part_mut(3 * rows..(3 + t) * rows),
+                        _ => m.vproj.part_mut(3 * rows..(3 + t) * rows),
+                    };
+                    let plain = m.plain.part(if t > FEW { at.start * n / 2..at.end * n / 2 } else { 0..0 });
+                    let (wp, ws) = &mut m.w_panels;
+                    let access = ((&m.x_panels.0, &m.x_panels.1, plain), y, (wp, ws));
+                    gpu.call(g, access, move |((xp, xs, plain), mut y, (mut wp, mut ws))| {
+                        packed_rows(k, &w.layers[ip].qkv, at, (&xp, &xs), &mut y, &plain, (&mut wp, &mut ws), t)
+                    });
+                }
             } else {
-                // A batch's inputs normed, in the place of the messages, which the attention's controllers are done with,
-                // and their projections, k's and v's after the rows of their rings.
+                // Else the inputs normed, in the place of the messages, which the attention's controllers are done
+                // with; and their projections at the nodes, or, of tokens each alone, at once, as a token's are.
                 let normed = Row::MSGS * tn;
                 for (j, &at) in inputs.iter().enumerate().take(nin) {
                     let (own, to) = m.ins_y.part_mut(..normed + (j + 1) * tn).split_at(normed + j * tn);
@@ -2008,9 +2034,7 @@ impl Memory {
                 }
                 if !at_nodes.is_empty() {
                     m.qkv_at_nodes(g, given, gpu, cpus, ip, nin, t)?;
-                }
-                // Of tokens each alone, their projections at once, as a token's are.
-                if alone && at_nodes.is_empty() {
+                } else {
                     let (all, x) = (l.qkv.rows, m.ins_y.part(normed..normed + nin * tn));
                     let access = (x, (&mut m.x_panels.0, &mut m.x_panels.1), m.qproj_act.part_mut(..t * all));
                     gpu.call(g, access, move |(x, (mut xp, mut xs), mut y)| {
@@ -2018,30 +2042,6 @@ impl Memory {
                         pack_inputs(k, &x, (&mut xp, &mut xs), (nin * t, n))?;
                         let inputs = (if nin == 1 { 0 } else { t }, [l.k.at.start, l.v.at.start]);
                         packed_tokens(k, &l.qkv, &(0..all), (&xp, &xs), &mut y, inputs, t)
-                    });
-                }
-                if at_nodes.is_empty() && !alone && t > FEW {
-                    let plain = m.plain.part_mut(..l.qkv.rows * n / 2);
-                    gpu.call(g, plain, move |mut plain| unpack(k, &w.layers[ip].qkv, &mut plain));
-                }
-                let projections = [(0, l.q.rows), (1.min(nin - 1), l.k.rows), (2.min(nin - 1), l.v.rows)];
-                for (which, (j, rows)) in projections.into_iter().enumerate().filter(|_| at_nodes.is_empty() && !alone)
-                {
-                    let y = match which {
-                        0 => m.qproj_act.part_mut(..t * rows),
-                        1 => m.kproj.part_mut(3 * rows..(3 + t) * rows),
-                        _ => m.vproj.part_mut(3 * rows..(3 + t) * rows),
-                    };
-                    let x = m.ins_y.part(normed + j * tn..normed + (j + 1) * tn);
-                    let at = &[&l.q, &l.k, &l.v][which].at;
-                    let plain = m.plain.part(if t > FEW { at.start * n / 2..at.end * n / 2 } else { 0..0 });
-                    // The one input of a sliding window's is packed for q.
-                    let fresh = which == 0 || nin == 3;
-                    let (xp, wp) = (&mut m.x_panels, &mut m.w_panels);
-                    let access = ((x, plain), y, (&mut xp.0, &mut xp.1), (&mut wp.0, &mut wp.1));
-                    gpu.call(g, access, move |((x, plain), mut y, (mut xp, mut xs), (mut wp, mut ws))| {
-                        let (d, x) = (&w.layers[ip].qkv, (&x, fresh));
-                        packed_rows(k, d, at, x, &mut y, &plain, (&mut xp, &mut xs), (&mut wp, &mut ws), t)
                     });
                 }
             }
@@ -2570,7 +2570,8 @@ impl Memory {
                 if t == 1 {
                     return packed_token::<0>(k, d, &(0..n), (&x, &x), &mut y, 0.0, [0, nh, ONE, ONE, 0, nh]);
                 }
-                packed_rows(k, d, &(0..n), (&x, true), &mut y, &plain, (&mut xp, &mut xs), (&mut wp, &mut ws), t)
+                pack_inputs(k, &x, (&mut xp, &mut xs), (t, nh))?;
+                packed_rows(k, d, &(0..n), (&xp, &xs), &mut y, &plain, (&mut wp, &mut ws), t)
             });
         } else {
             gpu.call(g, (m.att_xn.part(..t * nh), m.att_host.part_mut(..t * nh)), move |(x, mut y)| c.copy(&mut y, &x));

@@ -119,6 +119,196 @@ pub mod kernels {
         label(done);
     }
 
+    /// The rows of `x` normed as [`norm`] norms them, by `g`, and packed as `pack_tokens` of `kernite_dense::packed`
+    /// packs what `norm` writes, the same bits: `tokens` of `runs` runs of 8 floats, 384 at most, by a grid of `[16, 8,
+    /// tokens.div_ceil(128)]` blocks of `[32, (12 rounds).div_ceil(32), 2]` threads. A thread has a run of its block's
+    /// token, which it puts in shared memory; the first warp sums the squares, in the order of `norm`'s lanes; and each thread norms
+    /// its run, scales it by the power of two of the greatest, and writes it. On this PC, 4096 rows of 2304 took 59 us,
+    /// where the two took 146: the rows normed went to the GPU's memory and back.
+    pub extern "ptx-kernel" fn pack_normed(
+        x: *const f32,
+        g: *const f32,
+        packed: *mut u32,
+        scales: *mut f32,
+        runs: u32,
+        rounds: u32,
+        tokens: u32,
+        eps: f32,
+    ) {
+        let row: shared<[f32; 3072], 16>;
+        let (norm, greatest): (shared<[f32; 1]>, shared<[u32; 1]>);
+        let (i, j, panel, l, t, half, token): (u32, u32, u32, u32, u32, u32, u32);
+        let (pairs, q, e, n, most, bits, sh): (u32, u32, u32, u32, u32, u32, u32);
+        let (past, first): (pred, pred);
+        let at: u64;
+        let (v, w): ([f32; 8], [f32; 8]);
+        mov.u32(i, ctaid.x);
+        mov.u32(j, ctaid.y);
+        mov.u32(panel, ctaid.z);
+        // The thread has half `tid.z` of the 16 values of step `t`.
+        mov.u32(l, tid.x);
+        mov.u32(t, tid.y);
+        mad.lo.u32(t, t, 32, l);
+        mov.u32(half, tid.z);
+        setp.gt.u32(past, runs, 384);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, i, 16);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, j, 8);
+        if past {
+            ret();
+        }
+        // Row `i = 8 h + k` of group `j = 4 a + z` is token `k + 8 z + 32 (ctaid.z + (2 a + h) nctaid.z)`.
+        mov.u32(n, nctaid.z);
+        shl.b32(n, n, 2);
+        shl.b32(token, panel, 5);
+        and.b32(e, i, 8);
+        mad.lo.u32(token, e, n, token);
+        shl.b32(n, n, 2);
+        and.b32(e, j, 4);
+        mad.lo.u32(token, e, n, token);
+        and.b32(e, j, 3);
+        mad.lo.u32(token, e, 8, token);
+        and.b32(e, i, 7);
+        add.u32(token, token, e);
+        // The thread's run of the token and of the weights: 0 past the row, and past the last token.
+        for k in 0..8 {
+            mov.f32(v[k], 0.0);
+            mov.f32(w[k], 0.0);
+        }
+        mov.u32(sh, row);
+        setp.ge.u32(past, t, 192);
+        if past {
+            bra(shared);
+        }
+        setp.ge.u32(past, half, 2);
+        if past {
+            bra(shared);
+        }
+        mad.lo.u32(q, t, 2, half);
+        setp.ge.u32(past, q, runs);
+        if past {
+            bra(loaded);
+        }
+        setp.ge.u32(past, token, tokens);
+        if past {
+            bra(loaded);
+        }
+        mad.lo.u32(e, token, runs, q);
+        mad.wide.u32(at, e, 32, x);
+        ld.global.nc.v4.f32((v[0], v[1], v[2], v[3]), [at]);
+        ld.global.nc.v4.f32((v[4], v[5], v[6], v[7]), [at + 16]);
+        mad.wide.u32(at, q, 32, g);
+        ld.global.nc.v4.f32((w[0], w[1], w[2], w[3]), [at]);
+        ld.global.nc.v4.f32((w[4], w[5], w[6], w[7]), [at + 16]);
+        label(loaded);
+        mad.lo.u32(e, q, 32, sh);
+        st.shared.v4.f32([e], (v[0], v[1], v[2], v[3]));
+        st.shared.v4.f32([e + 16], (v[4], v[5], v[6], v[7]));
+        label(shared);
+        setp.lt.u32(first, t, 1);
+        setp.ge.u32(past, half, 1);
+        if past {
+            bra(cleared);
+        }
+        if first {
+            st.shared.u32([greatest], 0);
+        }
+        label(cleared);
+        bar.sync(0);
+        // The sum of the squares, as `norm` has it: of lane `l`, those of pairs `32 u + l` in turn, and then the lanes'.
+        let (inv, a, b): (f32, f32, f32);
+        setp.ge.u32(past, half, 1);
+        if past {
+            bra(summed);
+        }
+        setp.ge.u32(past, t, 32);
+        if past {
+            bra(summed);
+        }
+        mov.f32(inv, 0.0);
+        shl.b32(pairs, runs, 2);
+        for u in 0..48 {
+            add.u32(e, t, (32 * u) as u32);
+            setp.ge.u32(past, e, pairs);
+            if past {
+                bra(added);
+            }
+            mad.lo.u32(e, e, 8, sh);
+            ld.shared.v2.f32((a, b), [e]);
+            fma.rn.f32(inv, a, a, inv);
+            fma.rn.f32(inv, b, b, inv);
+        }
+        label(added);
+        shl.b32(n, runs, 3);
+        inverse(inv, n, eps);
+        if first {
+            st.shared.f32([norm], inv);
+        }
+        label(summed);
+        bar.sync(0);
+        ld.shared.f32(inv, [norm]);
+        mov.u32(most, 0);
+        for k in 0..8 {
+            mul.rn.f32(v[k], v[k], inv);
+            mul.rn.f32(v[k], v[k], w[k]);
+            mov.b32(bits, v[k]);
+            and.b32(bits, bits, 0x7fff_ffff);
+            max.u32(most, most, bits);
+        }
+        red.shared.max.u32([greatest], most);
+        bar.sync(0);
+        ld.shared.u32(most, [greatest]);
+        // The power of two that takes the greatest to 8 or more and below 16, and its inverse, as `pack_tokens` has
+        // them.
+        let (scale, inverse): (f32, f32);
+        shr.u32(most, most, 23);
+        max.u32(most, most, 20);
+        sub.u32(bits, 257, most);
+        shl.b32(bits, bits, 23);
+        mov.b32(scale, bits);
+        sub.u32(bits, most, 3);
+        shl.b32(bits, bits, 23);
+        mov.b32(inverse, bits);
+        mad.lo.u32(e, panel, 8, j);
+        mad.lo.u32(e, e, 16, i);
+        mad.wide.u32(at, e, 4, scales);
+        setp.ge.u32(past, half, 1);
+        if past {
+            bra(kept);
+        }
+        if first {
+            st.global.f32([at], inverse);
+        }
+        label(kept);
+        setp.ge.u32(past, half, 2);
+        if past {
+            bra(written);
+        }
+        mul.lo.u32(pairs, rounds, 12);
+        setp.ge.u32(past, t, pairs);
+        if past {
+            bra(written);
+        }
+        let h: [f16x2; 4];
+        for k in 0..4 {
+            mul.rn.f32(v[2 * k], v[2 * k], scale);
+            mul.rn.f32(v[2 * k + 1], v[2 * k + 1], scale);
+            cvt.rn.f16x2.f32(h[k], v[2 * k + 1], v[2 * k]);
+        }
+        mad.lo.u32(e, panel, pairs, t);
+        mad.lo.u32(e, e, 8, j);
+        mad.lo.u32(e, e, 2, half);
+        mad.lo.u32(e, e, 16, i);
+        mad.wide.u32(at, e, 16, packed);
+        st.global.v4.b32([at], (h[0], h[1], h[2], h[3]));
+        label(written);
+    }
+
     /// `y[t][r]`, row `r` of `w` times token `t`'s input, as the module says, of a token a block, by blocks of one
     /// warp, `[4][2][4]`, each a tile of 8 rows, of `S` stages of its rows' steps of 128 values in shared memory. `w`
     /// is `rows` rows of `128 steps` BF16 values, two a word, the first in the low half, `rows` a multiple of 8, of
@@ -1750,6 +1940,87 @@ mod tests {
                     assert!(off <= 1e-5 * want.abs().max(1.0), "n {n}, token {t}, {j}: {got} {want}");
                 }
             }
+        }
+    }
+
+    /// `pack_normed` writes what `pack_tokens` packs of what `norm` writes, bit for bit, the zeros past a row and past
+    /// the last token too: of rows shorter than a round and of many, of tokens of one panel and of three, among them a
+    /// row of zeros, a row as small as `eps` and smaller, and a row with a NaN. It runs where a GPU is.
+    #[test]
+    fn pack_normed_packs_what_norm_writes_bit_for_bit() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: the kernels are not run");
+            return;
+        };
+        let (k, many) = (Kernels::load(&cuda).unwrap(), kernite_dense::packed::kernels::Kernels::load(&cuda).unwrap());
+        for (n, tokens) in [(128, 1), (2304, 7), (2304, 300), (3072, 129)] {
+            let mut x: Vec<f32> = (0..tokens * n).map(|i| value(i, 3.0)).collect();
+            for (t, by) in [(1, 0.0), (2, 1e-12), (3, 1e-30), (4, 1e18)] {
+                x.iter_mut().skip(t * n).take(n).for_each(|x| *x *= by);
+            }
+            if let Some(x) = x.get_mut(5 * n + 77) {
+                *x = f32::NAN;
+            }
+            let g: Vec<f32> = (0..n).map(|i| 1.0 + value(i, 0.2)).collect();
+            let (x, g) = (cuda.upload(&x).unwrap(), cuda.upload(&g).unwrap());
+            let (rounds, panels, eps) = (n.div_ceil(192), tokens.div_ceil(128), 1e-6);
+            let blocks = [16, 8, panels];
+            let grid = Grid::of(blocks, [12 * rounds, 2, 1]);
+            let own = Grid::of(blocks, [32, (12 * rounds).div_ceil(32), 2]);
+            let room = || {
+                let (words, scales) = (vec![7u32; panels * rounds * 12288], vec![7f32; panels * 128]);
+                (cuda.upload(&words).unwrap(), cuda.upload(&scales).unwrap())
+            };
+            let ((mut want, mut scales), (mut got, mut mine)) = (room(), room());
+            let mut y = cuda.alloc::<f32>(tokens * n).unwrap();
+            let [runs, rounds, tokens] = [n / 8, rounds, tokens].map(|n| n as u32);
+            k.norm(Grid::of([tokens as usize, 1, 1], [32, 1, 1]), &x, &g, &mut y, runs * 2, tokens, eps).unwrap();
+            many.pack_tokens(grid, &y, &mut want, &mut scales, runs, rounds, tokens).unwrap();
+            k.pack_normed(own, &x, &g, &mut got, &mut mine, runs, rounds, tokens, eps).unwrap();
+            assert_eq!(got.read().unwrap(), want.read().unwrap(), "{tokens} rows of {n}");
+            let bits = |x: Vec<f32>| x.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+            assert_eq!(bits(mine.read().unwrap()), bits(scales.read().unwrap()), "the scales of {tokens} rows of {n}");
+        }
+    }
+
+    /// How long `norm` and `pack_tokens` take of 4096 rows of 2304, and `pack_normed`.
+    #[test]
+    #[ignore = "a measurement, for a GPU with no other work"]
+    fn bench_of_pack_normed() {
+        let cuda = Cuda::new().unwrap();
+        let (k, many) = (Kernels::load(&cuda).unwrap(), kernite_dense::packed::kernels::Kernels::load(&cuda).unwrap());
+        let (n, tokens) = (2304usize, 4096usize);
+        let x = cuda.upload(&(0..tokens * n).map(|i| value(i, 3.0)).collect::<Vec<_>>()).unwrap();
+        let g = cuda.upload(&vec![1.5f32; n]).unwrap();
+        let (mut y, mut packed) = (cuda.alloc::<f32>(tokens * n).unwrap(), cuda.alloc::<u32>(32 * 12 * 12288).unwrap());
+        let mut scales = cuda.alloc::<f32>(tokens).unwrap();
+        let grid = Grid::of([16, 8, 32], [144, 2, 1]);
+        for name in ["norm, pack_tokens", "pack_normed"] {
+            let mut best = f64::MAX;
+            for _ in 0..20 {
+                cuda.sync().unwrap();
+                let start = std::time::Instant::now();
+                if name == "pack_normed" {
+                    k.pack_normed(
+                        Grid::of([16, 8, 32], [32, 5, 2]),
+                        &x,
+                        &g,
+                        &mut packed,
+                        &mut scales,
+                        288,
+                        12,
+                        4096,
+                        1e-6,
+                    )
+                    .unwrap();
+                } else {
+                    k.norm(Grid::of([tokens, 1, 1], [32, 1, 1]), &x, &g, &mut y, 576, 4096, 1e-6).unwrap();
+                    many.pack_tokens(grid, &y, &mut packed, &mut scales, 288, 12, 4096).unwrap();
+                }
+                cuda.sync().unwrap();
+                best = best.min(start.elapsed().as_secs_f64());
+            }
+            eprintln!("{name}: {:.0} us", best * 1e6);
         }
     }
 }
