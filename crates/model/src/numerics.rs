@@ -260,6 +260,12 @@ pub fn situ(g: f32, u: f32, beta: f32, lb: f32) -> f32 {
     e1 * e3 * product / d
 }
 
+/// `v` rounded to the nearest BF16, of ties the even one, as the experts' activations and their outputs are: the
+/// checkpoint's own type.
+pub fn bf16(v: f32) -> f32 {
+    half::bf16::from_f32(v).to_f32()
+}
+
 /// The values of an FP16 `mma`'s products, and how many of them a row's sum of FP16 takes before it goes to its f32.
 const STEP: usize = 16;
 const ROUND: usize = 12;
@@ -307,23 +313,27 @@ pub enum Matrices<'a> {
 }
 
 /// The output of an expert of `n` rows of down and `pairs` pairs for the token's row `x`: its activations of the
-/// pairs' gate and up rows, quantized, times down.
+/// pairs' gate and up rows, each the nearest BF16, quantized, times down, each sum the nearest BF16.
 pub fn expert(m: &Matrices, x: &[f32], pairs: usize, beta: f32, lb: f32) -> Vec<f32> {
     let n = x.len();
     match m {
         Matrices::Nvfp4 { gate_up: (gc, gs, gf), down: (dc, ds, df) } => {
             let q = nvfp4(x);
             let row = |r: usize| dot_nvfp4(&gc[r * n..][..n], &gs[r * n / 16..][..n / 16], &q, *gf);
-            let act: Vec<f32> = (0..pairs).map(|p| situ(row(2 * p), row(2 * p + 1), beta, lb)).collect();
+            let act: Vec<f32> = (0..pairs).map(|p| bf16(situ(row(2 * p), row(2 * p + 1), beta, lb))).collect();
             let a = nvfp4(&act);
-            (0..n).map(|r| dot_nvfp4(&dc[r * pairs..][..pairs], &ds[r * pairs / 16..][..pairs / 16], &a, *df)).collect()
+            (0..n)
+                .map(|r| bf16(dot_nvfp4(&dc[r * pairs..][..pairs], &ds[r * pairs / 16..][..pairs / 16], &a, *df)))
+                .collect()
         }
         Matrices::Mxfp8 { gate_up: (gc, gs), down: (dc, ds) } => {
             let q = mxfp8(x);
             let row = |r: usize| dot_mxfp8(&gc[r * n..][..n], &gs[r * n / 32..][..n / 32], &q, 1.0);
-            let act: Vec<f32> = (0..pairs).map(|p| situ(row(2 * p), row(2 * p + 1), beta, lb)).collect();
+            let act: Vec<f32> = (0..pairs).map(|p| bf16(situ(row(2 * p), row(2 * p + 1), beta, lb))).collect();
             let a = mxfp8(&act);
-            (0..n).map(|r| dot_mxfp8(&dc[r * pairs..][..pairs], &ds[r * pairs / 32..][..pairs / 32], &a, 1.0)).collect()
+            (0..n)
+                .map(|r| bf16(dot_mxfp8(&dc[r * pairs..][..pairs], &ds[r * pairs / 32..][..pairs / 32], &a, 1.0)))
+                .collect()
         }
     }
 }

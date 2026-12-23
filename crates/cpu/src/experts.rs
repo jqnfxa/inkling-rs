@@ -325,8 +325,8 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
 
     /// The node's rows of the outputs of `picks`, each a token's number and an expert's, of all the nodes' activations
     /// of them, `act`, each node's `[slots][its pairs]` from its [`Experts::up`] of `picks`, in the order of their
-    /// pairs: each pick's activations, of all its pairs, quantized, times the node's rows of down, into `out` `[slots]
-    /// [own rows]`, a pick's at its slot of [`Room::slots`], in `room`. It is two launches of `grid`: of each group's
+    /// pairs: each pick's activations, of all its pairs, quantized, times the node's rows of down, as BF16 into `out`
+    /// `[slots][own rows]`, a pick's at its slot of [`Room::slots`], in `room`. It is two launches of `grid`: of each group's
     /// activations quantized and interleaved, and of the products, of which a thread takes 16 rows of a group at once.
     pub fn down(
         &self,
@@ -334,7 +334,7 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
         act: &[&[f32]],
         picks: &[(usize, usize)],
         room: &mut Room,
-        out: &mut [f32],
+        out: &mut [u16],
     ) -> Result<(), Error> {
         let (pairs, width, count) = (self.pairs, self.rows.len(), self.factors[0].len());
         let (inw, ld, block) =
@@ -416,7 +416,7 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
                     self.format.rows(w, &qs[c][i * np * inw..][..np * inw], y, np, &scales[..np]);
                     for j in 0..np {
                         for (r, o) in tile.row_mut(slots.start + j).unwrap_or_default().iter_mut().enumerate() {
-                            *o = y[(r / 8 * np + j) * 8 + r % 8];
+                            *o = bf16(y[(r / 8 * np + j) * 8 + r % 8]);
                         }
                     }
                 }
@@ -425,8 +425,14 @@ impl<B: Deref<Target = [u8]> + Sync> Experts<B> {
     }
 }
 
+/// The bits of the BF16 nearest `v`, of ties the even one; of a NaN, those that the GPU's are.
+fn bf16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if v.is_nan() { 0x7fff } else { ((bits + 0x7fff + (bits >> 16 & 1)) >> 16) as u16 }
+}
+
 /// `values` `[slots][width]`, split at the slots of each class.
-fn split<'v>(values: &'v mut [f32], classes: &[Range<usize>; 3], width: usize) -> Vec<&'v mut [f32]> {
+fn split<'v, T>(values: &'v mut [T], classes: &[Range<usize>; 3], width: usize) -> Vec<&'v mut [T]> {
     let mut rest = values;
     classes
         .iter()
@@ -527,7 +533,7 @@ mod tests {
             node.up(grid, &x, picks, room, act).unwrap();
         }
         let parts: Vec<&[f32]> = acts.iter().map(Vec::as_slice).collect();
-        let mut outs: Vec<Vec<f32>> = nodes.iter().map(|n| vec![f32::NAN; picks.len() * n.rows().len()]).collect();
+        let mut outs: Vec<Vec<u16>> = nodes.iter().map(|n| vec![7; picks.len() * n.rows().len()]).collect();
         for ((node, room), out) in nodes.iter().zip(rooms.iter_mut()).zip(&mut outs) {
             node.down(grid, &parts, picks, room, out).unwrap();
         }
@@ -535,8 +541,9 @@ mod tests {
         assert!(rooms.iter().all(|r| r.slots() == slots), "the nodes' slots differ");
         (0..picks.len())
             .map(|p| {
-                let w = |o: &Vec<f32>| o.len() / picks.len();
-                outs.iter().flat_map(|o| o[slots[p] * w(o)..][..w(o)].iter().copied()).collect()
+                let w = |o: &Vec<u16>| o.len() / picks.len();
+                let value = |&b: &u16| f32::from_bits(u32::from(b) << 16);
+                outs.iter().flat_map(|o| o[slots[p] * w(o)..][..w(o)].iter().map(value)).collect()
             })
             .collect()
     }

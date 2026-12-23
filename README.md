@@ -186,13 +186,15 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
 - One arithmetic: `ik_model::numerics` has the experts' products in plain Rust, a sum of `mma`s' exact sums rounded as
   `sm_120`'s tensor cores round them, measured on millions of sums; the GPU's kernels of a token and of a batch give
   those bits by `mma`, and the nodes' AVX2 kernels by whole numbers and doubles. The engine refuses a checkpoint whose
-  scales are too small for the two to agree. The attention's projections are `mma`s of FP16 that add to sums of FP16,
-  twice as fast on the tensor cores as those that add to f32: each row and each token is times a power of two that
-  takes its greatest value below 16, and after 12 `mma`s at most a sum goes to one of f32. Of the checkpoint's queries'
-  projections, they are 3 times nearer the exact products than `mma`s of BF16, whose inputs are rounded to 8 bits. The
-  other dense products, the attention and the controllers have one order of their sums too, of any count of tokens. Where the nodes hold projections or rows of the vocabulary head, which a GPU
-  of less memory or `--qkv`, `--outputs` and `--head` ask for, their products are the nodes' own, and the logits have
-  other last bits than where the GPU holds them; they are still the same on every route of that engine.
+  scales are too small for the two to agree. An expert's activations and its output are rounded to BF16, the
+  checkpoint's own type, on every route, and take half the memory. The attention's projections are `mma`s of FP16 that
+  add to sums of FP16, twice as fast on the tensor cores as those that add to f32: each row and each token is times a
+  power of two that takes its greatest value below 16, and after 12 `mma`s at most a sum goes to one of f32. Of the
+  checkpoint's queries' projections, they are 3 times nearer the exact products than `mma`s of BF16, whose inputs are
+  rounded to 8 bits. The other dense products, the attention and the controllers have one order of their sums too, of
+  any count of tokens. Where the nodes hold projections or rows of the vocabulary head, which a GPU of less memory or
+  `--qkv`, `--outputs` and `--head` ask for, their products are the nodes' own, and the logits have other last bits than
+  where the GPU holds them; they are still the same on every route of that engine.
 - Decode: a token's dense products run on the tensor cores, a block of one warp for each 8 rows, which
   loads the packed codes straight into registers, two steps of 128 values on their way. The memory's bus bounds them: on
   this PC, 8608 rows of 2304 take 40 us where the matrix as it is took 51, and 2304 of 3072 15 where it took 20. Of up

@@ -570,11 +570,11 @@ impl Stream {
             let (to, end) = (first, first + count);
             let mine = (&items.part(2 * to..2 * end)?, &toks.part(32 * to..32 * end)?);
             // 32 pairs an item.
-            let mut a = act.part_mut(32 * to * nff..32 * end * nff)?;
+            let mut a = act.part_mut(16 * to * nff..16 * end * nff)?;
             let (of, [gate_up, down]) = ((c.format, count, tokens), &self.slots);
             products::<1>(k, hp, (gate_up, self.round), &c.factors[0], mine, x, &mut a, of)?;
-            quantize(k, c.format, &a, (32 * count, nff), (&mut *qc, &mut *qs, &mut *qg))?;
-            let (q, mut out) = ((&*qc, &*qs, &*qg), y.part_mut(32 * to * n..32 * end * n)?);
+            quantize::<1>(k, c.format, &a, (32 * count, nff), (&mut *qc, &mut *qs, &mut *qg))?;
+            let (q, mut out) = ((&*qc, &*qs, &*qg), y.part_mut(16 * to * n..16 * end * n)?);
             products::<0>(k, hp, (down, self.round), &c.factors[1], mine, q, &mut out, of)?;
             (first, self.streamed) = (end, self.streamed + round.len());
         }

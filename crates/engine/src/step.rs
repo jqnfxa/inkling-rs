@@ -753,8 +753,8 @@ pub struct Memory {
     bank: Mem<Buffer<f32>>,
     /// A visit's rows of `[t][n]`, as [`Row`] lays them: the mixes of the attention's inputs, the inputs after their
     /// controllers, the experts' too, and the messages of the pass before, in whose place the q, k and v inputs normed
-    /// go once the attention's controllers are done; and in the place of all, the experts' outputs, `y`, a row a pair
-    /// of a token and an expert. Then the inverses of the rms of the rows that [`mix`] writes, of the messages, the
+    /// go once the attention's controllers are done; and in the place of all, the experts' outputs, `y`, BF16, a row
+    /// a pair of a token and an expert. Then the inverses of the rms of the rows that [`mix`] writes, of the messages, the
     /// attention's inputs, the experts' input and the output, `[9][t]`, as [`Inv`] lays them, which the controllers
     /// take; the gates of 3 controllers, `[3][t][64]`, or their 8 sums of tokens each alone, `[3][8][t][64]`.
     ///
@@ -770,7 +770,7 @@ pub struct Memory {
     /// The projections of the q, k and v inputs, `[t][rows]`: of a batch, those of k and v
     /// after the 3 rows of their convolutions' rings, and before a row that `kv_batch`'s bound of the taps reaches; of
     /// a token, all three in `qproj_act`, one after another, as the layer's `qkv` has their rows. The experts after
-    /// have their activations in `qproj_act`.
+    /// have their activations in `qproj_act`, BF16.
     qproj_act: Mem<Buffer<f32>>,
     kproj: Mem<Buffer<f32>>,
     vproj: Mem<Buffer<f32>>,
@@ -868,14 +868,14 @@ pub struct Memory {
     /// The tokens' embeddings, which a node's thread writes; what the nodes are given of the experts' input, the
     /// tokens' inputs normed, the experts and their weights; the activations of the nodes' pairs of their picks, each
     /// node's `[picks][its pairs]` after the parts of the nodes before; the nodes' outputs of their picks, each node's
-    /// `[picks][its rows]`, `[nodes][t 8][n / nodes]`, and the slot of each pick there, `[t][8]`, none where the GPU
+    /// `[picks][its rows]`, `[nodes][t 8][n / nodes]`, BF16, and the slot of each pick there, `[t][8]`, none where the GPU
     /// has it; and the logits, `[vocab]`.
     embedded: Mem<Common<f32>>,
     xn_host: Mem<Common<f32>>,
     ids_host: Mem<Common<u32>>,
     wts_host: Mem<Common<f32>>,
     acts: Mem<[f32]>,
-    cpu: Mem<Common<f32>>,
+    cpu: Mem<Common<u16>>,
     picks_host: Mem<Common<u32>>,
     pub logits_host: Mem<Common<f32>>,
     /// The last token's output normed, which the nodes' rows of the vocabulary head take, and their logits.
@@ -1187,12 +1187,12 @@ impl Memory {
             (&mut self.stack, rows * b * n),
             (&mut self.prelude, b * n),
             (&mut self.bank, bank * b * n),
-            (&mut self.ins_y, (Row::ALL * b * n).max(rows_of * n)),
+            (&mut self.ins_y, (Row::ALL * b * n).max(rows_of * n / 2)),
             (&mut self.inv, Inv::ROWS * b),
             (&mut self.gates, 3 * b.max(8 * b.min(ALONE)) * GATES),
             (&mut self.x_panels.1, x_panels.1),
             (&mut self.w_panels.1, w_panels.1),
-            (&mut self.qproj_act, (b * qrows).max(b.min(ALONE) * qkv).max(rows_of * nff)),
+            (&mut self.qproj_act, (b * qrows).max(b.min(ALONE) * qkv).max(rows_of * nff / 2)),
             (&mut self.kproj, (b + 4) * kvrows),
             (&mut self.vproj, (b + 4) * kvrows),
             (&mut self.q_ffn, b * nh.max(n)),
@@ -1686,7 +1686,7 @@ type QuantizedMut<'a, 'b> =
     (&'a mut Part<&'b mut Buffer<u32>>, &'a mut Part<&'b mut Buffer<u32>>, &'a mut Part<&'b mut Buffer<f32>>);
 
 /// Quantizes `rows` rows of `len` values of `x` to `format` into `to`, as `ik_model::numerics` does.
-fn quantize(
+fn quantize<const HALF: usize>(
     k: &Kernels,
     format: Format,
     x: &impl Reads<f32>,
@@ -1700,11 +1700,11 @@ fn quantize(
     match format {
         Format::Nvfp4 => {
             let g = Grid::of([rows, 1, 1], [4, steps.next_multiple_of(8), 1]);
-            k.experts.quantize_nvfp4(g, x, codes, scales, gs, rows as u32, steps as u32)?
+            k.experts.quantize_nvfp4::<HALF>(g, x, codes, scales, gs, rows as u32, steps as u32)?
         }
         Format::Mxfp8 => {
             let g = Grid::of([rows, steps.div_ceil(4), 1], [4, 8, 4]);
-            k.experts.quantize_mxfp8(g, x, codes, scales, rows as u32, steps as u32)?
+            k.experts.quantize_mxfp8::<HALF>(g, x, codes, scales, rows as u32, steps as u32)?
         }
     }
     Ok(())
@@ -1766,7 +1766,7 @@ fn alone<const UP: usize>(
     let g = Grid::of([tokens, USED, rows.div_ceil(64)], PRODUCT);
     let (c, s) = (&bank.codes, &bank.scales);
     let [tiles, steps, slots, each, a_token, outs] =
-        [rows / 16, len / step(format), slots, each, a_token, outs].map(|v| v as u32);
+        [rows / 16, len / step(format), slots, each, a_token, outs / 2].map(|v| v as u32);
     match format {
         Format::Nvfp4 => ex.alone::<UP, 0>(
             g, c, s, factors, ids, places, xc, xs, xg, out, tiles, steps, slots, each, a_token, outs, beta, lb,
@@ -2761,7 +2761,7 @@ impl Memory {
         if slots > 0 || given.stream.is_some() {
             let q = (&mut m.x_q.0, &mut m.x_q.1, &mut m.x_q.2);
             gpu.call(g, (m.att_xn.part(..tn), q), move |(x, (mut qc, mut qs, mut qg))| {
-                quantize(k, format, &x, (t, n), (&mut qc, &mut qs, &mut qg))
+                quantize::<0>(k, format, &x, (t, n), (&mut qc, &mut qs, &mut qg))
             });
         }
         let (cpu0, uses) = (cpus[0].0, &given.uses);
@@ -2841,7 +2841,7 @@ impl Memory {
             let access = ((&m.count, &m.items, &m.toks), &m.qproj_act, &mut m.ins_y);
             gpu.call(g, (access, q), move |(((count, items, toks), act, mut out), (mut qc, mut qs, mut qg))| {
                 let (c, y) = (given.cached[ip].borrow(), count.first().map_or(0, |&y| y as usize));
-                quantize(k, c.format, &act, (32 * y, nff), (&mut qc, &mut qs, &mut qg))?;
+                quantize::<1>(k, c.format, &act, (32 * y, nff), (&mut qc, &mut qs, &mut qg))?;
                 let (of, q) = ((c.format, y, t), (&qc, &qs, &qg));
                 products::<0>(k, hp, (&c.down, c.slots), &c.factors[1], (&items, &toks), q, &mut out, of)
             });
@@ -3002,24 +3002,24 @@ impl Memory {
         let x = if v.starts { v.x + 1 } else { v.x };
         let slots = given.cached[ip].borrow().slots;
         if slots > 0 {
-            let (most, pairs) = (t * USED, t * USED * nff);
+            let (most, words) = (t * USED, t * USED * nff / 2);
             // Of NVFP4, the input as `route` quantized it; of MXFP8, quantized here.
             let q = (&mut m.x_q.0, &mut m.x_q.1, &mut m.x_q.2);
             let access = ((m.ids.part(..most), m.places.part(..most), m.att_xn.part(..tn)), q, &mut m.qproj_act);
             gpu.call(g, access, move |((ids, places, x), (mut qc, mut qs, mut qg), mut act)| -> Done {
                 let c = e[ip].borrow();
                 if c.format == Format::Mxfp8 {
-                    quantize(k, c.format, &x, (t, n), (&mut qc, &mut qs, &mut qg))?;
+                    quantize::<0>(k, c.format, &x, (t, n), (&mut qc, &mut qs, &mut qg))?;
                 }
                 let (q, of) = ((&qc, &qs, &qg), (c.format, t));
                 alone::<1>(k, hp, (&c.gate_up, c.slots), &c.factors[0], (&ids, &places), q, &mut act, of)
             });
             let q = (&mut m.act_q.0, &mut m.act_q.1, &mut m.act_q.2);
             let routed = (m.ids.part(..most), m.places.part(..most));
-            let access = (routed, m.qproj_act.part(..pairs), (q, &mut m.ins_y));
+            let access = (routed, m.qproj_act.part(..words), (q, &mut m.ins_y));
             gpu.call(g, access, move |((ids, places), act, ((mut qc, mut qs, mut qg), mut y))| -> Done {
                 let c = e[ip].borrow();
-                quantize(k, c.format, &act, (most, nff), (&mut qc, &mut qs, &mut qg))?;
+                quantize::<1>(k, c.format, &act, (most, nff), (&mut qc, &mut qs, &mut qg))?;
                 let (q, of) = ((&qc, &qs, &qg), (c.format, t));
                 alone::<0>(k, hp, (&c.down, c.slots), &c.factors[1], (&ids, &places), q, &mut y, of)
             });
@@ -3031,7 +3031,7 @@ impl Memory {
         let nodes = cpus.len();
         let pscale = 1.0 / ((hp.n_conv + 1) as f32).sqrt();
         let ring = (2 * il + 1) * n * 4;
-        let (most, len) = (t * USED, n / nodes);
+        let (most, len) = (t * USED, n / 2 / nodes);
         let cpu = (m.cpu.part(..t * USED * n), m.picks_host.part(..t * USED));
         if t > 1 {
             let access = (&m.ins_y, m.wts.part(..t * USED), m.ids.part(..t * USED), cpu);
@@ -3039,10 +3039,18 @@ impl Memory {
                 let (c, ex) = (e[ip].borrow(), &k.experts);
                 let (g, slots, table) = (each(n, t), c.slots, &c.table);
                 match nodes {
-                    1 => ex.moe_rows::<1>(g, &y, &wts, &ids, table, &cpu, &picks, &mut a, n, slots, t, most, len)?,
-                    2 => ex.moe_rows::<2>(g, &y, &wts, &ids, table, &cpu, &picks, &mut a, n, slots, t, most, len)?,
-                    4 => ex.moe_rows::<4>(g, &y, &wts, &ids, table, &cpu, &picks, &mut a, n, slots, t, most, len)?,
-                    8 => ex.moe_rows::<8>(g, &y, &wts, &ids, table, &cpu, &picks, &mut a, n, slots, t, most, len)?,
+                    1 => {
+                        ex.moe_rows::<1>(g, &y, &wts, &ids, table, &cpu, &picks, &mut a, n / 2, slots, t, most, len)?
+                    }
+                    2 => {
+                        ex.moe_rows::<2>(g, &y, &wts, &ids, table, &cpu, &picks, &mut a, n / 2, slots, t, most, len)?
+                    }
+                    4 => {
+                        ex.moe_rows::<4>(g, &y, &wts, &ids, table, &cpu, &picks, &mut a, n / 2, slots, t, most, len)?
+                    }
+                    8 => {
+                        ex.moe_rows::<8>(g, &y, &wts, &ids, table, &cpu, &picks, &mut a, n / 2, slots, t, most, len)?
+                    }
                     _ => return Err(format!("{nodes} nodes; the engine has 1, 2, 4 or 8").into()),
                 }
                 Ok(())
@@ -3057,7 +3065,7 @@ impl Memory {
         gpu.call(g, access, move |((y, wts, places, (cpu, picks)), (mut ring, mut x))| -> Done {
             let (c, conv) = (e[ip].borrow(), &w.layers[ip].ffn_conv);
             let (g, slots, ex) = (each(n, 1), c.slots, &k.experts);
-            let (r, s) = ((&mut ring, &mut x), (n, slots, most, len, pscale));
+            let (r, s) = ((&mut ring, &mut x), (n / 2, slots, most, len, pscale));
             match nodes {
                 1 => ex.moe_res::<1>(g, &y, &wts, &places, &cpu, &picks, conv, r.0, r.1, s.0, s.1, s.2, s.3, s.4)?,
                 2 => ex.moe_res::<2>(g, &y, &wts, &places, &cpu, &picks, conv, r.0, r.1, s.0, s.1, s.2, s.3, s.4)?,
