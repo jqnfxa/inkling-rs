@@ -11,8 +11,9 @@ serves an OpenAI-compatible API and llama.cpp's chat UI.
 The model is a mixture of experts (128 experts, 8 per token) whose middle layers run three times per token; its
 checkpoint is 19 GB, more than most GPUs hold. The GPU keeps the dense weights, the caches of K and V, and as many
 experts as the rest of its memory holds; the CPU runs the others. On this PC, an RTX 5070 Ti of 16 GB on PCIe 3 x16
-and two Xeon E5-2680 v4 (two NUMA nodes of 14 cores), it loads in 21 s, reads prompts of 8K and of 32K tokens at 5720
-tokens a second, decodes 256 tokens of a chat's answer at 116 t/s, and Rust code with its drafter at 209 (below).
+and two Xeon E5-2680 v4 (two NUMA nodes of 14 cores), it loads in 21 s, reads a prompt of 8K tokens at 8330
+tokens a second and one of 32K at 7990, decodes 256 tokens of a chat's answer at 117 t/s, and Rust code with its
+drafter at 209 (below).
 
 A token's logits are the same, bit for bit, however the engine gets to them: decoded, drafted, or read in a prompt, in
 steps of any count of tokens, wherever its experts run and whatever the cache holds. So a sequence sampled can be scored
@@ -273,8 +274,8 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   memory too: the nodes hold the head as well, and the GPU copies it back from them beside the last step, whose logits
   it then works out (16K prompts 4.0% faster, 32K 6.0%, as measured when it came). A larger step gives each expert more
   tokens, and does the work that does not grow with them fewer times. Equal steps take less memory than a whole one and
-  what is left: 5000 tokens read 1.19 times as fast. On this PC's RTX 5070 Ti, a 1K prompt reads at 3740 t/s, a 2K one
-  at 5360, a 4K one at 5970, an 8K one at 6550, a 16K one at 6870 and a 32K one at 6510.
+  what is left: 5000 tokens read 1.19 times as fast. On this PC's RTX 5070 Ti, a 1K prompt reads at 4140 t/s, a 2K one
+  at 6060, a 4K one at 7870, an 8K one at 8330, a 16K one at 8400 and a 32K one at 7990.
 - Long decodings: past 256 tokens decoded after a prompt, the steps take 16 tokens at most, and the cache takes the
   memory of the batch's, read as the long prompt's end reads them, or where the GPU streams experts copied from the
   nodes beside the steps as swaps are, until a prompt of more tokens takes it back. On this PC, the cache holds some 90
