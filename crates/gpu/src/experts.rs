@@ -1519,8 +1519,6 @@ pub mod kernels {
             mad.lo.u32(k, t, 8, j as u32);
             mad.wide.u32(at, k, 4, wts);
             ld.global.nc.f32(wt, [at]);
-            mad.wide.u32(at, k, 4, picks);
-            ld.global.nc.u32(c, [at]);
             mad.wide.u32(at, k, 4, pos);
             ld.global.nc.u32(row, [at]);
             mov.f32(v0, 0.0);
@@ -1537,6 +1535,9 @@ pub mod kernels {
             }
             bra(added);
             label(nodes);
+            mad.lo.u32(k, t, 8, j as u32);
+            mad.wide.u32(at, k, 4, picks);
+            ld.global.nc.u32(c, [at]);
             setp.ge.u32(absent, c, most);
             if absent {
                 bra(added);
