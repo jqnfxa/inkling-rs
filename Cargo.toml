@@ -28,11 +28,10 @@ opt-level = 3
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
-# kernite of the checkout beside this one, ahead of what crates.io has.
 [workspace.dependencies]
-kernite-macros = { path = "../kgen/crates/macros" }
-kernite-cuda = { path = "../kgen/crates/cuda" }
-kernite-cpu = { path = "../kgen/crates/cpu" }
-kernite-graph = { path = "../kgen/crates/graph" }
-kernite-graph-engine = { path = "../kgen/crates/graph-engine" }
-kernite-dense = { path = "../kgen/crates/dense" }
+kernite-macros = "0.11.0"
+kernite-cuda = "0.11.0"
+kernite-cpu = "0.11.0"
+kernite-graph = "0.11.0"
+kernite-graph-engine = "0.11.0"
+kernite-dense = "0.11.0"
