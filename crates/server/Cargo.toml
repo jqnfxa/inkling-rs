@@ -7,13 +7,11 @@ description = "The Inkling-2-Mini server: the OpenAI API over a decoder, its cha
 
 # The GPUs the server's engine is built for, as ik-gpu's features say.
 [features]
-default = ["blackwell"]
 ampere = ["ik-engine/ampere"]
-blackwell = ["ik-engine/blackwell"]
 
 [dependencies]
 base64 = "0.23"
-ik-engine = { path = "../engine", default-features = false }
+ik-engine = { path = "../engine" }
 ik-model = { path = "../model" }
 rustix = { version = "1", features = ["process", "thread"] }
 fancy-regex = "0.21"

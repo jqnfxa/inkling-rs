@@ -12,7 +12,7 @@
 //! it comes: the input, and an expert's activations, quantized as the checkpoint's training quantized them, and each
 //! step's `mma`, [`step`](kernels), of an accumulator of 0, added in f32 in the steps' order.
 
-#[kernite_macros::kernels]
+#[kernite_macros::kernels(consts = crate::cores)]
 pub mod kernels {
     /// The sum of `v` over the 32 lanes of the warp, into each lane's `v`.
     fn warp_sum(v: f32) {
@@ -1171,39 +1171,623 @@ pub mod kernels {
         st.global.u32([at], s);
     }
 
-    /// What one `mma` of an accumulator of 0 gives of a step of 16 rows and 8 columns, into `p`: of NVFP4, 64 values,
-    /// of MXFP8, with `FP8`, 32. Lane `(q, g)` has words `q` and `q + 4` of the step's 8 of rows `g` and `g + 8` in
-    /// turn, `a`, and of column `g`, `b`; `sa` the scales of row `g`, of a lane of an even `q`, or `g + 8`, and `sb`
-    /// those of column `g`; and gets the sums of its rows and columns `2 q` and `2 q + 1`, rounded toward 0, which
-    /// `ik_model::numerics` says.
-    fn step<const FP8: usize>(p: [f32; 4], a: [b32; 4], b: [b32; 2], sa: u32, sb: u32) {
-        let z: u16;
-        mov.u16(z, 0);
-        for i in 0..4 {
-            mov.f32(p[i], 0.0);
+    /// The words that [`rows`] and [`cols`] give [`step`], of NVFP4 and of MXFP8: what its `mma` takes, or what whole
+    /// numbers do.
+    const ROWS: [usize; 2] = [[16, 24], [5, 5]][SCALED as usize];
+    const COLS: [usize; 2] = [[12, 15], [3, 3]][SCALED as usize];
+
+    /// The registers of a thread of [`batch`], of NVFP4 and of MXFP8: as many as its blocks an SM is best with.
+    const REGISTERS: [usize; 2] = [[160, 128], [128, 128]][SCALED as usize];
+
+    /// The doubled values of the 8 E2M1 codes of `w`, whole numbers from -12 to 12, a byte each, into `d`.
+    fn doubled(d: [b32; 2], w: b32) {
+        for h in 0..2 {
+            let (codes, below): (b32, b32);
+            shr.u32(codes, w, 16 * h as u32);
+            // A code's sign has `prmt` give the sign of the magnitude's byte, 0: the values above 0, then those below.
+            prmt.b32(d[h], 0x0302_0100, 0x0c08_0604, codes);
+            xor.b32(codes, codes, 0x8888);
+            prmt.b32(below, 0x0302_0100, 0x0c08_0604, codes);
+            or.b32(d[h], d[h], 0x8080_8080);
+            sub.u32(d[h], d[h], below);
+            xor.b32(d[h], d[h], 0x8080_8080);
         }
-        if FP8 == 0 {
-            mma.sync.aligned.m16n8k64.row.col.kind__mxf4nvf4.block_scale.scale_vec__4X.f32.e2m1.e2m1.f32.ue4m3(
-                (p[0], p[1], p[2], p[3]),
-                (a[0], a[1], a[2], a[3]),
-                (b[0], b[1]),
-                (p[0], p[1], p[2], p[3]),
-                sa,
-                (z, z),
-                sb,
-                (z, z),
-            );
+    }
+
+    /// The whole mantissas of the 4 E4M3 codes of `w`, a byte each, into `m`, and their exponents from that of the
+    /// codes below 2^-5, 0, into `e`: a code's value is `m 2^(e - 9)`.
+    fn parts(m: u32, e: u32, w: b32) {
+        let normal: u32;
+        shr.u32(e, w, 3);
+        and.b32(e, e, 0x0f0f_0f0f);
+        add.u32(normal, e, 0x0f0f_0f0f);
+        shr.u32(normal, normal, 4);
+        and.b32(normal, normal, 0x0101_0101);
+        and.b32(m, w, 0x0707_0707);
+        mad.lo.u32(m, normal, 8, m);
+        sub.u32(e, e, normal);
+    }
+
+    /// The magnitudes of the 4 E4M3 codes of `w`, in whole numbers of 2^-9, below 2^18, into `v`, and their exponents
+    /// into `e`, as [`parts`] gives them.
+    fn whole(v: [u32; 4], e: u32, w: b32) {
+        let m: u32;
+        parts(m, e, w);
+        for k in 0..4 {
+            let by: u32;
+            prmt.b32(v[k], m, 0, 0x4440 + k as u32);
+            prmt.b32(by, e, 0, 0x4440 + k as u32);
+            shl.b32(v[k], v[k], by);
+        }
+    }
+
+    /// The greater of each byte of `a` and `b`, all below 128, into `a`.
+    fn greater(a: u32, b: u32) {
+        let (t, v): (u32, u32);
+        or.b32(t, a, 0x8080_8080);
+        sub.u32(t, t, b);
+        shr.u32(t, t, 7);
+        and.b32(t, t, 0x0101_0101);
+        mul.lo.u32(t, t, 255);
+        and.b32(v, a, t);
+        not.b32(t, t);
+        and.b32(t, b, t);
+        or.b32(a, v, t);
+    }
+
+    /// The greatest of the bytes of `a` that the 4 lanes of a `g` have, all below 128, into byte 0 of `most`, and of
+    /// those of `b` into byte 2; bytes 1 and 3 are of no use.
+    fn greatest(most: u32, a: u32, b: u32) {
+        let t: u32;
+        prmt.b32(most, a, b, 0x5410);
+        prmt.b32(t, a, b, 0x7632);
+        greater(most, t);
+        shr.u32(t, most, 8);
+        greater(most, t);
+        for by in [1u32, 2] {
+            shfl.sync.bfly.b32(t, most, by, 31, 0xffffffff);
+            greater(most, t);
+        }
+    }
+
+    /// The 4 E4M3 codes of `w` as three words of bytes, `d`: a value, in whole numbers of 2^-9, is `d0 + 2^6 d1 + 2^12
+    /// d2`, `d0` and `d1` from 0 to 63 and `d2` from -60 to 60. Their exponents, as [`parts`] gives them, into `e`; and
+    /// of each, `2^(6 - e)` into its byte of `small`, 1 of an `e` of 7 or 8 and 0 past it.
+    fn digits(d: [b32; 3], small: b32, e: u32, w: b32) {
+        let (m, below, t): (u32, u32, u32);
+        parts(m, e, w);
+        // The mantissas with their signs: of one below 0, all its bits the other way and 1 more, kept in its byte.
+        prmt.b32(below, w, 0, 0xba98);
+        xor.b32(m, m, below);
+        and.b32(m, m, 0x7f7f_7f7f);
+        and.b32(t, below, 0x0101_0101);
+        add.u32(m, m, t);
+        and.b32(t, below, 0x8080_8080);
+        xor.b32(m, m, t);
+        let of: [b32; 4];
+        for k in 0..4 {
+            let (v, by, t): (u32, u32, u32);
+            prmt.b32(v, m, 0, 0x8880 + 0x1111 * k as u32);
+            prmt.b32(by, e, 0, 0x4440 + k as u32);
+            shl.b32(v, v, by);
+            and.b32(of[k], v, 63);
+            shl.b32(t, v, 2);
+            and.b32(t, t, 0x3f00);
+            or.b32(of[k], of[k], t);
+            shl.b32(t, v, 4);
+            and.b32(t, t, 0xffff_0000);
+            or.b32(of[k], of[k], t);
+        }
+        let (low, high): ([b32; 2], [b32; 2]);
+        for h in 0..2 {
+            prmt.b32(low[h], of[2 * h], of[2 * h + 1], 0x5140);
+            prmt.b32(high[h], of[2 * h], of[2 * h + 1], 0x7362);
+        }
+        prmt.b32(d[0], low[0], low[1], 0x5410);
+        prmt.b32(d[1], low[0], low[1], 0x7632);
+        prmt.b32(d[2], high[0], high[1], 0x5410);
+        // The codes' exponents, a digit each, as `prmt` takes them: a digit past 7 has it give the sign of a byte, 0.
+        let (at, past): (u32, b32);
+        shr.u32(at, w, 3);
+        and.b32(at, at, 0x0f0f_0f0f);
+        shr.u32(t, at, 4);
+        or.b32(at, at, t);
+        prmt.b32(at, at, 0, 0x4420);
+        prmt.b32(small, 0x1020_4040, 0x0102_0408, at);
+        xor.b32(at, at, 0x8888);
+        prmt.b32(past, 0x0101, 0, at);
+        or.b32(small, small, past);
+    }
+
+    /// The power of two `2^(s - 127)` of UE8M0 `s`, into `v`.
+    fn power(v: f32, s: u32) {
+        let t: u32;
+        shl.b32(t, s, 23);
+        max.u32(t, t, 0x40_0000);
+        mov.b32(v, t);
+    }
+
+    /// The rows of a step for [`step`], into `r`: lane `(q, g)` has words `q` and `q + 4` of the step's 8 of rows `g`
+    /// and `g + 8` in turn, `a`; and `s`, the scales of row `g`, of a lane of an even `q`, or `g + 8`.
+    fn rows<const FP8: usize, const ONE: bool>(r: [b32; ROWS[FP8]], a: [b32; 4], s: u32) {
+        if SCALED {
+            for i in 0..4 {
+                mov.b32(r[i], a[i]);
+            }
+            mov.b32(r[4], s);
         } else {
-            mma.sync.aligned.m16n8k32.row.col.kind__mxf8f6f4.block_scale.f32.e4m3.e4m3.f32.ue8m0(
-                (p[0], p[1], p[2], p[3]),
-                (a[0], a[1], a[2], a[3]),
-                (b[0], b[1]),
-                (p[0], p[1], p[2], p[3]),
-                sa,
-                (z, z),
-                sb,
-                (z, z),
+            for i in 0..2 {
+                let (of, from): (u32, u32);
+                mov.u32(from, laneid);
+                and.b32(from, from, 30);
+                add.u32(from, from, i as u32);
+                shfl.sync.idx.b32(of, s, from, 31, 0xffffffff);
+                if FP8 == 0 {
+                    let e: u32;
+                    let v: [u32; 4];
+                    whole(v, e, of);
+                    for k in 0..4 {
+                        mov.b32(r[8 + 4 * i + k], v[k]);
+                    }
+                    for h in 0..2 {
+                        let d: [b32; 2];
+                        doubled(d, a[2 * h + i]);
+                        mov.b32(r[4 * h + i], d[0]);
+                        mov.b32(r[4 * h + i + 2], d[1]);
+                    }
+                } else {
+                    let by: f32;
+                    and.b32(of, of, 255);
+                    power(by, of);
+                    mov.b32(r[22 + i], by);
+                }
+            }
+            if FP8 == 1 {
+                let e: [u32; 4];
+                for i in 0..4 {
+                    mov.b32(r[i], a[i]);
+                    if !ONE {
+                        let d: [b32; 3];
+                        digits(d, r[16 + i], e[i], a[i]);
+                        for k in 0..3 {
+                            mov.b32(r[4 + 4 * k + i], d[k]);
+                        }
+                    }
+                }
+                if !ONE {
+                    let most: u32;
+                    greater(e[0], e[2]);
+                    greater(e[1], e[3]);
+                    greatest(most, e[0], e[1]);
+                    for i in 0..2 {
+                        let t: u32;
+                        prmt.b32(t, most, 0, 0x4440 + 2 * i as u32);
+                        sub.u32(r[20 + i], 32, t);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The columns of a step for [`step`], into `c`: lane `(q, g)` has words `q` and `q + 4` of the step's 8 of column
+    /// `g`, `b`, and its scales, `s`.
+    fn cols<const FP8: usize, const ONE: bool>(c: [b32; COLS[FP8]], b: [b32; 2], s: u32) {
+        if SCALED || FP8 == 1 {
+            mov.b32(c[0], b[0]);
+            mov.b32(c[1], b[1]);
+            mov.b32(c[2], s);
+        }
+        if !SCALED && (FP8 == 0 || !ONE) {
+            // What lanes `(q, g)` have of columns `2 q` and `2 q + 1`: their scales, and of MXFP8 their greatest
+            // exponents.
+            let word: u32;
+            mov.u32(word, s);
+            if FP8 == 1 {
+                let e: [u32; 2];
+                for i in 0..2 {
+                    let d: [b32; 3];
+                    digits(d, c[9 + i], e[i], b[i]);
+                    for k in 0..3 {
+                        mov.b32(c[3 + 2 * k + i], d[k]);
+                    }
+                }
+                greater(e[0], e[1]);
+                greatest(e[1], e[0], e[0]);
+                prmt.b32(word, s, e[1], 0x7740);
+            }
+            let (half, column): (u32, u32);
+            let other: pred;
+            // Of one token in every column, an even column has the first block of each two, and an odd one the second.
+            mov.u32(half, tid.x);
+            shr.u32(half, half, 1);
+            mov.u32(column, tid.y);
+            and.b32(column, column, 1);
+            setp.ne.u32(other, half, column);
+            for i in 0..2 {
+                let (of, from): (u32, u32);
+                mov.u32(from, tid.x);
+                mad.lo.u32(from, from, 8, 4 * i as u32);
+                mov.u32(of, word);
+                if !ONE {
+                    shfl.sync.idx.b32(of, word, from, 31, 0xffffffff);
+                }
+                if FP8 == 0 {
+                    let d: [b32; 2];
+                    if i == 0 || !ONE {
+                        let (v, e): ([u32; 4], u32);
+                        whole(v, e, of);
+                        for k in 0..4 {
+                            mov.b32(c[4 + 4 * i + k], v[k]);
+                        }
+                    }
+                    doubled(d, b[i]);
+                    for k in 0..2 {
+                        if ONE {
+                            selp.b32(d[k], 0, d[k], other);
+                        }
+                        mov.b32(c[2 * i + k], d[k]);
+                    }
+                } else {
+                    let (t, by): (u32, f32);
+                    prmt.b32(t, of, 0, 0x4441);
+                    mov.b32(c[11 + i], t);
+                    and.b32(of, of, 255);
+                    power(by, of);
+                    mul.rn.f32(by, by, 3.814_697_265_625e-6);
+                    mov.b32(c[13 + i], by);
+                }
+            }
+        }
+    }
+
+    /// The products of a step of 16 rows and 8 columns, [`rows`] and [`cols`], as `ik_model::numerics` has them: of
+    /// NVFP4, 64 values, of MXFP8, with `FP8`, 32. Lane `(q, g)` gets those of rows `g` and `g + 8` and columns `2 q`
+    /// and `2 q + 1`, into `p`, each the sum rounded toward 0: what one `mma` of an accumulator of 0 gives where the
+    /// tensor cores take scaled blocks, and the same bits by whole numbers where they do not. With `ONE`, whose columns
+    /// are all the same, `p[1]` and `p[3]` are none.
+    fn step<const FP8: usize, const ONE: bool>(p: [f32; 4], r: [b32; ROWS[FP8]], c: [b32; COLS[FP8]]) {
+        if SCALED {
+            let z: u16;
+            mov.u16(z, 0);
+            for i in 0..4 {
+                mov.f32(p[i], 0.0);
+            }
+            if FP8 == 0 {
+                mma.sync.aligned.m16n8k64.row.col.kind__mxf4nvf4.block_scale.scale_vec__4X.f32.e2m1.e2m1.f32.ue4m3(
+                    (p[0], p[1], p[2], p[3]),
+                    (r[0], r[1], r[2], r[3]),
+                    (c[0], c[1]),
+                    (p[0], p[1], p[2], p[3]),
+                    r[4],
+                    (z, z),
+                    c[2],
+                    (z, z),
+                );
+            } else {
+                mma.sync.aligned.m16n8k32.row.col.kind__mxf8f6f4.block_scale.f32.e4m3.e4m3.f32.ue8m0(
+                    (p[0], p[1], p[2], p[3]),
+                    (r[0], r[1], r[2], r[3]),
+                    (c[0], c[1]),
+                    (p[0], p[1], p[2], p[3]),
+                    r[4],
+                    (z, z),
+                    c[2],
+                    (z, z),
+                );
+            }
+        } else if FP8 == 0 && !ONE {
+            whole_nvfp4(p, r, c);
+        } else if ONE {
+            let two: [f32; 2];
+            if FP8 == 0 {
+                one_nvfp4(two, r, c);
+            } else {
+                let x: [b32; 3];
+                for i in 0..3 {
+                    mov.b32(x[i], c[i]);
+                }
+                cut_mxfp8(two, r, x);
+            }
+            for i in 0..2 {
+                mov.f32(p[2 * i], two[i]);
+                mov.f32(p[2 * i + 1], 0.0);
+            }
+        } else {
+            whole_mxfp8(p, r, c);
+        }
+    }
+
+    /// [`step`] of NVFP4 by whole numbers. A block's 16 doubled products are a whole number below 2^12, which `mma`s of
+    /// bytes sum: of 32 values, two blocks, the sum of both and that of the first, whose lanes alone have values. Times
+    /// the block's two scales they are whole numbers of 2^-20, below 2^47, and the 4 blocks' sum is one of 64 bits.
+    fn whole_nvfp4(p: [f32; 4], r: [b32; ROWS[0]], c: [b32; COLS[0]]) {
+        let (q, first, z): (u32, pred, s32);
+        let sum: [s64; 4];
+        mov.u32(q, tid.x);
+        setp.lt.u32(first, q, 2);
+        mov.s32(z, 0);
+        for i in 0..4 {
+            mov.s64(sum[i], 0);
+        }
+        for h in 0..2 {
+            let (both, one, b): ([s32; 4], [s32; 4], [b32; 2]);
+            mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32(
+                (both[0], both[1], both[2], both[3]),
+                (r[4 * h], r[4 * h + 1], r[4 * h + 2], r[4 * h + 3]),
+                (c[2 * h], c[2 * h + 1]),
+                (z, z, z, z),
             );
+            selp.b32(b[0], c[2 * h], 0, first);
+            selp.b32(b[1], c[2 * h + 1], 0, first);
+            mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32(
+                (one[0], one[1], one[2], one[3]),
+                (r[4 * h], r[4 * h + 1], r[4 * h + 2], r[4 * h + 3]),
+                (b[0], b[1]),
+                (z, z, z, z),
+            );
+            for i in 0..4 {
+                sub.s32(both[i], both[i], one[i]);
+                for k in 0..2 {
+                    let (t, w, x): (s32, s32, s32);
+                    mov.b32(w, r[8 + 4 * (i / 2) + 2 * h + k]);
+                    mov.b32(x, c[4 + 4 * (i % 2) + 2 * h + k]);
+                    if k == 0 {
+                        mul.lo.s32(t, one[i], w);
+                    } else {
+                        mul.lo.s32(t, both[i], w);
+                    }
+                    mad.wide.s32(sum[i], t, x, sum[i]);
+                }
+            }
+        }
+        for i in 0..4 {
+            toward_0(p[i], sum[i]);
+        }
+    }
+
+    /// [`whole_nvfp4`] of one token, which [`cols`] of `ONE` has in every column, the first of each two blocks in the
+    /// even ones and the second in the odd, so that one `mma` sums each: the products of rows `g` and `g + 8`.
+    fn one_nvfp4(p: [f32; 2], r: [b32; ROWS[0]], c: [b32; COLS[0]]) {
+        let z: s32;
+        let sum: [s64; 2];
+        mov.s32(z, 0);
+        for i in 0..2 {
+            mov.s64(sum[i], 0);
+        }
+        for h in 0..2 {
+            let of: [s32; 4];
+            mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32(
+                (of[0], of[1], of[2], of[3]),
+                (r[4 * h], r[4 * h + 1], r[4 * h + 2], r[4 * h + 3]),
+                (c[2 * h], c[2 * h + 1]),
+                (z, z, z, z),
+            );
+            for i in 0..2 {
+                for k in 0..2 {
+                    let (t, w, x): (s32, s32, s32);
+                    mov.b32(w, r[8 + 4 * i + 2 * h + k]);
+                    mov.b32(x, c[4 + 2 * h + k]);
+                    mul.lo.s32(t, of[2 * i + k], w);
+                    mad.wide.s32(sum[i], t, x, sum[i]);
+                }
+            }
+        }
+        for i in 0..2 {
+            toward_0(p[i], sum[i]);
+        }
+    }
+
+    /// `sum` 2^-20s, below 2^49, rounded toward 0 to an f32: as `2^25 high + low`, of the `high` that leaves the least
+    /// `low`, each of 24 bits, so that an f32 holds it and one addition rounds them once.
+    fn toward_0(p: f32, sum: s64) {
+        let (t, high, low, e): (s64, s32, s32, s32);
+        let (fh, fl): (f32, f32);
+        add.s64(t, sum, 0x100_0000);
+        shr.s64(t, t, 25);
+        cvt.s32.s64(high, t);
+        cvt.s32.s64(low, sum);
+        shl.b32(e, high, 25);
+        sub.s32(low, low, e);
+        cvt.rn.f32.s32(fh, high);
+        cvt.rn.f32.s32(fl, low);
+        mul.rn.f32(fl, fl, 9.536_743_164_062_5e-7);
+        fma.rz.f32(p, fh, 32.0, fl);
+    }
+
+    /// [`step`] of MXFP8 by whole numbers: `mma`s of bytes sum the products of the values' three digits, so the sum of
+    /// 32 products is one of 5 levels of 2^6, exact. Blackwell's cores cut a product whose exponents are 20 or more
+    /// below the greatest of its sum: one more `mma`, of what [`digits`] says of small exponents, finds each sum that
+    /// may have one, a few in a thousand, which [`cut_mxfp8`] then sums again, a column of each `g` at a time.
+    fn whole_mxfp8(p: [f32; 4], r: [b32; ROWS[1]], c: [b32; COLS[1]]) {
+        let z: s32;
+        mov.s32(z, 0);
+        let sums: [s32; 20];
+        for i in 0..20 {
+            mov.s32(sums[i], 0);
+        }
+        for i in 0..3 {
+            for j in 0..3 {
+                let at = 4 * (i + j);
+                mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32(
+                    (sums[at], sums[at + 1], sums[at + 2], sums[at + 3]),
+                    (r[4 + 4 * i], r[5 + 4 * i], r[6 + 4 * i], r[7 + 4 * i]),
+                    (c[3 + 2 * j], c[4 + 2 * j]),
+                    (sums[at], sums[at + 1], sums[at + 2], sums[at + 3]),
+                );
+            }
+        }
+        let small: [s32; 4];
+        mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32(
+            (small[0], small[1], small[2], small[3]),
+            (r[16], r[17], r[18], r[19]),
+            (c[9], c[10]),
+            (z, z, z, z),
+        );
+        for i in 0..4 {
+            // The sum as `2^18 high + low`, each of 24 bits, so that an f32 holds it and one addition rounds them,
+            // toward 0; then times the two scales.
+            let (low, high, t): (s32, s32, s32);
+            let (fh, fl, by): (f32, f32, f32);
+            mad.lo.s32(low, sums[4 + i], 64, sums[i]);
+            mad.lo.s32(low, sums[8 + i], 4096, low);
+            mad.lo.s32(high, sums[16 + i], 64, sums[12 + i]);
+            shr.s32(t, low, 18);
+            add.s32(high, high, t);
+            and.b32(low, low, 0x3_ffff);
+            cvt.rn.f32.s32(fh, high);
+            cvt.rn.f32.s32(fl, low);
+            fma.rz.f32(fh, fh, 262144.0, fl);
+            mov.b32(by, c[13 + i % 2]);
+            mul.rn.f32(fh, fh, by);
+            mov.b32(by, r[22 + i / 2]);
+            mul.rn.f32(p[i], fh, by);
+        }
+        // The columns of a sum that may have been cut, of the rows of a `g`, a bit each.
+        let (mask, q, lanes): (u32, u32, u32);
+        let some: pred;
+        mov.u32(q, tid.x);
+        mov.u32(mask, 0);
+        for j in 0..2 {
+            let (any, most): (u32, u32);
+            mov.u32(any, 0);
+            mov.b32(most, c[11 + j]);
+            for h in 0..2 {
+                let (t, by): (u32, u32);
+                mov.b32(by, r[20 + h]);
+                sub.u32(by, by, most);
+                mov.b32(t, small[2 * h + j]);
+                shr.u32(t, t, by);
+                or.b32(any, any, t);
+            }
+            setp.ne.u32(some, any, 0);
+            selp.b32(any, 1 << j as u32, 0, some);
+            or.b32(mask, mask, any);
+        }
+        setp.ne.u32(some, mask, 0);
+        vote.sync.ballot.b32(lanes, some, 0xffffffff);
+        setp.eq.u32(some, lanes, 0);
+        if some {
+            bra(summed);
+        }
+        shl.b32(q, q, 1);
+        shl.b32(mask, mask, q);
+        for by in [1u32, 2] {
+            let t: u32;
+            shfl.sync.bfly.b32(t, mask, by, 31, 0xffffffff);
+            or.b32(mask, mask, t);
+        }
+        label(column);
+        let (j, from, bit): (u32, u32, u32);
+        let (x, two): ([b32; 3], [f32; 2]);
+        // A `g` of no such column sums one again as it was.
+        bfind.u32(j, mask);
+        and.b32(j, j, 7);
+        shl.b32(bit, 1, j);
+        not.b32(bit, bit);
+        and.b32(mask, mask, bit);
+        mov.u32(from, tid.x);
+        mad.lo.u32(from, j, 4, from);
+        for i in 0..3 {
+            shfl.sync.idx.b32(x[i], c[i], from, 31, 0xffffffff);
+        }
+        cut_mxfp8(two, r, x);
+        for h in 0..2 {
+            let of: u32;
+            add.u32(of, q, h as u32);
+            setp.eq.u32(some, of, j);
+            selp.f32(p[h], two[0], p[h], some);
+            selp.f32(p[2 + h], two[1], p[2 + h], some);
+        }
+        setp.ne.u32(some, mask, 0);
+        vote.sync.ballot.b32(lanes, some, 0xffffffff);
+        setp.ne.u32(some, lanes, 0);
+        if some {
+            bra(column);
+        }
+        label(summed);
+    }
+
+    /// The products of a step of MXFP8 of rows `g` and `g + 8`, [`rows`], and a column whose words `q` and `q + 4` and
+    /// scale are `c`, by whole numbers, cut as the tensor cores cut them, into `p`, of each lane `(q, g)`. A code is a
+    /// whole number below 2^18. The lanes of a row multiply 8 values each: each product is shifted right by how far the
+    /// greatest of the 32 products' exponents is past 19, and is below 2^28 then, so that 16 of them, two lanes', are
+    /// below 2^31.
+    fn cut_mxfp8(p: [f32; 2], r: [b32; ROWS[1]], c: [b32; 3]) {
+        let (x, ex, e, w, most): ([u32; 8], [u32; 2], [u32; 4], [u32; 16], [u32; 2]);
+        for h in 0..2 {
+            let v: [u32; 4];
+            whole(v, ex[h], c[h]);
+            for k in 0..4 {
+                mov.u32(x[4 * h + k], v[k]);
+            }
+            for i in 0..2 {
+                whole(v, e[2 * i + h], r[2 * h + i]);
+                add.u32(e[2 * i + h], e[2 * i + h], ex[h]);
+                for k in 0..4 {
+                    mov.u32(w[8 * i + 4 * h + k], v[k]);
+                }
+            }
+        }
+        // The greatest exponent of a row's 32 products: of row `g` in byte 0, and of `g + 8` in byte 2.
+        let low: u32;
+        greater(e[0], e[1]);
+        greater(e[2], e[3]);
+        greatest(low, e[0], e[2]);
+        for i in 0..2 {
+            let (cut, sums, f, fl, by): (u32, [s32; 2], f32, f32, f32);
+            prmt.b32(most[i], low, 0, 0x4440 + 2 * i as u32);
+            max.u32(most[i], most[i], 19);
+            sub.u32(cut, most[i], 19);
+            mov.s32(sums[0], 0);
+            for h in 0..2 {
+                let (signs, below): (b32, s32);
+                xor.b32(signs, r[2 * h + i], c[h]);
+                for k in 0..4 {
+                    let (t, lo, hi, v, s): (u64, u32, u32, u32, u32);
+                    mul.wide.u32(t, w[8 * i + 4 * h + k], x[4 * h + k]);
+                    mov.b64((lo, hi), t);
+                    shf.r.wrap.b32(v, lo, hi, cut);
+                    // Of a product below 0, all its bits the other way, and 1 more below.
+                    prmt.b32(s, signs, 0, 0x8888 + 0x1111 * k as u32);
+                    xor.b32(v, v, s);
+                    add.s32(sums[0], sums[0], v);
+                }
+                and.b32(signs, signs, 0x8080_8080);
+                popc.b32(below, signs);
+                add.s32(sums[0], sums[0], below);
+            }
+            shfl.sync.bfly.b32(sums[1], sums[0], 1, 31, 0xffffffff);
+            add.s32(sums[0], sums[0], sums[1]);
+            shfl.sync.bfly.b32(sums[1], sums[0], 2, 31, 0xffffffff);
+            // The two in two parts, each a whole number that an f32 holds, so that one addition rounds them, toward 0.
+            let (up, down, a): (s32, s32, s32);
+            shr.s32(up, sums[0], 12);
+            shr.s32(a, sums[1], 12);
+            add.s32(up, up, a);
+            and.b32(down, sums[0], 4095);
+            and.b32(a, sums[1], 4095);
+            add.s32(down, down, a);
+            cvt.rn.f32.s32(f, up);
+            cvt.rn.f32.s32(fl, down);
+            fma.rz.f32(f, f, 4096.0, fl);
+            // Times 2^(most - 37) and the two scales, 2^(s - 127) each: by two powers of two, each an f32.
+            and.b32(a, c[2], 255);
+            shr.u32(up, r[22 + i], 23);
+            add.s32(a, a, up);
+            add.s32(a, a, most[i]);
+            sub.s32(a, a, 291);
+            shr.s32(up, a, 1);
+            sub.s32(down, a, up);
+            for part in 0..2 {
+                if part == 1 {
+                    mov.s32(up, down);
+                }
+                add.s32(up, up, 127);
+                shl.b32(up, up, 23);
+                mov.b32(by, up);
+                mul.rn.f32(f, f, by);
+            }
+            mov.f32(p[i], f);
         }
     }
 
@@ -1405,7 +1989,10 @@ pub mod kernels {
             }
             mov.b32(bb[0], x[2 * u]);
             mov.b32(bb[1], x[2 * u + 1]);
-            step::<FP8>(p, a, bb, sa[u], sb[u]);
+            let (r, x): ([b32; ROWS[FP8]], [b32; COLS[FP8]]);
+            rows::<FP8, true>(r, a, sa[u]);
+            cols::<FP8, true>(x, bb, sb[u]);
+            step::<FP8, true>(p, r, x);
             for n in 0..4 {
                 add.rn.f32(acc[n], acc[n], p[n]);
             }
@@ -1854,7 +2441,7 @@ pub mod kernels {
     /// KB, leave room for four blocks an SM, as its 128 registers do. On an RTX 5070 Ti, of 576 items, a full visit's,
     /// it takes 758 µs with `UP` and 464 without, of MXFP8 1389 and 744.
     #[instances((0, 0), (0, 1), (1, 0), (1, 1))]
-    #[maxnreg(128)]
+    #[maxnreg(REGISTERS[FP8])]
     pub extern "ptx-kernel" fn batch<const UP: usize, const FP8: usize>(
         codes: *const u32,
         scales: *const u32,
@@ -2230,8 +2817,16 @@ pub mod kernels {
                 mov.u32(base, xs1);
             }
             add.u32(base, base, xsread);
+            let xc: [b32; 4 * COLS[FP8]];
             for n in 0..4 {
+                let (x, b): ([b32; COLS[FP8]], [b32; 2]);
                 ld.shared.u32(sb[n], [base + (32 * n) as u32]);
+                mov.b32(b[0], xb[2 * n]);
+                mov.b32(b[1], xb[2 * n + 1]);
+                cols::<FP8, false>(x, b, sb[n]);
+                for i in 0..COLS[FP8] {
+                    mov.b32(xc[COLS[FP8] * n + i], x[i]);
+                }
             }
             for m in 0..4 {
                 let wa: [b32; 4];
@@ -2269,12 +2864,15 @@ pub mod kernels {
                     bfi.b32(sh, g, sh, 4, 1);
                     shr.u32(sa, sa, sh);
                 }
+                let r: [b32; ROWS[FP8]];
+                rows::<FP8, false>(r, wa, sa);
                 for n in 0..4 {
                     let p: [f32; 4];
-                    let b: [b32; 2];
-                    mov.b32(b[0], xb[2 * n]);
-                    mov.b32(b[1], xb[2 * n + 1]);
-                    step::<FP8>(p, wa, b, sa, sb[n]);
+                    let x: [b32; COLS[FP8]];
+                    for i in 0..COLS[FP8] {
+                        mov.b32(x[i], xc[COLS[FP8] * n + i]);
+                    }
+                    step::<FP8, false>(p, r, x);
                     for i in 0..4 {
                         add.rn.f32(acc[16 * n + 4 * m + i], acc[16 * n + 4 * m + i], p[i]);
                     }
@@ -2949,13 +3547,22 @@ mod tests {
                 toks[8 * (y + r / 8 * count) + r % 8] = ((e * 131 + (ITEM * i + r) * 7) % tokens) as u32;
             }
         }
-        let words = |len: usize, mask: u32| -> Buffer<u32> {
+        let words = |len: usize, of: fn(u32) -> u32| -> Buffer<u32> {
             let mut h = 0x9e37_79b9u32;
             let mut word = || {
                 h = h.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (h ^ h >> 15) & mask
+                of(h ^ h >> 15)
             };
             cuda.upload(&(0..len).map(|_| word()).collect::<Vec<u32>>()).unwrap()
+        };
+        let low: fn(u32) -> u32 = |h| h & 0x3f3f_3f3f;
+        // E4M3 codes of values as likely at each magnitude up to 256, so that their exponents are what a row's are.
+        let even: fn(u32) -> u32 = |h| {
+            let code = |b: u32| {
+                let (e, m) = (15 - (b >> 16 | 1 << 17).trailing_zeros().min(14), b >> 12 & 7);
+                (b >> 8 & 0x80 | e << 3 | m) as u8
+            };
+            u32::from_le_bytes([0x9e37_79b1u32, 0x85eb_ca77, 0xc2b2_ae3d, 0x27d4_eb2f].map(|k| code(h.wrapping_mul(k))))
         };
         let (ib, tb) = (cuda.upload(&items).unwrap(), cuda.upload(&toks).unwrap());
         let ones = cuda.upload(&vec![1.0f32; ITEM * count + tokens]).unwrap();
@@ -2963,8 +3570,9 @@ mod tests {
             let (rows, len, outs) = if up { (2 * nff, n, nff) } else { (n, nff, n) };
             let (each, step) = if fp8 { (4, 32) } else { (8, 64) };
             let (cells, inputs) = (slots * rows * len, if up { tokens } else { ITEM * count });
-            let (c, s) = (words(cells / each, 0x3f3f_3f3f), words(cells / if fp8 { 128 } else { 64 }, 0x3f3f_3f3f));
-            let (xc, xs) = (words(inputs * len / each, 0x3f3f_3f3f), words(inputs * len / step, 0x3f3f_3f3f));
+            let codes = if fp8 { even } else { low };
+            let (c, s) = (words(cells / each, codes), words(cells / if fp8 { 128 } else { 64 }, low));
+            let (xc, xs) = (words(inputs * len / each, codes), words(inputs * len / step, low));
             let mut y = cuda.alloc::<f32>(ITEM * count * outs).unwrap();
             let g = Grid::of([rows / 256, count, 1], BLOCK);
             let p = [rows / 16, len / step, slots, outs / 4, tokens].map(|v| v as u32);

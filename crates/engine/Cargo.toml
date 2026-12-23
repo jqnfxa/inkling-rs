@@ -7,13 +7,11 @@ description = "The Inkling-2-Mini engine: a step as a graph of calls, on a GPU a
 
 # The GPUs the engine is built for, as ik-gpu's features say.
 [features]
-default = ["blackwell"]
-ampere = ["ik-gpu/ampere"]
-blackwell = ["ik-gpu/blackwell"]
+ampere = ["ik-gpu/ampere", "kernite-dense/sm_80"]
 
 [dependencies]
 ik-cpu = { path = "../cpu" }
-ik-gpu = { path = "../gpu", default-features = false }
+ik-gpu = { path = "../gpu" }
 half = "2"
 ik-model = { path = "../model" }
 kernite-cpu.workspace = true

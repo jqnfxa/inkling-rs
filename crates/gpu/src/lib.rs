@@ -2,17 +2,25 @@
 //! only the memory their launch lends them, and that no thread writes what another reaches; the launch checks what the
 //! proof leaves to it before any thread runs.
 //!
-//! The crate is built for the family of `sm_120`, by the feature `blackwell`, the default: the experts' products are what
-//! its tensor cores give in NVFP4 and MXFP8, which the nodes give too, bit for bit (`ik_model::numerics`). Ampere's GPUs
-//! have neither format, and no kernels here give those bits by arithmetic, so the feature `ampere` is refused.
+//! The experts' products are what the tensor cores of `sm_120`'s family give in NVFP4 and MXFP8, which the nodes give
+//! too, bit for bit (`ik_model::numerics`). Built with the feature `ampere`, for the GPUs from `sm_80` on, whose tensor
+//! cores have neither format, the crate's kernels give the same bits by whole numbers, as [`cores`] says.
 
+/// What the tensor cores of the GPUs that the kernels are built for multiply.
+#[cfg(not(feature = "ampere"))]
+#[kernite_macros::consts]
+pub mod cores {
+    /// Whether they multiply FP4 and FP8 with a scale of each block.
+    pub const SCALED: bool = true;
+}
+
+/// What the tensor cores of the GPUs that the kernels are built for multiply.
 #[cfg(feature = "ampere")]
-compile_error!(
-    "ik-gpu has no kernels for Ampere: its experts' products are the tensor cores' of sm_120, which every route of the \
-     engine gives bit for bit; build it with the feature `blackwell`"
-);
-#[cfg(not(any(feature = "ampere", feature = "blackwell")))]
-compile_error!("ik-gpu is built for one set of GPUs: the feature `blackwell`");
+#[kernite_macros::consts]
+pub mod cores {
+    /// Whether they multiply FP4 and FP8 with a scale of each block.
+    pub const SCALED: bool = false;
+}
 
 pub mod attention;
 pub mod dense;

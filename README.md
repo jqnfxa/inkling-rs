@@ -22,9 +22,10 @@ again with no mismatch (KL 0). `ik-mismatch` checks it on a checkpoint.
 ## Requirements
 
 - Linux on x86-64 with AVX2, FMA and F16C: each CPU kernel checks them where it is called.
-- An NVIDIA GPU of Blackwell's family (`sm_120`), and its driver: the experts' products are what its tensor cores give
-  in FP4 and FP8. Ampere's GPUs (`sm_80` to `sm_90`), which have neither, are not taken: a build for them, `GPU=ampere`,
-  is refused. The kernels are PTX built with the crate, ISA 8.8 at most (`sm_120f`): no CUDA toolkit is needed. The GPU
+- An NVIDIA GPU of Ampere's or newer, and its driver. The build is for Blackwell's family (`sm_120`), whose tensor
+  cores multiply the experts' FP4 and FP8, or with `GPU=ampere`, the feature `ampere`, for the GPUs from `sm_80` on,
+  which give the same products, bit for bit, by whole numbers, slower (below). The kernels are PTX built with the crate,
+  ISA 8.8 at most (`sm_120f`), and 7.4 of Ampere's build: no CUDA toolkit is needed. The GPU
   holds the dense weights, 0.1 GiB, beside the driver's 0.2, and, as far as they leave room for the caches of K and V of
   8192 tokens, the attention's projections, 1.2 GiB, and the vocabulary head's 0.9: the nodes hold what it does not. 2
   GB at least, of any context: past the sequence whose caches of full attention the GPU's memory holds, the nodes hold
@@ -49,8 +50,8 @@ tools/fetch-ui.sh           # llama.cpp's chat UI, into ./ui (optional)
 ```
 
 Open http://127.0.0.1:8080 to chat. `run-inkling-rs.sh` reads `MODEL` (the checkpoint's directory), `CTX` (131072),
-`PORT`, `HOST`, `RESERVE` (40960: compaction starts at `CTX - RESERVE`, 90112 tokens), `GPU` (`blackwell`: the GPUs
-the build is for, by the GPU's compute capability where it is not set) and `MEM_MAX` (28G). It
+`PORT`, `HOST`, `RESERVE` (40960: compaction starts at `CTX - RESERVE`, 90112 tokens), `GPU` (`blackwell` or `ampere`:
+the GPUs the build is for, by the GPU's compute capability where it is not set) and `MEM_MAX` (28G). It
 samples as the checkpoint's `generation_config.json` says (temperature 1.0, no other sampler), not with the server's
 llama-server defaults. The server runs in a systemd scope of its own, with that memory limit and no swap. If memory runs
 out, the server stops, not the terminal it was started from (systemd-oomd stops a whole cgroup). `MEM_MAX=` turns the
@@ -198,6 +199,14 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   vocabulary head, which a GPU of less memory or `--qkv`, `--outputs` and `--head` ask for, their products are the
   nodes' own, and the logits have other last bits than where the GPU holds them; they are still the same on every route
   of that engine.
+- Ampere: the build of `GPU=ampere` has the same arithmetic on tensor cores that have no FP4 or FP8, by `mma`s of
+  8-bit whole numbers. An FP4 value is a whole number of halves, so one `mma` sums a block's products exactly, and the
+  scales join in 64 bits. An FP8 value is three digits of 6 bits, whose products take nine `mma`s; a tenth finds the
+  sums, a few in a thousand, of which `sm_120`'s tensor cores cut a product far below the greatest, and those are
+  summed again as they cut them. On this PC's GPU, whose driver compiles the older kernels too, each digest of
+  `ik-mismatch` is that of the other build, a token is decoded 4% slower, and a prompt of 4096 tokens read at 3420 t/s
+  where the other build reads 7920. No Ampere GPU has run it yet: there, run the tests and `ik-mismatch` first, as the
+  attention's `mma`s of FP16 are taken to round as this PC's do.
 - Decode: a token's dense products run on the tensor cores, a block of one warp for each 8 rows, which
   loads the packed codes straight into registers, two steps of 128 values on their way. The memory's bus bounds them: on
   this PC, 8608 rows of 2304 take 40 us where the matrix as it is took 51, and 2304 of 3072 15 where it took 20. Of up
