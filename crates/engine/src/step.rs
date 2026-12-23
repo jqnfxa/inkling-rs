@@ -1525,7 +1525,10 @@ fn mix(
     queries: usize,
     (tokens, inverses): (usize, bool),
 ) -> Done {
-    let (g, n) = (Grid::of([1, queries, tokens], [576, 1, 1]), n / 4);
+    if n > 2304 {
+        return Err(format!("a mix of {n} channels, of 2304 at most").into());
+    }
+    let (g, n) = (Grid::of([1, queries, tokens], [16, 18, 1]), n / 4);
     let v = &k.vector;
     match (s, inverses) {
         (1, false) => v.mix::<1, 0>(g, stack, q, out, inv, n, tokens, queries, eps)?,
@@ -2452,25 +2455,25 @@ impl Memory {
                 let vc = vc.borrow();
                 let vc = vc.part(at)?;
                 let (newest, count) = tiles(first(pos), t, cap, window);
-                let g = Grid::of([2, KV_HEADS, HEAD / 16], [4, 4, 2]);
+                let [g, last] = [11, 8].map(|warps| Grid::of([KV_HEADS, HEAD / 16, 1], [4, 8, warps]));
                 let [nodes, rows, blocks, more] = host.map_or([0; 4], |h| h.found(first(pos)));
                 let a = [t, first(pos), cap, newest, count, nodes, rows, blocks, more, all / 4].map(|x| x as u32);
                 let (c, v) = (&k.attention, &vc);
                 Ok(match (one, (3 * t).div_ceil(8)) {
-                    (true, _) => c.chain::<1, 3>(
+                    (true, _) => c.chain::<3, 3, 3, 11>(
                         g, v, &s, &held, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9],
                         gates,
                     ),
-                    (_, 1) => c.chain::<1, 24>(
+                    (_, 1) => c.chain::<8, 24, 2, 11>(
                         g, v, &s, &held, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9],
                         gates,
                     ),
-                    (_, 2) => c.chain::<2, 24>(
+                    (_, 2) => c.chain::<16, 24, 1, 11>(
                         g, v, &s, &held, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9],
                         gates,
                     ),
-                    _ => c.chain::<3, 24>(
-                        g, v, &s, &held, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9],
+                    _ => c.chain::<24, 24, 1, 8>(
+                        last, v, &s, &held, &qp, &mut att, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9],
                         gates,
                     ),
                 }?)
@@ -2727,7 +2730,7 @@ impl Memory {
                 let ((mut wts, mut slots), (l, (mut xh, mut ih, mut wh), c)) =
                     (outs, (&w.layers[ip], host, cached[ip].borrow()));
                 let (norm, bias, table) = (&l.ffn_norm, &l.router_bias, &c.table);
-                let (g, quads, steps) = (Grid::of([1, t, 1], [128, 1, 1]), n / 4, n / 64);
+                let steps = n / 64;
                 let lays = match (alone, t) {
                     (true, 1) => {
                         gemv_normed(k, &l.router, &x, norm, &mut logits, eps, Tokens::of(t, n, e))?;
@@ -2738,13 +2741,14 @@ impl Memory {
                     _ => {
                         k.products.norm(norms(t), &x, norm, &mut xn, (n / 4) as u32, t, eps)?;
                         product(k, &l.router, &xn, &mut logits, t)?;
-                        u32::from(alone)
+                        usize::from(alone)
                     }
                 };
                 let (ids, wts, xn) = (&mut ids, &mut wts, &mut xn);
+                let g = Grid::of([1, t, 1], [(4 * steps).next_multiple_of(32).max(128), 1 + lays, 1]);
                 k.experts.route(
                     g, &logits, bias, table, &x, norm, ids, wts, &mut slots, xn, &mut xh, &mut qc, &mut qs, &mut qg,
-                    &mut ih, &mut wh, t, quads, steps, scale, eps, lays,
+                    &mut ih, &mut wh, t, steps, scale, eps,
                 )?;
                 Ok(())
             },
@@ -3235,7 +3239,7 @@ impl Memory {
                 let quads = n / 4;
                 match alone {
                     true => {
-                        let grid = Grid::of([n / 8, 1, each], [4, 8, 1]);
+                        let grid = Grid::of([(n / 8).div_ceil(4), t.div_ceil(8), each], [4, 8, 4]);
                         k.vector.control::<8, 1>(grid, &cur, &msg, &gates, &fg, &mut out, quads, t, apart)?;
                     }
                     false => {

@@ -7,22 +7,64 @@
 pub mod kernels {
     /// The sum of `v` over the 32 lanes of the warp, into each lane's `v`.
     fn warp_sum(v: f32) {
-        let w: f32;
-        for half in [16u32, 8, 4, 2, 1] {
-            shfl.sync.bfly.b32(w, v, half, 31, 0xffffffff);
-            add.rn.f32(v, v, w);
+        for step in 0..5 {
+            warp_half::<{ 16 >> step }>(v);
         }
+    }
+
+    /// The sum of `v` and the `v` of the lane whose number differs in the bit `HALF`, into each lane's `v`.
+    fn warp_half<const HALF: usize>(v: f32) {
+        let w: f32;
+        shfl.sync.bfly.b32(w, v, HALF as u32, 31, 0xffffffff);
+        add.rn.f32(v, v, w);
+    }
+
+    /// The f32 nearest `1 / x`, into `y`, of `x` of 2^-100 to 2^100. This and [`root`] and [`quotient`] are the ways
+    /// that `ptxas` takes of `rcp.rn`, `sqrt.rn` and `div.rn` for such numbers, of each GPU, but for the jump that
+    /// tells others apart, over which it moves nothing: with none, several run side by side.
+    fn inverse(y: f32, x: f32) {
+        let (r, less): (f32, f32);
+        neg.f32(less, x);
+        rcp.approx.f32(y, x);
+        fma.rn.f32(r, less, y, 1.0);
+        fma.rn.f32(y, y, r, y);
+    }
+
+    /// The f32 nearest the root of `x`, into `y`, of `x` of 2^-100 to 2^100.
+    fn root(y: f32, x: f32) {
+        let (r, less, half): (f32, f32, f32);
+        rsqrt.approx.f32(half, x);
+        mul.rn.f32(y, x, half);
+        mul.rn.f32(half, half, 0.5);
+        neg.f32(less, y);
+        fma.rn.f32(r, less, y, x);
+        fma.rn.f32(y, r, half, y);
+    }
+
+    /// The f32 nearest `v / d`, into `q`, of `one` [`inverse`]'s of `d`, of 2^-100 to 2^100, and of `v` 0 or as far
+    /// from the ends of an f32's range as `d` is from 1.
+    fn quotient(q: f32, v: f32, d: f32, one: f32) {
+        let (r, less): (f32, f32);
+        neg.f32(less, d);
+        mul.rn.f32(q, v, one);
+        fma.rn.f32(r, less, q, v);
+        fma.rn.f32(q, one, r, q);
     }
 
     /// `out`, the mix of the `S` states of `stack` by query `ctaid.y` of `q`, for token `ctaid.z` of `tokens`: state
     /// `j` of the token is row `j * tokens + ctaid.z` of `stack`, the query's output row `ctaid.y * tokens + ctaid.z`
-    /// of `out`, of `quads` runs of 4 floats each; and with `INV`, the inverse of that row's rms, `1 / sqrt(mean(out²)
-    /// + eps)`, at the same row of `inv`, for [`gates`], which a token's mixes, of no use to it, took 0.4% of its
-    /// decoding to write. A thread takes runs `tid.x` and every `ntid.x` after, of a block of whole warps, 576 threads
-    /// at most, so that a block of 576 reads a row of 2304 floats in one round. It keeps the states' runs of its first
-    /// round in registers, from the sums to the mix, and reads those of others again: of a prompt of 8192 tokens, where
-    /// blocks of 512 kept those of two rounds, the mixes took 62 ms, and take 54, as `mix::<4, 1>` keeps 56 registers,
-    /// not 72, and two blocks fit an SM.
+    /// of `out`, of `quads` runs of 4 floats each, 576 at most; and with `INV`, the inverse of that row's rms, `1 /
+    /// sqrt(mean(out²) + eps)`, at the same row of `inv`, for [`gates`], which a token's mixes, of no use to it, took
+    /// 0.4% of its decoding to write.
+    ///
+    /// A sum of a row, of the squares of a state or of its products with the query, is of 18 parts, one after another,
+    /// of 32 runs each, whose sums it adds by halves, run `r` and `r + 16` to run 0 and 1. A block is `[16][18]`:
+    /// thread `(x, y)` takes runs `x` and `x + 16` of part `y`, so that a warp has two parts, and adds up its two at
+    /// once. After it a lane keeps the half of the sums that a bit of `x` says and gives the lane across the bit the
+    /// others, till it has one: of the squares of state `j` lane `x` of the bits of `j`, and of its products 8 after.
+    /// The first warp adds up the parts and works out the states' weights, which the block takes from shared memory.
+    /// Where 576 threads each took a run and traded each sum with each lane, and each of 18 warps worked out the
+    /// weights, a mix of 3 states took 2.8 us, and takes 1.9, and of 5 states 3.8, for 2.2.
     #[instances((1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 1))]
     pub extern "ptx-kernel" fn mix<const S: usize, const INV: usize>(
         stack: *const f32,
@@ -34,13 +76,13 @@ pub mod kernels {
         queries: u32,
         eps: f32,
     ) {
-        let sums: shared<[f32; 6912]>;
-        let (t, s, i, e, token, query, row, base, mine): (u32, u32, u32, u32, u32, u32, u32, u32, u32);
-        let v: f32;
-        let (at, at_q): (u64, u64);
+        let sums: shared<[f32; 288]>;
+        let weights: shared<[f32; 16]>;
+        let (x, y, e, token, query, base, mine, n): (u32, u32, u32, u32, u32, u32, u32, u32);
+        let at: u64;
         let past: pred;
-        mov.u32(t, tid.x);
-        mov.u32(s, ntid.x);
+        mov.u32(x, tid.x);
+        mov.u32(y, tid.y);
         mov.u32(token, ctaid.z);
         mov.u32(query, ctaid.y);
         setp.ge.u32(past, token, tokens);
@@ -51,104 +93,119 @@ pub mod kernels {
         if past {
             ret();
         }
-        let (ss, dq, c): ([f32; S], [f32; S], [f32; S]);
-        for j in 0..S {
-            mov.f32(ss[j], 0.0);
-            mov.f32(dq[j], 0.0);
-        }
-        // The runs of the first round, which the mix takes again: those of runs below `ntid.x`.
-        let (cur, first): ([f32; 4 * S], [f32; 4 * S]);
-        let (is_first, again): (pred, pred);
-        for k in 0..4 * S {
-            mov.f32(cur[k], 0.0);
-            mov.f32(first[k], 0.0);
-        }
-        mov.u32(i, t);
-        label(sums_of);
-        setp.ge.u32(past, i, quads);
+        setp.gt.u32(past, quads, 576);
         if past {
-            bra(summed);
+            ret();
         }
-        let w: [f32; 4];
-        mad.lo.u32(e, query, quads, i);
-        mad.wide.u32(at_q, e, 16, q);
-        ld.global.nc.v4.f32((w[0], w[1], w[2], w[3]), [at_q]);
-        for j in 0..S {
-            mad.lo.u32(row, tokens, j as u32, token);
-            mad.lo.u32(e, row, quads, i);
-            mad.wide.u32(at, e, 16, stack);
-            ld.global.nc.v4.f32((cur[4 * j], cur[4 * j + 1], cur[4 * j + 2], cur[4 * j + 3]), [at]);
+        // What the launch alone says: the row's floats, their root, and the inverse of each.
+        let (nf, by_n, rooted, by_root): (f32, f32, f32, f32);
+        shl.b32(n, quads, 2);
+        cvt.rn.f32.u32(nf, n);
+        inverse(by_n, nf);
+        root(rooted, nf);
+        inverse(by_root, rooted);
+        // The thread's two runs, `run[h]`, of the states and of the query, 0 past the row's last.
+        let (run, has): ([u32; 2], [pred; 2]);
+        let (v, w): ([f32; 8 * S], [f32; 8]);
+        mad.lo.u32(run[0], y, 32, x);
+        add.u32(run[1], run[0], 16);
+        for h in 0..2 {
+            setp.lt.u32(has[h], run[h], quads);
             for u in 0..4 {
-                fma.rn.f32(ss[j], cur[4 * j + u], cur[4 * j + u], ss[j]);
-                fma.rn.f32(dq[j], cur[4 * j + u], w[u], dq[j]);
+                mov.f32(w[4 * h + u], 0.0);
+            }
+            mad.lo.u32(e, query, quads, run[h]);
+            mad.wide.u32(at, e, 16, q);
+            if has[h] {
+                ld.global.nc.v4.f32((w[4 * h], w[4 * h + 1], w[4 * h + 2], w[4 * h + 3]), [at]);
+            }
+            for j in 0..S {
+                let k = 8 * j + 4 * h;
+                for u in 0..4 {
+                    mov.f32(v[k + u], 0.0);
+                }
+                mad.lo.u32(e, tokens, j as u32, token);
+                mad.lo.u32(e, e, quads, run[h]);
+                mad.wide.u32(at, e, 16, stack);
+                if has[h] {
+                    ld.global.nc.v4.f32((v[k], v[k + 1], v[k + 2], v[k + 3]), [at]);
+                }
             }
         }
-        setp.lt.u32(is_first, i, s);
-        for k in 0..4 * S {
-            if is_first {
-                mov.f32(first[k], cur[k]);
-            }
-        }
-        add.u32(i, i, s);
-        bra(sums_of);
-        label(summed);
-        // Each thread's sums in words of its own, 576 a sum; then the first lane's of each warp, 18 at most.
-        mov.u32(base, sums);
+        // `part[j]` of the squares of state j and `part[S + j]` of its products, over the thread's runs, then the
+        // lanes'.
+        let part: [f32; 2 * S];
         for j in 0..S {
-            warp_sum(ss[j]);
-            warp_sum(dq[j]);
+            let (ss, dq): ([f32; 2], [f32; 2]);
+            for h in 0..2 {
+                mov.f32(ss[h], 0.0);
+                mov.f32(dq[h], 0.0);
+                for u in 0..4 {
+                    fma.rn.f32(ss[h], v[8 * j + 4 * h + u], v[8 * j + 4 * h + u], ss[h]);
+                    fma.rn.f32(dq[h], v[8 * j + 4 * h + u], w[4 * h + u], dq[h]);
+                }
+            }
+            add.rn.f32(part[j], ss[0], ss[1]);
+            add.rn.f32(part[S + j], dq[0], dq[1]);
         }
-        setp.ge.u32(past, t, 576);
+        for step in 0..4 {
+            let (left, half) = ((2 * S + (1 << step) - 1) >> step, 8 >> step);
+            let to = (left + 1) / 2;
+            let (bit, high): (u32, pred);
+            and.b32(bit, x, half as u32);
+            setp.ne.u32(high, bit, 0);
+            for j in 0..to {
+                let up = j + to * (1 - (j + to) / left);
+                let (keep, give, got): (f32, f32, f32);
+                selp.f32(keep, part[up], part[j], high);
+                selp.f32(give, part[j], part[up], high);
+                shfl.sync.bfly.b32(got, give, half as u32, 31, 0xffffffff);
+                add.rn.f32(part[j], keep, got);
+            }
+        }
+        mov.u32(base, sums);
+        setp.ge.u32(past, x, 16);
         if past {
             bra(stored);
         }
-        mad.lo.u32(mine, t, 4, base);
-        for j in 0..S {
-            st.shared.f32([mine + 4608 * j], ss[j]);
-            st.shared.f32([mine + 4608 * j + 2304], dq[j]);
+        setp.ge.u32(past, y, 18);
+        if past {
+            bra(stored);
         }
+        mad.lo.u32(mine, y, 64, base);
+        mad.lo.u32(mine, x, 4, mine);
+        st.shared.f32([mine], part[0]);
         label(stored);
         bar.sync(0);
-        // Lane `l` of each warp adds up sum `l`, of the 2 S, in order: `x . x` of state `j` at `2 j` and `x . q` at
-        // `2 j + 1`; and lane `j` the weight of state `j`, each step as one thread did all: the score `(x . q) rs /
-        // sqrt(n)`, `rs` the inverse of the state's rms, then the softmax of the scores, times `rs`. A lane past the
-        // sums adds none, and one past the states works out the last's.
-        let (lane, l, from, src, n): (u32, u32, u32, u32, u32);
-        let (tot, mine_ss, mine_dq, nf, root): (f32, f32, f32, f32, f32);
-        let (rs, cj, best, sum, ej): (f32, f32, f32, f32, f32);
+        // The first warp: lane `x`'s sum of the parts', in order; and of the lane of state `j`, its weight: the score
+        // `(x . q) rs / sqrt(n)`, `rs` the inverse of the state's rms, then the softmax of the scores, times `rs`.
+        let (tot, prod, rs, cj, best, sum, ej): (f32, f32, f32, f32, f32, f32, f32);
         let got: [f32; S];
-        and.b32(lane, t, 31);
-        mov.f32(tot, 0.0);
-        setp.ge.u32(past, lane, 2 * S as u32);
+        let to1 = (S + 1) / 2;
+        let to2 = (to1 + 1) / 2;
+        setp.ge.u32(past, y, 2);
+        vote.sync.ballot.b32(e, past, 0xffffffff);
+        setp.ne.u32(past, e, 0);
         if past {
-            bra(added);
+            bra(weighed);
         }
-        mad.lo.u32(from, lane, 2304, base);
+        mov.f32(tot, 0.0);
+        and.b32(e, x, 15);
+        mad.lo.u32(e, e, 4, base);
         for k in 0..18 {
-            let has: pred;
-            setp.lt.u32(has, 32 * k as u32, s);
-            if has {
-                ld.shared.f32(v, [from + 128 * k]);
-                add.rn.f32(tot, tot, v);
-            }
+            ld.shared.f32(cj, [e + 64 * k]);
+            add.rn.f32(tot, tot, cj);
         }
-        label(added);
-        min.u32(l, lane, S as u32 - 1);
-        shl.b32(src, l, 1);
-        shfl.sync.idx.b32(mine_ss, tot, src, 31, 0xffffffff);
-        add.u32(src, src, 1);
-        shfl.sync.idx.b32(mine_dq, tot, src, 31, 0xffffffff);
-        shl.b32(n, quads, 2);
-        cvt.rn.f32.u32(nf, n);
-        sqrt.rn.f32(root, nf);
-        div.rn.f32(rs, mine_ss, nf);
-        add.rn.f32(rs, rs, 1e-6);
-        sqrt.rn.f32(rs, rs);
-        rcp.rn.f32(rs, rs);
-        mul.rn.f32(cj, mine_dq, rs);
-        div.rn.f32(cj, cj, root);
+        shfl.sync.bfly.b32(prod, tot, 8, 31, 0xffffffff);
+        quotient(ej, tot, nf, by_n);
+        add.rn.f32(ej, ej, 1e-6);
+        root(tot, ej);
+        inverse(rs, tot);
+        mul.rn.f32(ej, prod, rs);
+        quotient(cj, ej, rooted, by_root);
         for j in 0..S {
-            shfl.sync.idx.b32(got[j], cj, j as u32, 31, 0xffffffff);
+            let (j1, j2) = (j % to1, j % to1 % to2);
+            shfl.sync.idx.b32(got[j], cj, (j / to1 * 4 + j1 / to2 * 2 + j2) as u32, 31, 0xffffffff);
         }
         mov.f32(best, got[0]);
         for j in 1..S {
@@ -158,105 +215,134 @@ pub mod kernels {
         mul.rn.f32(ej, ej, 1.442_695);
         ex2.approx.f32(ej, ej);
         for j in 0..S {
-            shfl.sync.idx.b32(got[j], ej, j as u32, 31, 0xffffffff);
+            let (j1, j2) = (j % to1, j % to1 % to2);
+            shfl.sync.idx.b32(got[j], ej, (j / to1 * 4 + j1 / to2 * 2 + j2) as u32, 31, 0xffffffff);
         }
         mov.f32(sum, 0.0);
         for j in 0..S {
             add.rn.f32(sum, sum, got[j]);
         }
-        div.rn.f32(cj, ej, sum);
+        // A weight so small that `quotient` may not have its last bits, by `div.rn`.
+        let least: pred;
+        inverse(best, sum);
+        quotient(cj, ej, sum, best);
+        setp.lt.f32(least, ej, 7.888_609e-31);
+        if least {
+            div.rn.f32(cj, ej, sum);
+        }
         mul.rn.f32(cj, cj, rs);
-        for j in 0..S {
-            shfl.sync.idx.b32(c[j], cj, j as u32, 31, 0xffffffff);
-        }
-        let yy: f32;
-        mov.f32(yy, 0.0);
-        mov.u32(i, t);
-        label(mixed);
-        setp.ge.u32(past, i, quads);
+        setp.ge.u32(past, y, 1);
         if past {
-            bra(done);
+            bra(weighed);
         }
-        setp.lt.u32(is_first, i, s);
-        setp.ge.u32(again, i, s);
-        for k in 0..4 * S {
-            if is_first {
-                mov.f32(cur[k], first[k]);
-            }
+        setp.ge.u32(past, x, 16);
+        if past {
+            bra(weighed);
         }
-        let y: [f32; 4];
-        for u in 0..4 {
-            mov.f32(y[u], 0.0);
-        }
+        mov.u32(mine, weights);
+        mad.lo.u32(mine, x, 4, mine);
+        st.shared.f32([mine], cj);
+        label(weighed);
+        bar.sync(0);
+        let c: [f32; S];
+        mov.u32(mine, weights);
         for j in 0..S {
-            mad.lo.u32(row, tokens, j as u32, token);
-            mad.lo.u32(e, row, quads, i);
-            mad.wide.u32(at, e, 16, stack);
-            if again {
-                ld.global.nc.v4.f32((cur[4 * j], cur[4 * j + 1], cur[4 * j + 2], cur[4 * j + 3]), [at]);
-            }
-            for u in 0..4 {
-                fma.rn.f32(y[u], c[j], cur[4 * j + u], y[u]);
+            let (j1, j2) = (j % to1, j % to1 % to2);
+            ld.shared.f32(c[j], [mine + (4 * (j / to1 * 4 + j1 / to2 * 2 + j2)) as u32]);
+        }
+        let mixed: [f32; 8];
+        for u in 0..8 {
+            mov.f32(mixed[u], 0.0);
+            for j in 0..S {
+                fma.rn.f32(mixed[u], c[j], v[8 * j + u], mixed[u]);
             }
         }
-        mad.lo.u32(row, query, tokens, token);
-        mad.lo.u32(e, row, quads, i);
-        mad.wide.u32(at, e, 16, out);
-        st.global.v4.f32([at], (y[0], y[1], y[2], y[3]));
+        // The squares of the thread's runs, for the row's inverse.
+        let yy: [f32; 2];
         if INV == 1 {
-            for u in 0..4 {
-                fma.rn.f32(yy, y[u], y[u], yy);
+            for h in 0..2 {
+                mov.f32(yy[h], 0.0);
+                for u in 0..4 {
+                    fma.rn.f32(yy[h], mixed[4 * h + u], mixed[4 * h + u], yy[h]);
+                }
             }
+            add.rn.f32(yy[0], yy[0], yy[1]);
         }
-        add.u32(i, i, s);
-        bra(mixed);
-        label(done);
-        // The row's squares: each thread's warp's sum in a word of its own, once all have read the sums; the first
-        // warp's lanes add up those of the 18 warps, a lane each, and the first writes their inverse. What the loop
-        // does not take is worked out again after it, so that only the squares live through it with what it takes:
-        // `mix::<S, 1>` keeps the registers of `mix::<S>`, or one more, where a form that kept them through it, of
-        // blocks of 512 that kept two rounds' runs, kept 61 for 56 of 3 states and 90 for 80 of 5.
-        if INV == 0 {
-            ret();
-        }
-        warp_sum(yy);
-        mov.u32(t, tid.x);
-        mov.u32(base, sums);
-        bar.sync(0);
-        setp.ge.u32(past, t, 576);
+        // The two runs, a row's threads apart in the part's 32.
+        let (col, wide): (u32, u32);
+        mov.u32(col, x);
+        mov.u32(wide, ntid.x);
+        label(each_run);
+        setp.gt.u32(past, col, 31);
         if past {
-            bra(squares_stored);
+            bra(written);
         }
-        mad.lo.u32(mine, t, 4, base);
-        st.shared.f32([mine], yy);
-        label(squares_stored);
-        bar.sync(0);
-        setp.ge.u32(past, t, 32);
+        mad.lo.u32(base, y, 32, col);
+        setp.ge.u32(past, base, quads);
         if past {
-            ret();
+            bra(written);
         }
-        let has: pred;
-        mov.f32(yy, 0.0);
-        shl.b32(e, t, 5);
-        setp.lt.u32(has, e, s);
-        mad.lo.u32(mine, t, 128, base);
-        if has {
-            ld.shared.f32(yy, [mine]);
+        mad.lo.u32(e, query, tokens, token);
+        mad.lo.u32(e, e, quads, base);
+        mad.wide.u32(at, e, 16, out);
+        st.global.v4.f32([at], (mixed[0], mixed[1], mixed[2], mixed[3]));
+        for u in 0..4 {
+            mov.f32(mixed[u], mixed[u + 4]);
         }
-        warp_sum(yy);
-        setp.ge.u32(past, t, 1);
-        if past {
-            ret();
+        add.u32(col, col, wide);
+        bra(each_run);
+        label(written);
+        // The row's squares summed as the states' are: a part's in the first of its threads, then the 18 by halves,
+        // those past them 0, as of 32.
+        if INV == 1 {
+            for step in 0..4 {
+                warp_half::<{ 8 >> step }>(yy[0]);
+            }
+            mov.u32(base, sums);
+            setp.ge.u32(past, x, 1);
+            if past {
+                bra(squares_stored);
+            }
+            setp.ge.u32(past, y, 18);
+            if past {
+                bra(squares_stored);
+            }
+            mad.lo.u32(mine, y, 4, base);
+            st.shared.f32([mine], yy[0]);
+            label(squares_stored);
+            bar.sync(0);
+            setp.ge.u32(past, y, 2);
+            vote.sync.ballot.b32(e, past, 0xffffffff);
+            setp.ne.u32(past, e, 0);
+            if past {
+                bra(done);
+            }
+            let of_part: pred;
+            mov.f32(yy[0], 0.0);
+            mad.lo.u32(e, y, 16, x);
+            setp.lt.u32(of_part, e, 18);
+            mad.lo.u32(mine, e, 4, base);
+            if of_part {
+                ld.shared.f32(yy[0], [mine]);
+            }
+            warp_sum(yy[0]);
+            setp.ge.u32(past, y, 1);
+            if past {
+                ret();
+            }
+            setp.ge.u32(past, x, 1);
+            if past {
+                ret();
+            }
+            quotient(yy[1], yy[0], nf, by_n);
+            add.rn.f32(yy[1], yy[1], eps);
+            root(yy[0], yy[1]);
+            inverse(yy[1], yy[0]);
+            mad.lo.u32(e, query, tokens, token);
+            mad.wide.u32(at, e, 4, inv);
+            st.global.f32([at], yy[1]);
+            label(done);
         }
-        shl.b32(n, quads, 2);
-        cvt.rn.f32.u32(nf, n);
-        div.rn.f32(yy, yy, nf);
-        add.rn.f32(yy, yy, eps);
-        sqrt.rn.f32(yy, yy);
-        rcp.rn.f32(yy, yy);
-        mad.lo.u32(row, query, tokens, token);
-        mad.wide.u32(at, row, 4, inv);
-        st.global.f32([at], yy);
     }
 
     /// Of [`gates`], the products of `runs` runs of each row of `w`, those `col` on, and of each token's of `x`, each
@@ -854,34 +940,50 @@ pub mod kernels {
         or.pred(named, named, hit);
     }
 
-    /// `tanh(v)`, into `v`: `(1 - e) / (1 + e)` of `e = exp(-2 |v|)`, with the sign of `v`.
+    /// `tanh(v)`, into `v`: `(1 - e) / (1 + e)` of `e = exp(-2 |v|)`, with the sign of `v`. The quotient is `div.rn`'s,
+    /// which jumps, so that no two run side by side: of the inverse nearly and two corrections of it, each exact but
+    /// for its last rounding, it has the same bits of each of the 1 065 353 217 floats `e` of 0 to 1.
     fn tanh(v: f32) {
-        let (a, e, d): (f32, f32, f32);
+        let (a, e, d, y, r, less): (f32, f32, f32, f32, f32, f32);
         abs.f32(a, v);
         mul.rn.f32(a, a, -2.885_39);
         ex2.approx.f32(e, a);
         mov.f32(d, 1.0);
         sub.rn.f32(d, d, e);
         add.rn.f32(e, e, 1.0);
-        div.rn.f32(d, d, e);
-        copysign.f32(v, v, d);
+        rcp.approx.f32(y, e);
+        neg.f32(less, e);
+        mul.rn.f32(a, d, y);
+        for _ in 0..2 {
+            fma.rn.f32(r, less, a, d);
+            fma.rn.f32(a, r, y, a);
+        }
+        copysign.f32(v, v, a);
     }
 
     /// Controllers `k = ctaid.z`, as many as the grid is deep, of each of `tokens`: `out = cur - tanh(f) cur + tanh(m)
     /// msg` of each of the `n = 4 quads` channels, where `f` and `m` are the channel's rows of the controller's `fg`,
     /// BF16 `[2][n][64]`, forget's then gain's, times the token's 64 gates, as BF16, on the tensor cores. A gate is the
-    /// sum of the `C` of `gates` in order, `[k][C][tokens][64]`: one of [`gates`], 8 of [`gates_alone`]. `msg` and `out`
-    /// are `[k][tokens][n]`, and a controller's rows of `cur` are `apart` rows on from the one before's, 0 where all have
-    /// the same. A block is a warp, `[4][8]`, lane `q + 4 g` of `tid.x = q` and `tid.y = g`, whose 16 tokens, `16 ctaid.y`
-    /// on, are the rows of `mma`'s tiles, and whose `N` tiles of 8 channels each, the columns, are tiles `ctaid.x` and
-    /// each a grid's width of them after: of each, `mma`'s products of forget's and of gain's rows, then the controller
-    /// of each of its lane's pairs of a token and 2 channels. The products take the 64 gates in an order of their own,
-    /// alike of the gates and of the rows: of lane `q + 4 g`, gates `16 q` to `16 q + 15` in turn, 4 of each of the 4
-    /// runs of 16, so that it reads 16 of a token's gates and 8 words of a row at once. A tile's loads wait for those
-    /// of the tile before, so that tokens each alone, whose tiles fill no GPU, have a block each. Of 2048 tokens, where
-    /// `gemm` made the sums of a controller's rows, `[tokens][2][n]`, in 39 us, and this kernel read them, in 83 us, it
-    /// takes 72 us: the tiles' controllers in turn keep 88 registers, where all after the products kept 98, and 20
-    /// warps of an SM, where 16 took 95 us.
+    /// sum of the `C` of `gates` in order, `[k][C][tokens][64]`: one of [`gates`], 8 of [`gates_alone`]. `msg` and
+    /// `out` are `[k][tokens][n]`, and a controller's rows of `cur` are `apart` rows on from the one before's, 0 where
+    /// all have the same.
+    ///
+    /// A block is `[4][8][W]`, `W` warps, of 16 tokens of `C = 1`, from `16 ctaid.y` on, and 8 of `C = 8`, from `8
+    /// ctaid.y`, the rows of `mma`'s tiles. Warp `w`, of lanes `q + 4 g`, has `N` tiles of 8 channels each, the
+    /// columns, tile `W ctaid.x + w` and each a grid's warps along x after: of each, `mma`'s products of forget's and
+    /// of gain's rows, then the controller of each of its lane's pairs of a token and 2 channels. The products take the
+    /// 64 gates in an order of their own, alike of the gates and of the rows: of lane `q + 4 g`, gates `16 q` to `16 q
+    /// + 15` in turn, 4 of each of the 4 runs of 16, so that it reads 16 of a token's gates and 8 words of a row at
+    /// once.
+    ///
+    /// Of `C = 1` a block is one warp. A tile's loads wait for those of the tile before. Of 2048 tokens, where `gemm`
+    /// made the sums of a controller's rows, `[tokens][2][n]`, in 39 us, and this kernel read them, in 83 us, it takes
+    /// 72 us: the tiles' controllers in turn keep 88 registers, where all after the products kept 98, and 20 warps of
+    /// an SM, where 16 took 95 us.
+    ///
+    /// Of `C = 8`, tokens each alone, whose tiles fill no GPU, a warp has a tile, and a block is 4 warps, no fewer:
+    /// each sums a quarter of the gates of its 8 tokens, and all read the sums from shared memory. Where each warp
+    /// summed all of them for itself, 1 controller of a token took 3.5 us, for 1.5, and 3 took 4.2, for 2.1.
     #[instances((1, 8), (8, 1))]
     #[allow(clippy::too_many_arguments)]
     pub extern "ptx-kernel" fn control<const C: usize, const N: usize>(
@@ -901,8 +1003,14 @@ pub mod kernels {
         shl.b32(n, quads, 2);
         mov.u32(q, tid.x);
         mov.u32(g, tid.y);
+        // The warp's first tile, and the warps along x, which take a tile each in turn.
+        let (z, warps): (u32, u32);
+        mov.u32(z, tid.z);
+        mov.u32(warps, ntid.z);
         mov.u32(bx, ctaid.x);
+        mad.lo.u32(bx, bx, warps, z);
         mov.u32(nbx, nctaid.x);
+        mul.lo.u32(nbx, nbx, warps);
         // The controller; the first of its tokens in `cur`, and in all else; and the rows of `fg` before its own.
         let (k, kx, kt, kf): (u32, u32, u32, u32);
         mov.u32(k, ctaid.z);
@@ -916,7 +1024,9 @@ pub mod kernels {
         mov.u32(rows[0], ctaid.y);
         mov.u32(size, ntid.y);
         mul.lo.u32(rows[0], rows[0], size);
-        shl.b32(rows[0], rows[0], 1);
+        if C == 1 {
+            shl.b32(rows[0], rows[0], 1);
+        }
         add.u32(rows[0], rows[0], g);
         add.u32(rows[1], rows[0], size);
         for w in 0..2 {
@@ -925,30 +1035,79 @@ pub mod kernels {
         // The gates, the first operands: of run `ks`, `a[4 ks + w]` of row g + 8w, gates `16 q + 4 ks` and one after,
         // and `a[4 ks + 2 + w]` the two after them; none of a token past the batch.
         let a: [bf16x2; 16];
-        for w in 0..2 {
-            let v: [f32; 16 * C];
-            for i in 0..16 * C {
-                mov.f32(v[i], 0.0);
-            }
-            for p in 0..C {
+        for i in 0..16 {
+            mov.b32(a[i], 0);
+        }
+        if C == 1 {
+            for w in 0..2 {
+                let v: [f32; 16];
                 for s in 0..4 {
-                    let i = 16 * p + 4 * s;
-                    mad.lo.u32(e, k, C as u32, p as u32);
-                    mad.lo.u32(e, e, tokens, rows[w]);
+                    for i in 0..4 {
+                        mov.f32(v[4 * s + i], 0.0);
+                    }
+                    mad.lo.u32(e, k, tokens, rows[w]);
                     mad.lo.u32(e, e, 16, s as u32);
                     mad.lo.u32(e, q, 4, e);
                     mad.wide.u32(at, e, 16, gates);
                     if inside[w] {
-                        ld.global.nc.v4.f32((v[i], v[i + 1], v[i + 2], v[i + 3]), [at]);
+                        ld.global.nc.v4.f32((v[4 * s], v[4 * s + 1], v[4 * s + 2], v[4 * s + 3]), [at]);
                     }
                 }
+                for ks in 0..4 {
+                    cvt.rn.bf16x2.f32(a[4 * ks + w], v[4 * ks + 1], v[4 * ks]);
+                    cvt.rn.bf16x2.f32(a[4 * ks + 2 + w], v[4 * ks + 3], v[4 * ks + 2]);
+                }
             }
-            for i in 16..16 * C {
-                add.rn.f32(v[i % 16], v[i % 16], v[i]);
+        } else {
+            // Lane `q + 4 g` of warp z of the block's 4 has gates `16 z + 4 q` to 3 past, of token g: their sums, which
+            // it rounds and gives the block.
+            let whole: shared<[u32; 256], 16>;
+            let (v, base): ([f32; 4 * C], u32);
+            let two: [bf16x2; 2];
+            for p in 0..C {
+                let i = 4 * p;
+                for r in 0..4 {
+                    mov.f32(v[i + r], 0.0);
+                }
+                mad.lo.u32(e, k, C as u32, p as u32);
+                mad.lo.u32(e, e, tokens, rows[0]);
+                mad.lo.u32(e, e, 4, z);
+                mad.lo.u32(e, e, 4, q);
+                mad.wide.u32(at, e, 16, gates);
+                if inside[0] {
+                    ld.global.nc.v4.f32((v[i], v[i + 1], v[i + 2], v[i + 3]), [at]);
+                }
             }
-            for ks in 0..4 {
-                cvt.rn.bf16x2.f32(a[4 * ks + w], v[4 * ks + 1], v[4 * ks]);
-                cvt.rn.bf16x2.f32(a[4 * ks + 2 + w], v[4 * ks + 3], v[4 * ks + 2]);
+            for i in 4..4 * C {
+                add.rn.f32(v[i % 4], v[i % 4], v[i]);
+            }
+            cvt.rn.bf16x2.f32(two[0], v[1], v[0]);
+            cvt.rn.bf16x2.f32(two[1], v[3], v[2]);
+            setp.ge.u32(past, q, 4);
+            if past {
+                bra(given);
+            }
+            setp.ge.u32(past, g, 8);
+            if past {
+                bra(given);
+            }
+            setp.ge.u32(past, z, 4);
+            if past {
+                bra(given);
+            }
+            mov.u32(base, whole);
+            mad.lo.u32(base, g, 128, base);
+            mad.lo.u32(base, z, 32, base);
+            mad.lo.u32(base, q, 8, base);
+            st.shared.v2.b32([base], (two[0], two[1]));
+            label(given);
+            bar.sync(0);
+            mov.u32(base, whole);
+            mad.lo.u32(base, g, 128, base);
+            mad.lo.u32(base, q, 32, base);
+            for ks in 0..2 {
+                let i = 8 * ks;
+                ld.shared.v4.b32((a[i], a[i + 2], a[i + 4], a[i + 6]), [base + 16 * ks as u32]);
             }
         }
         // Of each tile in turn, its products, then the controller of each of the lane's pairs of a token and 2
@@ -957,6 +1116,9 @@ pub mod kernels {
         // tiles after it start before its products: of the rows of `fg`, none past the channels, and of `cur` and
         // `msg`, none past the controller's `tokens * pairs` pairs.
         let (ys, total, col, first, wx): ([f32; 4 * N], u32, u32, u32, u32);
+        for i in 0..4 * N {
+            mov.f32(ys[i], 0.0);
+        }
         let total_x: u32;
         add.u32(total, kt, tokens);
         mul.lo.u32(total, total, pairs);
@@ -1000,7 +1162,7 @@ pub mod kernels {
                 mov.f32(v[i], 0.0);
             }
             mad.lo.u32(col, wx, nt as u32, first);
-            for w in 0..2 {
+            for w in 0..2 - C / 8 {
                 let (ac, am): (u64, u64);
                 let has: pred;
                 add.u32(e, kx, rows[w]);
@@ -1043,7 +1205,7 @@ pub mod kernels {
                     (gn[0], gn[1], gn[2], gn[3]),
                 );
             }
-            for i in 0..4 {
+            for i in 0..4 - C / 8 * 2 {
                 let y: f32;
                 tanh(f[i]);
                 tanh(gn[i]);
@@ -1062,7 +1224,7 @@ pub mod kernels {
         mov.u32(tok, rows[0]);
         mov.u32(nr, 0);
         label(each_row);
-        setp.ge.u32(past, nr, 2);
+        setp.ge.u32(past, nr, 2 - C as u32 / 8);
         if past {
             bra(stored);
         }
@@ -1141,7 +1303,7 @@ pub mod kernels {
         }
         let (y, v, old, z): (f32, f32, f32, f32);
         let (h, wt, taps): ([f32; 3], [f32; 4], [f32; 4]);
-        let at: u64;
+        let (at, at_x): (u64, u64);
         mad.wide.u32(at, i, 4, a);
         ld.global.nc.f32(v, [at]);
         for j in 0..4 {
@@ -1151,16 +1313,16 @@ pub mod kernels {
         ld.global.nc.v4.f32((wt[0], wt[1], wt[2], wt[3]), [at]);
         mad.wide.u32(at, i, 16, ring);
         ld.global.v4.f32((h[0], h[1], h[2], z), [at]);
+        mad.wide.u32(at_x, i, 4, x);
+        ld.global.f32(old, [at_x]);
         conv(y, v, h, wt, taps, scale);
         st.global.v4.f32([at], (h[1], h[2], v, z));
-        mad.wide.u32(at, i, 4, x);
-        ld.global.f32(old, [at]);
         let keep: pred;
         setp.ne.u32(keep, add, 0);
         if keep {
             add.rn.f32(y, y, old);
         }
-        st.global.f32([at], y);
+        st.global.f32([at_x], y);
     }
 
     /// The attention's inputs of `tokens` tokens each alone, a launch of a grid `[4][24][tokens]` of blocks of 128,
@@ -2136,6 +2298,75 @@ mod tests {
         }
     }
 
+    /// `mix` of 1 to 6 states, of 1 and 3 tokens and 1 and 4 queries, of rows of 2304 floats, the most, and of 200 and
+    /// 64, whose runs fill no part of 32: each state's row weighed by the softmax of its product with the query over
+    /// its rms and the root of the floats, over its rms, and the inverse of the mix's rms, near those of f64; and each
+    /// token's the same bits as of it alone. It runs where a GPU is.
+    #[test]
+    fn mix_weighs_the_states_by_the_query() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: the kernels are not run");
+            return;
+        };
+        let k = Kernels::load(&cuda).unwrap();
+        let eps = 1e-6f32;
+        for (n, tokens, queries, states) in [2304usize, 200, 64]
+            .into_iter()
+            .flat_map(|n| (1..=6).map(move |s| (n, 1 + s % 2 * 2, 1 + s / 2 % 2 * 3, s)))
+        {
+            let stack: Vec<f32> = (0..states * tokens * n).map(|i| value(i * 5 + i / 83, 3.0) + 0.25).collect();
+            let q: Vec<f32> = (0..queries * n).map(|i| value(i * 11 + i / 71 + 5, 0.75)).collect();
+            let qb = cuda.upload(&q).unwrap();
+            let run = |stack: &[f32], tokens: usize, inverses: bool| {
+                let stack = cuda.upload(stack).unwrap();
+                let mut out = cuda.upload(&vec![f32::NAN; queries * tokens * n]).unwrap();
+                let mut inv = cuda.upload(&vec![f32::NAN; queries * tokens]).unwrap();
+                let grid = Grid::of([1, queries, tokens], [16, 18, 1]);
+                let a = [n / 4, tokens, queries].map(|x| x as u32);
+                macro_rules! mixed {
+                    ($($s:literal)*) => { match (states, inverses) {
+                        $(($s, true) => k.mix::<$s, 1>(grid, &stack, &qb, &mut out, &mut inv, a[0], a[1], a[2], eps),
+                        ($s, false) => k.mix::<$s, 0>(grid, &stack, &qb, &mut out, &mut inv, a[0], a[1], a[2], eps),)*
+                        _ => unreachable!(),
+                    } };
+                }
+                mixed!(1 2 3 4 5 6).unwrap();
+                (out.read().unwrap(), inv.read().unwrap())
+            };
+            let (out, inv) = run(&stack, tokens, true);
+            let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert!(bits(&run(&stack, tokens, false).0) == bits(&out), "{states} states of {n}, without the inverses");
+            for (i, (row, &inv)) in out.chunks(n).zip(&inv).enumerate() {
+                let (query, token) = (i / tokens, i % tokens);
+                let state = |j: usize| &stack[(j * tokens + token) * n..][..n];
+                let dot =
+                    |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum::<f64>();
+                let rs: Vec<f64> =
+                    (0..states).map(|j| (dot(state(j), state(j)) / n as f64 + 1e-6).sqrt().recip()).collect();
+                let of_query = &q[query * n..][..n];
+                let scores = rs.iter().enumerate().map(|(j, r)| dot(state(j), of_query) * r / (n as f64).sqrt());
+                let exps: Vec<f64> = scores.map(f64::exp).collect();
+                let sum: f64 = exps.iter().sum();
+                for (c, &got) in row.iter().enumerate() {
+                    let want: f64 = (0..states).map(|j| exps[j] / sum * rs[j] * f64::from(state(j)[c])).sum();
+                    let what = format!("{states} states of {n}, query {query}, token {token}, channel {c}");
+                    assert!((f64::from(got) - want).abs() < 2e-5, "{what}: {got} {want}");
+                }
+                let want = (dot(row, row) / n as f64 + f64::from(eps)).sqrt().recip();
+                assert!((f64::from(inv) - want).abs() < 1e-5 * want, "{states} states of {n}, row {i}: {inv} {want}");
+            }
+            for token in (0..tokens).filter(|_| tokens > 1) {
+                let own: Vec<f32> = stack.chunks(n).skip(token).step_by(tokens).flatten().copied().collect();
+                let (alone, own_inv) = run(&own, 1, true);
+                for query in 0..queries {
+                    let row = query * tokens + token;
+                    assert!(bits(&alone[query * n..][..n]) == bits(&out[row * n..][..n]), "{states} states, row {row}");
+                    assert_eq!(own_inv[query].to_bits(), inv[row].to_bits(), "{states} states, row {row}");
+                }
+            }
+        }
+    }
+
     /// `gates_alone` and `control::<8, 1>` of tokens each alone give what `gates` and `control::<1, 8>` give of their
     /// batch, bit for bit: of 3 controllers, of one input and of one each, of 1, 3 and 8 tokens of a batch of 12, of
     /// rows of 2304 floats, the most, and of 136, whose runs are no multiple of 4. It runs where a GPU is.
@@ -2170,7 +2401,7 @@ mod tests {
                 if alone {
                     let grid = Grid::of([4, 8, count], [4, 8, 2]);
                     k.gates_alone(grid, &db, &x, &msg, &rs, &rs2, &mut y, 16, a[0], a[1], a[2]).unwrap();
-                    let grid = Grid::of([n / 8, 1, count], [4, 8, 1]);
+                    let grid = Grid::of([(n / 8).div_ceil(4), 1, count], [4, 8, 4]);
                     k.control::<8, 1>(grid, &x, &msg, &y, &fb, &mut out, a[3], a[1], a[2]).unwrap();
                 } else {
                     let grid = Grid::of([1, 1, count], [4, 8, 8]);

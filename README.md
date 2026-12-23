@@ -12,8 +12,8 @@ The model is a mixture of experts (128 experts, 8 per token) whose middle layers
 checkpoint is 19 GB, more than most GPUs hold. The GPU keeps the dense weights, the caches of K and V, and as many
 experts as the rest of its memory holds; the CPU runs the others. On this PC, an RTX 5070 Ti of 16 GB on PCIe 3 x16
 and two Xeon E5-2680 v4 (two NUMA nodes of 14 cores), it loads in 21 s, reads a prompt of 8K tokens at 8330
-tokens a second and one of 32K at 7990, decodes 256 tokens of a chat's answer at 117 t/s, and Rust code with its
-drafter at 209 (below).
+tokens a second and one of 32K at 7990, decodes 256 tokens of a chat's answer at 126 t/s, and Rust code with its
+drafter at 237 (below).
 
 A token's logits are the same, bit for bit, however the engine gets to them: decoded, drafted, or read in a prompt, in
 steps of any count of tokens, wherever its experts run and whatever the cache holds. So a sequence sampled can be scored
@@ -204,20 +204,22 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   scales join in 64 bits. An FP8 value is three digits of 6 bits, whose products take nine `mma`s; a tenth finds the
   sums, a few in a thousand, of which `sm_120`'s tensor cores cut a product far below the greatest, and those are
   summed again as they cut them. On this PC's GPU, whose driver compiles the older kernels too, each digest of
-  `ik-mismatch` is that of the other build, a token is decoded 4% slower, and a prompt of 4096 tokens read at 3420 t/s
+  `ik-mismatch` is that of the other build, a token is decoded 4% slower, and a prompt of 4096 tokens read at 3490 t/s
   where the other build reads 7920. No Ampere GPU has run it yet: there, run the tests and `ik-mismatch` first, as the
   attention's `mma`s of FP16 are taken to round as this PC's do.
-- Decode: a token's dense products run on the tensor cores, a block of one warp for each 8 rows, which
-  loads the packed codes straight into registers, two steps of 128 values on their way. The memory's bus bounds them: on
-  this PC, 8608 rows of 2304 take 40 us where the matrix as it is took 51, and 2304 of 3072 15 where it took 20. Of up
-  to 32 tokens, blocks of 8 tokens read the rows once for all of them; of more, the GPU packs a matrix's rows for
-  `gemm` straight from their codes. The controllers' gates and rows are on the tensor cores as well, a layer's three in
-  10 us of a token. The router runs on the GPU; the experts it picks that the GPU's cache holds run there, by a table of
-  each layer's slots, and the routing is copied to page-locked memory, from which the nodes run the others. The GPU sums
-  the nodes' parts with its own. Of tokens each alone, the blocks of each token's expert of a block of rows run one
-  after another, so that of an expert that tokens share, the first reads the rows from memory and the others from L2.
-  Their attention is two launches: the scores of all their keys, a warp for each tile of 16 positions and kv head, and
-  the softmax over the tiles in turn, the newest first, as a batch's takes them.
+- Decode: a token's dense products run on the tensor cores, a block of one warp for each 8 rows, which loads the packed
+  codes straight into registers, two steps of 128 values on their way. The memory's bus bounds them: on this PC, 8608
+  rows of 2304 take 40 us where the matrix as it is took 51, and 2304 of 3072 15 where it took 20. Of up to 32 tokens,
+  blocks of 8 tokens read the rows once for all of them; of more, the GPU packs a matrix's rows for `gemm` straight from
+  their codes. The controllers' gates and rows are on the tensor cores as well, a layer's three in 8 us of a token. The
+  router runs on the GPU; the experts it picks that the GPU's cache holds run there, by a table of each layer's slots,
+  and the routing is copied to page-locked memory, from which the nodes run the others. The GPU sums the nodes' parts
+  with its own. Of tokens each alone, the blocks of each token's expert of a block of rows run one after another, so
+  that of an expert that tokens share, the first reads the rows from memory and the others from L2. Their attention is
+  two launches: the scores of all their keys, a warp for each tile of 16 positions and kv head, and the softmax over the
+  tiles, whose warps take 3 tiles each side by side and join them in turn, the newest first, as a batch's takes them: of
+  65 tiles in 6 us, where a warp that took all of a block's in turn had 12. The kernels between the products wait for
+  memory more than they compute, so each asks for all it reads before it uses any.
 - The vocabulary head of a step that wants only each token's most likely, as greedy decoding and the drafter's greedy
   cycles do: where the GPU holds all of the head and room beside it, the engine keeps a sketch of each row, its values
   as whole numbers of 6 bits times a scale of the row's, and a bound of how far the sketch's product of any input is
@@ -250,8 +252,8 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   commits the step's taps of those, and guesses after the next, in the same graph. Its head takes the rows of the 32768
   tokens the model writes the most, the 6th of the vocabulary (`crates/engine/src/guessed.bits`). The engine times its
   cycles and its steps of a token, and pauses the cycles while their tokens come slower, twice as long each time. On
-  this PC, after 2000 tokens of Rust code, it decodes with `--draft 7` at 209 tokens a second, where plain steps decode
-  at 110; its 700 MB take some 110 experts from the cache. A sampled decoding's cycle, of a draw on the GPU, is
+  this PC, after 2000 tokens of Rust code, it decodes with `--draft 7` at 237 tokens a second, where plain steps decode
+  at 124; its 700 MB take some 110 experts from the cache. A sampled decoding's cycle, of a draw on the GPU, is
   speculative sampling of a drafter that guesses one token: the draw after each token takes the guess after it with its
   chance, and of a guess it does not take, another token with its chance of the others, so that each token is drawn with
   its chance. Its tokens differ from run to run, of a seed too: a cycle draws as many numbers as it has tokens, which
