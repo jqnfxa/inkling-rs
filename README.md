@@ -13,7 +13,7 @@ checkpoint is 19 GB, more than most GPUs hold. The GPU keeps the dense weights, 
 experts as the rest of its memory holds; the CPU runs the others. On this PC, an RTX 5070 Ti of 16 GB on PCIe 3 x16
 and two Xeon E5-2680 v4 (two NUMA nodes of 14 cores), it loads in 21 s, reads a prompt of 8K tokens at 8330
 tokens a second and one of 32K at 7990, decodes 256 tokens of a chat's answer at 126 t/s, and Rust code with its
-drafter at 237 (below).
+drafter at 210 to 249, drawn at the model's own temperature of 1.0 (below).
 
 A token's logits are the same, bit for bit, however the engine gets to them: decoded, drafted, or read in a prompt, in
 steps of any count of tokens, wherever its experts run and whatever the cache holds. So a sequence sampled can be scored
@@ -50,12 +50,14 @@ tools/fetch-ui.sh           # llama.cpp's chat UI, into ./ui (optional)
 
 Open http://127.0.0.1:8080 to chat. `run-inkling-rs.sh` reads `MODEL` (the checkpoint's directory), `CTX` (131072),
 `PORT`, `HOST`, `RESERVE` (40960: compaction starts at `CTX - RESERVE`, 90112 tokens), `GPU` (`blackwell` or `ampere`:
-the GPUs the build is for, by the GPU's compute capability where it is not set) and `MEM_MAX` (28G). It
-samples as the checkpoint's `generation_config.json` says (temperature 1.0, no other sampler), not with the server's
-llama-server defaults. The server runs in a systemd scope of its own, with that memory limit and no swap. If memory runs
-out, the server stops, not the terminal it was started from (systemd-oomd stops a whole cgroup). `MEM_MAX=` turns the
-limit off. The script passes its arguments on to the server, ahead of its own defaults (the first occurrence of a flag
-counts): `./run-inkling-rs.sh --tools` turns on the chat UI's tools (below), `--top-k 40` overrides its sampling.
+the GPUs the build is for, by the GPU's compute capability where it is not set) and `MEM_MAX` (28G). It samples as the
+checkpoint's `generation_config.json` says (temperature 1.0, no other sampler), not with the server's llama-server
+defaults. The server runs in a systemd scope of its own, with that memory limit and no swap. If memory runs out, the
+server stops, not the terminal it was started from (systemd-oomd stops a whole cgroup). `MEM_MAX=` turns the limit off.
+The script passes its arguments on to the server, ahead of its own defaults (the first occurrence of a flag counts):
+`./run-inkling-rs.sh --tools` turns on the chat UI's tools (below), `--top-k 40` overrides its sampling. Where the
+checkpoint's `mtp.safetensors` is there, the script turns its drafter on, `--draft 7` (below), which changes the speed
+of decoding and not its tokens; `--draft 0` turns it off.
 
 The server's engine flags: `--ctx N` the longest sequence (16384), or the longest whose caches the GPU's memory holds
 where that is shorter; `--nodes N` the NUMA nodes it takes, 1, 2, 4 or 8 (the machine's); `--batch N` the most tokens of
@@ -183,11 +185,11 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   once; the graph is written once for a number of tokens and run for each step of that many.
 - The weights stay the values the checkpoint has: BF16 dense matrices, F32 where it has F32, NVFP4 experts (E2M1 pairs,
   an E4M3 scale per 16 values and a factor per expert) and MXFP8 experts (E4M3 values, a UE8M0 scale per 32). The
-  attention's projections are packed in 12 bits a value with no loss: a value's low byte as it is, and of its high byte
-  the sign and 3 bits of exponent over one base of the matrix; the one value in thousands too small for that has what it
-  lacks in a list aside. Activations are f32. An expert's input and its activations are quantized as the checkpoint's
-  training quantized them, to the expert's own format: NVFP4 of the better of two scales for each 16 values ("four over
-  six"), or MXFP8.
+  attention's projections and the vocabulary head are packed in 12 bits a value with no loss: a value's low byte as it
+  is, and of its high byte the sign and 3 bits of exponent over one base of the matrix; the one value in thousands too
+  small for that has what it lacks in a list aside. Activations are f32. An expert's input and its activations are
+  quantized as the checkpoint's training quantized them, to the expert's own format: NVFP4 of the better of two scales
+  for each 16 values ("four over six"), or MXFP8.
 - One arithmetic: `ik_model::numerics` has the experts' products in plain Rust, a sum of `mma`s' exact sums rounded as
   `sm_120`'s tensor cores round them, measured on millions of sums; the GPU's kernels of a token and of a batch give
   those bits by `mma`, and the nodes' AVX2 kernels by whole numbers and doubles. The engine refuses a checkpoint whose
@@ -231,38 +233,46 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   integers sums exactly, a tile of 16 rows by 8 tokens, and the head's product then reads only the tiles of 16 rows
   whose upper bound, capped, is not below the greatest lower bound, capped: of 12564, some 14 a token of Rust code and
   50 of English prose. Each token's most likely is the whole head's. On this PC, the sketch's 347 MB take 419 us a step
-  of 1 to 8 tokens, where `dp4a`'s sums took 415 of 1 token and 879 of 8; plain steps decode at 116.3 t/s, where with a
-  sketch of 8 bits they did at 114.3 and with the whole head at 108.5. A drafter's cycle that draws its tokens reads
-  the whole head: one block a token finds the greatest logit, sums the weights of each thread's tokens, and the thread
-  whose run of the sums holds the number drawn walks its tokens to the one that holds it. A step that draws one token
-  screens the head as one of the most likely does: it draws the row of the greatest key, its logit capped over the
-  temperature plus Gumbel noise, which draws each token with its chance. A tile's greatest noise is drawn first, and
-  its rows' below it, so that a tile whose bound plus its greatest noise is below a key that a row surely reaches holds
-  no token drawn. On this PC, at temperature 1.0, plain steps decode Rust code at 119.5 t/s, as greedy ones do, where
-  with the whole head they did at 110.9 and with the host's draw of the logits copied to it at 103.9; and English
-  prose at 117, where they did at 110.3.
+  of 1 to 8 tokens, where `dp4a`'s sums took 415 of 1 token and 879 of 8; plain steps decoded at 116.3 t/s, where with a
+  sketch of 8 bits they did at 114.3 and with the whole head at 108.5. A step that draws its tokens, one or a drafter's
+  cycle's, screens the head as one of the most likely does: after each token it draws the row of the greatest key, its
+  logit capped over the temperature plus Gumbel noise, which draws each token with its chance. A tile's greatest noise
+  is drawn first, and its rows' below it, so that a tile whose bound plus its greatest noise is below a key that a row
+  surely reaches holds no token drawn. On this PC, at temperature 1.0, plain steps decoded Rust code at 119.5 t/s, as
+  greedy ones did, where with the whole head they did at 110.9 and with the host's draw of the logits copied to it at
+  103.9; and English prose at 117, where they did at 110.3. The head itself, packed in 12 bits, leaves 224 MB more to
+  the experts than in BF16, and a whole product of it takes 0.84 ms where it took 1.09: plain steps, at 116.5 t/s with
+  it in BF16, decode at 120.
 - Drafting: with `--draft N`, the checkpoint's DSpark drafter (`mtp.safetensors`: 3 layers over the stream at 4 of the
-  model's visits, and a recurrent head) runs on the GPU beside the model, by kernels of its own, its weights BF16 and
-  the keys and values of its context f16. A greedy decoding's cycle is one step of the token after the sequence and of
-  the drafter's guesses after it that it is sure of, each alone, which gives each the logits that a step of it alone
-  gives, bit for bit: the sequence keeps the guesses up to the first that is not the most likely after the one before,
-  and the most likely after the last it keeps, so the tokens are greedy decoding's. Of its N guesses, the step checks
-  the first ones while the product of their probabilities by the drafter's softmax is 0.9 at least, one at least: the
-  sequence keeps 95% of the guesses it is 0.95 sure of, and fewer than 40% of those under 0.6, where each token more of
-  a step takes some 4.4 ms. The graph keeps a page of calls of each count of tokens, so that a step of another count
-  than the last writes none. The short convolutions' rings keep their states after each token of such a step, so that
-  the sequence goes back to the tokens kept, whose rows of the caches of K and V the next steps write over; the drafter
-  commits the step's taps of those, and guesses after the next, in the same graph. Its head takes the rows of the 32768
-  tokens the model writes the most, the 6th of the vocabulary (`crates/engine/src/guessed.bits`). The engine times its
-  cycles and its steps of a token, and pauses the cycles while their tokens come slower, twice as long each time. On
-  this PC, after 2000 tokens of Rust code, it decodes with `--draft 7` at 237 tokens a second, where plain steps decode
-  at 124; its 700 MB take some 110 experts from the cache. A sampled decoding's cycle, of a draw on the GPU, is
-  speculative sampling of a drafter that guesses one token: the draw after each token takes the guess after it with its
-  chance, and of a guess it does not take, another token with its chance of the others, so that each token is drawn with
-  its chance. Its tokens differ from run to run, of a seed too: a cycle draws as many numbers as it has tokens, which
-  the engine's pacing of its cycles by their times sets. At temperature 1.0 with `--draft 7`, of three runs, Rust code
-  decodes at 143 to 164 t/s, of 2.0 to 2.4 tokens a cycle, and English prose at 170 and 171 of two, of 2.4, where plain
-  steps decode 109.
+  model's visits, and a recurrent head) runs on the GPU beside the model, by kernels of its own, its largest matrices in
+  6 bits a value, as what it guesses the model checks, and the keys and values of its context f16. A greedy decoding's
+  cycle is one step of the token after the sequence and of the drafter's guesses after it that it is sure of, each
+  alone, which gives each the logits that a step of it alone gives, bit for bit: the sequence keeps the guesses up to
+  the first that is not the most likely after the one before, and the most likely after the last it keeps, so the tokens
+  are greedy decoding's. Of its N guesses, the step checks the first ones while the product of their probabilities by
+  the drafter's softmax is 0.9 at least, one at least: the sequence keeps 95% of the guesses it is 0.95 sure of, and
+  fewer than 40% of those under 0.6, where each token more of a step takes some 4.4 ms. The graph keeps a page of calls
+  of each count of tokens, so that a step of another count than the last writes none. The short convolutions' rings keep
+  their states after each token of such a step, so that the sequence goes back to the tokens kept, whose rows of the
+  caches of K and V the next steps write over; the drafter commits the step's taps of those, and guesses after the next,
+  in the same graph. Its head takes the rows of the 32768 tokens the model writes the most, the 6th of the vocabulary
+  (`crates/engine/src/guessed.bits`). The engine times its cycles and its steps of a token, and pauses the cycles while
+  their tokens come slower, twice as long each time. On this PC, after 2000 tokens of Rust code, greedy decoding with
+  `--draft 7` makes 214 tokens a second, and of the project's own English 275; the drafter takes some 85 experts from
+  the cache.
+- Drafting of a sampled decoding, of a draw on the GPU: the noise of each token's draw is two numbers of the sampler's,
+  the token's own by its place, and the drafter guesses by the same: the token of the greatest key of its own logits
+  plus the noise that the model's draw of that place takes. Where its chances are near the model's, the two mostly draw
+  the same token, of a token whose chance is small too, which the drafter's most likely token is not. A guess that is
+  the token drawn stays; so the tokens are those that steps of a token draw of the seed, whatever the drafter guesses,
+  and each has its chance. How sure the drafter is of a guess is how far its key is past the second greatest, and a
+  cycle checks the guesses whose product of that is 0.25 at least. On this PC, of 512 tokens drawn at temperature 1.0
+  after 2000 with `--draft 7`, two seeds each, English prose decodes at 150 and 163 t/s, of 1.8 and 1.9 tokens a cycle,
+  and Rust code at 210 and 249, of 3.2 and 3.6, where plain steps decode at 127, and the build of `GPU=ampere` at 140
+  and 150, 187 and 217, and 122, the tokens the same; by the most likely token of the drafter, taken with its chance by
+  speculative sampling, the prose decoded at 119 to 124, slower than plain steps. The server as `run-inkling-rs.sh`
+  starts it, its context 131072, answers with 512 tokens, of four seeds, at 168 t/s after a prompt of 2.9K tokens of
+  Rust code, 171 after 2.8K of prose and 92 after 56K of code, where with `--draft 0` it does at 117, 119 and 72.
 - Prefill: the attention's projections are kernite-dense's `packed`, attention runs on them by blocks of 32 queries in
   f16, and the cache's experts on them too, by items of 32 pairs of a token and an expert of one slot: in the experts'
   own formats, FP4 and FP8, each `mma`'s sum added after it. The nodes take the others grouped by expert, 4, 2 or 1
@@ -285,11 +295,11 @@ llama-server endpoints the chat UI reads (`/props`, `/tools`, and the resumable 
   window's positions copied to the rows they go to; as the prompt ends, the cache takes back as many, the most used
   first, read from the checkpoint as swaps are, and swaps as many more as the steps of a batch would have. A prompt of
   more than 2 such steps, where the GPU holds all of the vocabulary head and streams experts, lends the cache the head's
-  memory too: the nodes hold the head as well, and the GPU copies it back from them beside the last step, whose logits
-  it then works out (16K prompts 4.0% faster, 32K 6.0%, as measured when it came). A larger step gives each expert more
-  tokens, and does the work that does not grow with them fewer times. Equal steps take less memory than a whole one and
-  what is left: 5000 tokens read 1.19 times as fast. On this PC's RTX 5070 Ti, a 1K prompt reads at 4140 t/s, a 2K one
-  at 6060, a 4K one at 7870, an 8K one at 8330, a 16K one at 8400 and a 32K one at 7990.
+  memory too: the nodes hold its codes as well, and the GPU copies them back from them beside the last step, whose
+  logits it then works out (16K prompts 4.0% faster, 32K 6.0%, as measured when it came). A larger step gives each
+  expert more tokens, and does the work that does not grow with them fewer times. Equal steps take less memory than a
+  whole one and what is left: 5000 tokens read 1.19 times as fast. On this PC's RTX 5070 Ti, a 1K prompt reads at 4140
+  t/s, a 2K one at 6060, a 4K one at 7870, an 8K one at 8330, a 16K one at 8400 and a 32K one at 7990.
 - Long decodings: past 256 tokens decoded after a prompt, the steps take 16 tokens at most, and the cache takes the
   memory of the batch's, read as the long prompt's end reads them, or where the GPU streams experts copied from the
   nodes beside the steps as swaps are, until a prompt of more tokens takes it back. On this PC, the cache holds some 90
