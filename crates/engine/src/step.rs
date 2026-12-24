@@ -58,6 +58,7 @@ pub struct Kernels {
     pub experts: ik_gpu::experts::kernels::Kernels,
     pub prefill: ik_gpu::prefill::kernels::Kernels,
     pub draft: ik_gpu::draft::kernels::Kernels,
+    pub coarse: ik_gpu::coarse::kernels::Kernels,
     pub vision: ik_gpu::vision::kernels::Kernels,
     pub sample: ik_gpu::sample::kernels::Kernels,
 }
@@ -74,6 +75,7 @@ impl Kernels {
             experts: ik_gpu::experts::kernels::Kernels::load(cuda)?,
             prefill: ik_gpu::prefill::kernels::Kernels::load(cuda)?,
             draft: ik_gpu::draft::kernels::Kernels::load(cuda)?,
+            coarse: ik_gpu::coarse::kernels::Kernels::load(cuda)?,
             vision: ik_gpu::vision::kernels::Kernels::load(cuda)?,
             sample: ik_gpu::sample::kernels::Kernels::load(cuda)?,
         })

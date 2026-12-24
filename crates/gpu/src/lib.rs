@@ -23,6 +23,7 @@ pub mod cores {
 }
 
 pub mod attention;
+pub mod coarse;
 pub mod dense;
 pub mod draft;
 pub mod experts;
