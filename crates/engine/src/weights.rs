@@ -4,12 +4,14 @@
 
 use std::ops::Range;
 
+use ik_gpu::packed::{STEP, TILE};
 use ik_model::checkpoint::{Checkpoint, Dtype};
 use ik_model::config::Hp;
-use kernite_cuda::{Buffer, Cuda, Grid, Plain};
+use kernite_cuda::{Buffer, Cuda, Grid, Memory as Reads, Plain};
 
 use crate::Result;
 use crate::shape::{GATES, HEAD, HEADS, KV, KV_HEADS, REL, WARP_ROWS, att_col};
+use crate::step::Kernels;
 
 /// A BF16 matrix, its rows as words of two values, the first in the low half, as `gemv` reads them.
 pub struct Dense {
@@ -66,24 +68,53 @@ pub const SKETCH_COLS: usize = 2304;
 /// The columns of which a sketch takes a multiple: 72 runs of 16, as its lanes take 9 runs each and `mma` 128 values.
 pub const SKETCH_STEP: usize = 1152;
 
+/// The rows of a packed head that a sketch of it takes at once, as they were: 19 MB of Inkling-2's.
+const UNPACKED: usize = 4096;
+
 impl Sketch {
-    /// The sketch of `head`, of a multiple of [`SKETCH_STEP`] columns, [`SKETCH_COLS`] at most, by the GPU of `cuda`.
-    pub fn of(cuda: &Cuda, k: &kernite_dense::kernels::Kernels, head: &Dense) -> Result<Sketch> {
-        let (rows, cols) = (head.rows, head.k);
+    /// A sketch of `rows` rows of `cols` values, a multiple of [`SKETCH_STEP`], [`SKETCH_COLS`] at most, on the GPU of
+    /// `cuda`, of none yet.
+    fn new(cuda: &Cuda, rows: usize, cols: usize) -> Result<Sketch> {
         if !cols.is_multiple_of(SKETCH_STEP) || cols > SKETCH_COLS {
             let most = SKETCH_COLS;
             return Err(
                 format!("a sketch of rows of {cols} values; it takes multiples of {SKETCH_STEP} to {most}").into()
             );
         }
-        let tiles = rows.div_ceil(16);
-        let mut codes = cuda.alloc::<u32>(tiles * 16 * cols * 3 / 16)?;
-        let (mut s, mut e) = (cuda.alloc::<f32>(rows)?, cuda.alloc::<f32>(rows)?);
+        let codes = cuda.alloc::<u32>(rows.next_multiple_of(16) * cols * 3 / 16)?;
+        Ok(Sketch { codes, s: cuda.alloc::<f32>(rows)?, e: cuda.alloc::<f32>(rows)? })
+    }
+
+    /// Makes the sketch of rows `at`, from a multiple of 16 on, of `w`, those rows of `cols` BF16 values.
+    fn make(&mut self, k: &Kernels, w: &impl Reads<u32>, at: Range<usize>, cols: usize) -> Result<()> {
+        let (tiles, rows, words) = (at.len().div_ceil(16), at.len(), 3 * cols);
         let grid = Grid::of([tiles, 3, 1], [4, 8, (cols / 128).max(16)]);
-        let [chunks, supers] = [cols / 16, cols / 128];
-        let c = SKETCH_ROUNDING;
-        k.sketch(grid, &head.w, &mut codes, &mut s, &mut e, rows, chunks, supers, c)?;
-        Ok(Sketch { codes, s, e })
+        let codes = &mut self.codes.part_mut(at.start / 16 * words..(at.start / 16 + tiles) * words)?;
+        let (s, e) = (&mut self.s.part_mut(at.clone())?, &mut self.e.part_mut(at)?);
+        Ok(k.dense.sketch(grid, w, codes, s, e, rows, cols / 16, cols / 128, SKETCH_ROUNDING)?)
+    }
+
+    /// The sketch of the rows `head`, by the GPU of `cuda`.
+    pub fn of(cuda: &Cuda, k: &Kernels, head: &Dense) -> Result<Sketch> {
+        let mut sketch = Sketch::new(cuda, head.rows, head.k)?;
+        sketch.make(k, &head.w, 0..head.rows, head.k)?;
+        Ok(sketch)
+    }
+
+    /// The sketch of the vocabulary head `head`, of a multiple of 16 rows, by the GPU of `cuda`: of [`UNPACKED`] of
+    /// them at a time as they were.
+    pub fn of_packed(cuda: &Cuda, k: &Kernels, head: &Packed) -> Result<Sketch> {
+        let mut sketch = Sketch::new(cuda, head.rows, head.k)?;
+        let mut words = cuda.alloc::<u32>(head.rows.min(UNPACKED) * head.k / 2)?;
+        let (tiles, steps) = (head.rows / TILE, head.k / STEP);
+        for first in (0..head.rows).step_by(UNPACKED) {
+            let rows = UNPACKED.min(head.rows - first);
+            let (grid, p) = (Grid::of([steps, rows / TILE, 1], [4, 8, 1]), head);
+            let (of, many) = (first / TILE, rows / TILE);
+            k.packed.unpack(grid, &p.codes, &p.marks, &p.sides, &mut words, tiles, steps, p.base, p.count, of, many)?;
+            sketch.make(k, &words, first..first + rows, head.k)?;
+        }
+        Ok(sketch)
     }
 }
 
@@ -178,7 +209,7 @@ pub struct Weights {
     pub out_q: Buffer<f32>,
     pub out_norm: Buffer<f32>,
     /// The vocabulary head's first rows, as many as the GPU's memory has room for: the nodes have the others.
-    pub unembed: Dense,
+    pub unembed: Packed,
     /// The head's sketch, where the GPU has all of the head and room for it beside; and of a drafter's, the sketch of
     /// the head's rows of the tokens its guesses may be, in their order.
     pub sketch: Option<Sketch>,
@@ -245,16 +276,30 @@ impl Loader<'_> {
     /// The BF16 matrix of `words`, `[rows][k / 2]`, packed on the GPU, whose `parts`, each of as many rows, a prompt's
     /// products take one at a time; or of no words, its shape alone, of a matrix that the nodes hold.
     pub fn packed(&self, words: &[u32], parts: &[usize], k: usize) -> Result<Packed> {
-        let mut p = ik_gpu::packed::pack(words, k);
-        let mut own = ik_gpu::packed::rows(words, k, parts);
-        let count = u32::try_from(p.sides.len() / 8)?;
+        let p = ik_gpu::packed::pack(words, k);
+        self.of_packed(&p, &ik_gpu::packed::rows(words, k, parts), parts.iter().sum(), k)
+    }
+
+    /// The first rows of the vocabulary head, `rows` of them, as `p` packs them, on the GPU: no rows' words, which its
+    /// products do not take.
+    pub fn head(&self, p: &ik_gpu::packed::Packed, rows: usize) -> Result<Packed> {
+        self.of_packed(p, &[], rows, self.hp.n_embd)
+    }
+
+    /// The matrix of `rows` rows of `k` values that `p` packs, and `own`, its rows' words, on the GPU.
+    fn of_packed(&self, p: &ik_gpu::packed::Packed, own: &[u32], rows: usize, k: usize) -> Result<Packed> {
         // A buffer has an element at least.
-        for x in [&mut p.codes, &mut p.marks, &mut p.sides, &mut own] {
-            x.resize(x.len().max(1), 0);
-        }
-        let [codes, marks, sides, words] = [&p.codes, &p.marks, &p.sides, &own].map(|x| self.upload(x));
-        let rows = parts.iter().sum();
-        Ok(Packed { codes: codes?, marks: marks?, sides: sides?, words: words?, base: p.base, count, rows, k })
+        let up = |x: &[u32]| self.upload(if x.is_empty() { &[0] } else { x });
+        Ok(Packed {
+            codes: up(&p.codes)?,
+            marks: up(&p.marks)?,
+            sides: up(&p.sides)?,
+            words: up(own)?,
+            base: p.base,
+            count: u32::try_from(p.sides.len() / 8)?,
+            rows,
+            k,
+        })
     }
 
     /// Float tensor `name` of `shape` on the GPU.
@@ -301,11 +346,6 @@ impl Loader<'_> {
     /// Layer `i`'s q, k and v projections, as words, the rows of each tensor as the layer's `qkv` has them.
     pub fn qkv(&self, i: usize) -> Result<Vec<u32>> {
         self.words_of(&self.qkv_parts(i), self.hp.n_embd)
-    }
-
-    /// The first rows of the vocabulary head, of `words`, `[rows][n / 2]`: a [`Dense`] of no rows where it has none.
-    pub fn head(&self, words: Vec<u32>) -> Result<Dense> {
-        self.matrix(words, self.hp.n_embd)
     }
 
     /// The weights of a short convolution of `c` channels, `[c][4]` oldest first: of a conv1d's `[c][1][4]`, oldest
@@ -432,7 +472,7 @@ impl Loader<'_> {
             tok_norm: self.vector("model.llm.embed_norm.weight", &[n])?,
             out_q: self.vector("model.llm.attn_res.output_query", &[n])?,
             out_norm: self.vector("model.llm.norm.weight", &[n])?,
-            unembed: self.head(vec![])?,
+            unembed: self.packed(&[], &[], n)?,
             sketch: None,
             guessed: None,
             no_taps: self.upload(&[0.0; KV_HEADS * 4])?,
@@ -442,8 +482,17 @@ impl Loader<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The matrix of `words`, `rows` rows of `k` BF16 values, packed on the GPU, as the vocabulary head is.
+    pub fn packed_of(cuda: &Cuda, words: &[u32], rows: usize, k: usize) -> Packed {
+        let mut p = ik_gpu::packed::pack(words, k);
+        let count = (p.sides.len() / 8) as u32;
+        p.sides.resize(p.sides.len().max(1), 0);
+        let [codes, marks, sides, words] = [&p.codes[..], &p.marks, &p.sides, &[0]].map(|x| cuda.upload(x).unwrap());
+        Packed { codes, marks, sides, words, base: p.base, count, rows, k }
+    }
 
     /// Each value of a row of the output's projection goes to the column of its head's dimension in the attention's
     /// output, and the columns are each one of them.

@@ -638,24 +638,33 @@ mod tests {
     /// tokens that the calls have taken leave them, and its checkpoint is where they were. It runs where a GPU is.
     #[test]
     fn a_drafters_cycles_decode_the_tokens_of_greedy_decoding() {
-        cycles_decode_greedily("draft", Sampler::greedy);
+        cycles_decode_as_steps("draft", Sampler::greedy, Sampler::greedy);
     }
 
     /// A draw of a temperature of `1e-4`, which the GPU makes, of steps and of a drafter's cycles, decodes the tokens
     /// that greedy decoding does: the weight of each token but the most likely is below the least share, `e^-30`,
     /// where the most likely's logit is `0.003` or more past its, as of a model of random weights, which gives none
-    /// that near. Of a cycle, the draw takes each guess that is the most likely, and of each that is not, it draws
-    /// the most likely of the others. It runs where a GPU is.
+    /// that near. It runs where a GPU is.
     #[test]
     fn a_draw_near_a_temperature_of_0_decodes_the_tokens_of_greedy_decoding_by_steps_and_by_cycles() {
         let params =
             SamplingParams { temperature: 1e-4, top_k: 0, top_p: 1.0, min_p: 0.0, seed: 3, ..Default::default() };
-        cycles_decode_greedily("drawn", || Sampler::new(params.clone()));
+        cycles_decode_as_steps("drawn", Sampler::greedy, || Sampler::new(params.clone()));
     }
 
-    /// Greedy decoding of plain steps, and then of a `sampler`'s of plain steps and of a drafter's cycles, as
-    /// [`a_drafters_cycles_decode_the_tokens_of_greedy_decoding`] says, of a checkpoint in a scratch directory `name`d.
-    fn cycles_decode_greedily(name: &str, sampler: impl Fn() -> Sampler) {
+    /// A sampler at a temperature of 1 draws the same tokens of a seed by a drafter's cycles as by steps of a token,
+    /// whatever the drafter guesses. It runs where a GPU is.
+    #[test]
+    fn a_drafters_cycles_draw_the_tokens_of_steps_of_the_same_seed() {
+        let params =
+            SamplingParams { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, seed: 3, ..Default::default() };
+        cycles_decode_as_steps("seeded", || Sampler::new(params.clone()), || Sampler::new(params.clone()));
+    }
+
+    /// Decoding of plain steps by `plain`, and then by `sampler` of plain steps and of a drafter's cycles, gives the
+    /// same tokens, as [`a_drafters_cycles_decode_the_tokens_of_greedy_decoding`] says, of a checkpoint in a scratch
+    /// directory `name`d.
+    fn cycles_decode_as_steps(name: &str, plain: impl Fn() -> Sampler, sampler: impl Fn() -> Sampler) {
         if kernite_cuda::Cuda::new().is_err() {
             eprintln!("no GPU: the engine is not run");
             return;
@@ -666,11 +675,12 @@ mod tests {
         let dhp = draft_hp(&s.hp);
         s.write_draft(&dir.0, &dhp, 5).unwrap();
         let (prompt, count, guesses) = ([3, 17, 42, 3, 9, 49, 0, 21, 5, 5, 8], 64, 3);
-        let plain = Options { ctx: 128, nodes: Some(1), ..Options::default() };
-        let mut d = Engine::load(&dir.0, &plain).unwrap();
+        let options = Options { ctx: 128, nodes: Some(1), ..Options::default() };
+        let mut d = Engine::load(&dir.0, &options).unwrap();
         let mut want = vec![argmax(&d.feed(&prompt, &mut |_, _| {}).unwrap().0)];
+        let mut s = plain();
         for _ in 0..count {
-            want.push(d.decode_sampled(*want.last().unwrap(), &mut Sampler::greedy()).unwrap());
+            want.push(d.decode_sampled(*want.last().unwrap(), &mut s).unwrap());
         }
         let mut s = sampler();
         let mut stepped = vec![argmax(&d.feed(&prompt, &mut |_, _| {}).unwrap().0)];
@@ -680,7 +690,7 @@ mod tests {
         assert_eq!(stepped, want);
         drop(d);
         let sequence = [&prompt[..], &want].concat();
-        let mut d = Engine::load(&dir.0, &Options { draft: guesses, ..plain }).unwrap();
+        let mut d = Engine::load(&dir.0, &Options { draft: guesses, ..options }).unwrap();
         d.unpaced();
         d.feed(&prompt, &mut |_, _| {}).unwrap();
         let (mut got, mut cycle, mut s) = (vec![want[0]], 0, sampler());
@@ -711,7 +721,8 @@ mod tests {
         // Back at the checkpoint, the same tokens again, each in a cycle of the drafter's guesses.
         d.back_to_checkpoint().unwrap();
         let at = d.tokens().len() - prompt.len();
-        let mut again = vec![want[at]];
+        let (mut again, mut s) = (vec![want[at]], sampler());
+        (0..at).for_each(|_| s.drew());
         while again.len() < count - at {
             again.push(d.decode_sampled(*again.last().unwrap(), &mut s).unwrap());
         }

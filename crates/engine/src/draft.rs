@@ -10,13 +10,14 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use ik_gpu::packed::{STEP, TILE};
 use ik_model::reference::Mat;
 use ik_model::{DraftHp, DraftWeights};
 use kernite_cuda::{Buffer, Cuda, Grid, Memory as Reads, MemoryMut as Writes, Part};
 
 use crate::Result;
 use crate::step::{Kernels, MMA_ROWS, gemm, mma_warps, set_words};
-use crate::weights::Sketch;
+use crate::weights::{Packed, Sketch};
 
 /// Of Inkling-2's vocabulary, padded, a bit of each token, the `t % 8`th of byte `t / 8`: those of the 32768 the most
 /// frequent in text of the model's, of each the sum of its shares of the tokens of each source. The sources: the
@@ -120,6 +121,20 @@ struct Caches {
     cap: usize,
 }
 
+/// The logits of a block of `noisy`: of 32768, 8 blocks.
+const TOPS: usize = 4096;
+
+/// The noise of the model's draws of the tokens after a cycle's, by which the drafter guesses the tokens drawn: the
+/// bits of each draw's two numbers, `[draws][2]`, and which is the first guess's; and the draws' scale and least share,
+/// and the soft cap of the logits.
+pub struct Noise<'a, D> {
+    pub draws: &'a D,
+    pub first: usize,
+    pub scale: f32,
+    pub least: f32,
+    pub cap: f32,
+}
+
 /// The drafter's memory on the GPU.
 struct State {
     caches: Vec<Caches>,
@@ -149,18 +164,19 @@ struct State {
     hidden: Buffer<f32>,
     logits: Buffer<f32>,
     /// The screen of the logits, where the head has a sketch: the input in two parts, `[n / 2]` words, and its scales
-    /// and norm, `[4]`; each tile of 16 logits' bounds, `[tiles]` each; and which tiles the head makes, `[tiles]`. Of
-    /// the first three, room for 8 tokens', as `screen` and `limit` take them, of which only the first is the input.
+    /// and norm, `[4]`; each tile of 16 logits' bounds, `[tiles]` each; of
+    /// each, room for 8 tokens', as `screen` takes them, of which only the first is the input.
     xq: Buffer<u32>,
     xs: Buffer<f32>,
     lo: Buffer<f32>,
     hi: Buffer<f32>,
-    keep: Buffer<u32>,
     /// The token of the block and its guesses, `[block]`, and how sure the drafter is of each guess, `[block]`, and
     /// of the guesses so far, `[1]`.
     picks: Buffer<u32>,
     sure: Buffer<f32>,
     so_far: Buffer<f32>,
+    /// The greatest keys of the blocks of `noisy`, `[32][8]`.
+    tops: Buffer<f32>,
     /// A piece of a commit: the mixes of its taps, `[layers + 1][PIECE][n]`, normed, and a row of zeros after; and the
     /// layers' keys and values of its mixes, `[PIECE][layers][2 kv]`.
     mixes: Buffer<f32>,
@@ -342,10 +358,10 @@ impl Drafter {
             xs: f(8 * 4)?,
             lo: f(8 * tokens.len().div_ceil(16))?,
             hi: f(8 * tokens.len().div_ceil(16))?,
-            keep: cuda.alloc::<u32>(tokens.len().div_ceil(16))?,
             picks: cuda.alloc::<u32>(b)?,
             sure: f(b)?,
             so_far: f(1)?,
+            tops: f(32 * 8)?,
             mixes: f((layers + 1) * PIECE * n)?,
             normed: f(((layers + 1) * PIECE + 1) * n)?,
             kv_ctx: f(PIECE * layers * 2 * kv)?,
@@ -418,17 +434,17 @@ impl Drafter {
     }
 
     /// Guesses `guesses` tokens after `anchor`, the token at position `pos` after those committed, whose embedding
-    /// is `embedded` `[n]`, into `out`: each the token of the greatest logit of the vocabulary head `head`, BF16
-    /// `[head_rows][n]` as words, of those of its tokens, a token past the rows of none; and how sure the drafter is of
+    /// is `embedded` `[n]`, into `out`: each the token of the greatest logit of the first `head_rows` rows of the
+    /// vocabulary head `head`, of those of its tokens, a token past the rows of none; and how sure the drafter is of
     /// each, its probability by the softmax of the logits, into `sure`, those after the first after which the product
     /// of how sure it is of them is below `least` as they are, of logits that none wants: the head does not make them.
+    /// Of a `draw`, each the token of the greatest key, its logit plus the noise by which the model draws the token of
+    /// that place, and as sure as how far the key is past the second says.
     /// The model's first state of a token is its embedding normed, by `tok_norm` and `eps`. The launches of a call at
     /// the GPU of a graph's.
     ///
-    /// Where `screen` has a sketch of the head's rows of the drafter's tokens, in their order, each token below
-    /// `head_rows`, and the soft cap of the model's logits, the head makes only the logits of the tiles of 16 whose
-    /// bounds, as `screen` and `limit` give them, leave room for the greatest; of the others it takes the sketch's
-    /// products, which are below the greatest: the guess is the same, and how sure the drafter is of it near.
+    /// Where there is a `sketch` of the head's rows of the drafter's tokens, in their order, the logits are its
+    /// products, which are near the head's: the guess is seldom another, and the model checks it.
     #[allow(clippy::too_many_arguments)]
     pub fn guess(
         &self,
@@ -436,8 +452,8 @@ impl Drafter {
         cuda: &Cuda,
         (tok_norm, eps): (&impl Reads<f32>, f32),
         embedded: &impl Reads<f32>,
-        (head, head_rows, screen): (&impl Reads<u32>, usize, Option<(&Sketch, f32)>),
-        anchor: u32,
+        (head, head_rows, sketch): (&Packed, usize, Option<&Sketch>),
+        (anchor, draw): (u32, Option<Noise<impl Reads<u32>>>),
         (out, sure, least): (&mut impl Writes<u32>, &mut impl Writes<f32>, f32),
         pos: usize,
         guesses: usize,
@@ -544,40 +560,37 @@ impl Drafter {
             let grid = Grid::of([w.count.div_ceil(8), 1, 1], [32, 8, 1]);
             // Of the first guess, whatever the drafter's last guesses left.
             let least = if guess == 1 { f32::NEG_INFINITY } else { least };
-            let mut tiles = 0;
-            if let Some((sketch, cap)) = screen {
-                tiles = w.count.div_ceil(16);
-                let one = Grid::of([1, 1, 1], [quads.next_multiple_of(32), 1, 1]);
-                k.dense.sketch_input(one, &s.hidden, &s.hidden, &mut s.xq, &mut s.xs, quads, 0.0, 0)?;
-                let block = Grid::of([tiles, 1, 1], [4, 8, 9]);
-                let (codes, supers) = (&sketch.codes, n / 128);
-                let bounds = (&mut s.lo, &mut s.hi);
-                k.dense.screen::<1>(
-                    block,
-                    codes,
-                    &sketch.s,
-                    &sketch.e,
-                    &s.xq,
-                    &s.xs,
-                    bounds.0,
-                    bounds.1,
-                    count,
-                    count,
-                    supers,
-                    supers / 9,
-                    tiles,
-                    1,
-                    &mut s.logits,
-                    &s.so_far,
-                    least,
-                )?;
-                let one = Grid::of([1, 1, 1], [1024, 1, 1]);
-                k.dense.limit(one, &s.lo, &s.hi, &s.xs, &mut s.keep, tiles, 1, cap)?;
+            let (logits, so_far) = (&mut s.logits, &s.so_far);
+            match sketch {
+                Some(sketch) => {
+                    let one = Grid::of([1, 1, 1], [quads.next_multiple_of(32), 1, 1]);
+                    k.dense.sketch_input(one, &s.hidden, &s.hidden, &mut s.xq, &mut s.xs, quads, 0.0, 0)?;
+                    let (tiles, supers) = (count.div_ceil(16), n / 128);
+                    let block = Grid::of([tiles, 1, 1], [4, 8, 9]);
+                    let (sk, x) = ((&sketch.codes, &sketch.s, &sketch.e), (&s.xq, &s.xs));
+                    let (lo, hi, rounds) = (&mut s.lo, &mut s.hi, supers / 9);
+                    k.dense.screen::<1>(
+                        block, sk.0, sk.1, sk.2, x.0, x.1, lo, hi, count, count, supers, rounds, tiles, 1, logits,
+                        so_far, least,
+                    )?
+                }
+                None => {
+                    let (h, tiles, steps) = (head, head_rows / TILE, n / STEP);
+                    k.packed.guesses(
+                        grid, &h.codes, &h.marks, &h.sides, &w.tokens, &s.hidden, logits, so_far, least, count, tiles,
+                        steps, h.base, h.count,
+                    )?
+                }
             }
-            let logits = &mut s.logits;
-            k.draft.head(
-                grid, head, &w.tokens, &s.hidden, logits, &s.so_far, least, count, head_rows, quads, &s.keep, tiles,
-            )?;
+            if let Some(d) = &draw {
+                let blocks = count.div_ceil(TOPS).min(32);
+                let (grid, place) = (Grid::of([blocks, 1, 1], [1024, 1, 1]), d.first + guess - 1);
+                k.sample.noisy(grid, &s.logits, &w.tokens, d.draws, &mut s.tops, count, d.scale, d.cap, place)?;
+                let warp = Grid::of([1, 1, 1], [32, 1, 1]);
+                let (picks, so_far) = (&mut s.picks, &mut s.so_far);
+                k.sample.chosen(warp, &s.tops, picks, &mut s.sure, so_far, blocks, d.scale, d.least, guess)?;
+                continue;
+            }
             let best = &mut s.picks.part_mut(guess..guess + 1)?;
             k.dense.argmax(one, &s.logits, w.count.div_ceil(4), count, best)?;
             let quads = w.count.div_ceil(4);
@@ -599,6 +612,7 @@ mod tests {
 
     use super::{Drafter, Sketch, bf16};
     use crate::step::Kernels;
+    use crate::weights::tests::packed_of;
 
     /// A drafter of the GPU's kernels' heads at small sizes: 2 kv heads of 3 queries each, of 128 values.
     fn hp() -> DraftHp {
@@ -678,14 +692,15 @@ mod tests {
             gpu.commit(&k, &buf.part(..).unwrap(), pos, (t, t)).unwrap();
             pos += t;
         }
-        let (words, token, guesses) = (super::words(&head), 17u32, 7);
-        let head_gpu = cuda.upload(&words).unwrap();
+        let (token, guesses) = (17u32, 7);
+        let head_gpu = packed_of(&cuda, &super::words(&head), vocab, n);
         let (mut out, mut sures) = (cuda.alloc::<u32>(guesses).unwrap(), cuda.alloc::<f32>(guesses).unwrap());
         let e = cuda.upload(&embedded).unwrap();
         let norm = cuda.upload(&tok_norm).unwrap();
         let mut guess = |least| {
             let outs = (&mut out, &mut sures, least);
-            gpu.guess(&k, &cuda, (&norm, 1e-6), &e, (&head_gpu, vocab, None), token, outs, pos, guesses).unwrap();
+            let of = (token, None::<super::Noise<kernite_cuda::Buffer<u32>>>);
+            gpu.guess(&k, &cuda, (&norm, 1e-6), &e, (&head_gpu, vocab, None), of, outs, pos, guesses).unwrap();
             (out.read().unwrap(), sures.read().unwrap())
         };
         let (picks, sure) = guess(0.0);
@@ -714,58 +729,66 @@ mod tests {
         eprintln!("picks {picks:?}, the reference's {want:?}");
     }
 
-    /// The head screened by a sketch of its rows of the drafter's tokens makes the logits of the tiles the screen
-    /// keeps as the whole head does, bit for bit, and of the others the sketch's, each below the greatest: the guess
-    /// is the same. Where the drafter is not sure enough, neither writes any logit. It runs where a GPU is.
+    /// The logits of a sketch of the head's rows of the drafter's tokens are each near the row's own product, within
+    /// the bound of the sketch's error, so that the guess of the sketch is a token whose logit is as near the greatest;
+    /// and of an input near a row's, that row's. Where the drafter is not sure enough, neither the sketch nor the head
+    /// writes any logit. It runs where a GPU is.
     #[test]
-    fn the_screened_head_guesses_as_the_whole() {
+    fn a_sketch_guesses_near_the_whole_head() {
         let Ok(cuda) = Cuda::new() else {
-            eprintln!("no GPU: the head is not screened");
+            eprintln!("no GPU: the head has no sketch");
             return;
         };
         let k = Kernels::load(&cuda).unwrap();
-        let (vocab, n, cap) = (4096, crate::weights::SKETCH_STEP, 30.0f32);
+        let (vocab, n) = (4096, crate::weights::SKETCH_STEP);
         let mut r = Numbers::new(11);
         let mut head = Mat::new(vocab, n, r.floats(vocab * n, 0.05));
         round(&mut head);
-        // Two rows alike, of tokens 3000 and 3002, both guesses.
-        let row = head.w[3000 * n..3001 * n].to_vec();
-        head.w[3002 * n..3003 * n].copy_from_slice(&row);
         let tokens: Vec<u32> = (0..vocab as u32).filter(|t| t % 3 != 1).collect();
-        let (count, quads) = (tokens.len(), n / 8);
-        let tiles = count.div_ceil(16);
-        let picked: Vec<f32> =
-            tokens.iter().flat_map(|&t| &head.w[t as usize * n..(t as usize + 1) * n]).copied().collect();
-        let picked = Mat::new(count, n, picked);
-        let rows = crate::weights::Dense { w: cuda.upload(&super::words(&picked)).unwrap(), rows: count, k: n };
-        let sketch = Sketch::of(&cuda, &k.dense, &rows).unwrap();
-        let (head_gpu, tokens_gpu) = (cuda.upload(&super::words(&head)).unwrap(), cuda.upload(&tokens).unwrap());
+        let (count, quads, steps) = (tokens.len(), n / 8, n / 128);
+        let (tiles, supers) = (count.div_ceil(16), (n / 128) as u32);
+        let picked = tokens.iter().flat_map(|&t| &head.w[t as usize * n..(t as usize + 1) * n]).copied().collect();
+        let picked = super::words(&Mat::new(count, n, picked));
+        let rows = crate::weights::Dense { w: cuda.upload(&picked).unwrap(), rows: count, k: n };
+        let sketch = Sketch::of(&cuda, &k, &rows).unwrap();
+        let e = sketch.e.read().unwrap();
+        let (h, tokens_gpu) = (packed_of(&cuda, &super::words(&head), vocab, n), cuda.upload(&tokens).unwrap());
         let (mut xq, mut xs) = (cuda.alloc::<u32>(8 * n / 2).unwrap(), cuda.alloc::<f32>(8 * 4).unwrap());
-        let (mut lo, mut hi, mut keep) = (
-            cuda.alloc::<f32>(8 * tiles).unwrap(),
-            cuda.alloc::<f32>(8 * tiles).unwrap(),
-            cuda.alloc::<u32>(tiles).unwrap(),
-        );
-        let heads = Grid::of([count.div_ceil(8), 1, 1], [32, 8, 1]);
+        let (mut lo, mut hi) = (cuda.alloc::<f32>(8 * tiles).unwrap(), cuda.alloc::<f32>(8 * tiles).unwrap());
         let first = |y: &[f32]| (0..count).fold(0, |b, i| if y[i] > y[b] { i } else { b });
-        for (case, sure) in [(0, 1.0), (1, 1.0), (2, 1.0), (3, 1.0), (0, 0.25)] {
-            // A random input, one near a row's, one near both alike's, and 0s, each as a drafter's state is, not normed.
+        for (case, so_far) in [(0, 1.0), (1, 1.0), (2, 1.0), (0, 0.25)] {
+            // A random input, one near a row's, and 0s, each as a drafter's state is, not normed.
             let x: Vec<f32> = match case {
                 0 => r.floats(n, 3.0),
-                1 => head.w[701 * n..702 * n].iter().zip(r.floats(n, 0.5)).map(|(w, e)| 40.0 * w + e).collect(),
-                2 => row.iter().map(|w| 60.0 * w).collect(),
+                1 => head.w[702 * n..703 * n].iter().zip(r.floats(n, 0.5)).map(|(w, e)| 40.0 * w + e).collect(),
                 _ => vec![0.0; n],
             };
-            let (x, so_far) = (cuda.upload(&x).unwrap(), cuda.upload(&[sure]).unwrap());
-            let (mut whole, mut y) =
-                (cuda.upload(&vec![-7.0f32; count]).unwrap(), cuda.upload(&vec![-7.0f32; count]).unwrap());
-            k.draft
-                .head(heads, &head_gpu, &tokens_gpu, &x, &mut whole, &so_far, 0.5, count, vocab, quads, &keep, 0)
+            let norm = x.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let (x, sure) = (cuda.upload(&x).unwrap(), cuda.upload(&[so_far]).unwrap());
+            let room = || cuda.upload(&vec![-7.0f32; count]).unwrap();
+            let (mut whole, mut near) = (room(), room());
+            let grid = Grid::of([count.div_ceil(8), 1, 1], [32, 8, 1]);
+            k.packed
+                .guesses(
+                    grid,
+                    &h.codes,
+                    &h.marks,
+                    &h.sides,
+                    &tokens_gpu,
+                    &x,
+                    &mut whole,
+                    &sure,
+                    0.5,
+                    count,
+                    vocab / 8,
+                    steps,
+                    h.base,
+                    h.count,
+                )
                 .unwrap();
             let one = Grid::of([1, 1, 1], [quads.next_multiple_of(32), 1, 1]);
             k.dense.sketch_input(one, &x, &x, &mut xq, &mut xs, quads, 0.0, 0).unwrap();
             let block = Grid::of([tiles, 1, 1], [4, 8, 9]);
-            let supers = (n / 128) as u32;
             let sk = (&sketch.codes, &sketch.s, &sketch.e);
             k.dense
                 .screen::<1>(
@@ -783,40 +806,26 @@ mod tests {
                     supers / 9,
                     tiles,
                     1,
-                    &mut y,
-                    &so_far,
+                    &mut near,
+                    &sure,
                     0.5,
                 )
                 .unwrap();
-            let one = Grid::of([1, 1, 1], [1024, 1, 1]);
-            if sure >= 0.5 {
-                k.dense.limit(one, &lo, &hi, &xs, &mut keep, tiles, 1, cap).unwrap();
-            }
-            k.draft
-                .head(heads, &head_gpu, &tokens_gpu, &x, &mut y, &so_far, 0.5, count, vocab, quads, &keep, tiles)
-                .unwrap();
-            let (whole, y, kept) = (whole.read().unwrap(), y.read().unwrap(), keep.read().unwrap());
-            if sure < 0.5 {
-                assert!(whole.iter().chain(&y).all(|&v| v == -7.0), "logits of a drafter not sure enough");
+            let (whole, near) = (whole.read().unwrap(), near.read().unwrap());
+            if so_far < 0.5 {
+                assert!(whole.iter().chain(&near).all(|&v| v == -7.0), "logits of a drafter not sure enough");
                 continue;
             }
-            let most = whole[first(&whole)];
+            // The bound of a row's product is `e (1 + 2^-6) |x|`, but for the sums' rounding.
+            let bound = |i: usize| 1.02 * e[i] * norm;
             for i in 0..count {
-                match kept[i / 16] {
-                    0 => assert!(y[i] < most, "case {case}, logit {i}: {} of a tile left, of {most}", y[i]),
-                    _ => assert_eq!(y[i].to_bits(), whole[i].to_bits(), "case {case}, logit {i}"),
-                }
+                let apart = (whole[i] - near[i]).abs();
+                assert!(apart <= bound(i), "case {case}, logit {i}: {} of {}, {} at most", near[i], whole[i], bound(i));
             }
-            assert_eq!(first(&y), first(&whole), "case {case}");
-            // How sure the drafter is of the guess, by the softmax of the logits: of the screen's, near the whole's.
-            let sure = |y: &[f32]| 1.0 / y.iter().map(|&v| f64::from(v - most).exp()).sum::<f64>();
-            let (near, exact) = (sure(&y), sure(&whole));
-            assert!((near - exact).abs() <= 1e-2 * exact, "case {case}: sure {near}, of the whole head {exact}");
-            let left = kept.iter().filter(|&&k| k == 0).count();
-            eprintln!(
-                "case {case}: {left} of {tiles} tiles left, the guess {}, sure {near} for {exact}",
-                tokens[first(&y)]
-            );
+            let (guess, best) = (first(&near), first(&whole));
+            assert!(whole[guess] + bound(guess) + bound(best) >= whole[best], "case {case}: {guess} for {best}");
+            assert!(case != 1 || tokens[guess] == 702, "case {case}: the guess {}", tokens[guess]);
+            eprintln!("case {case}: the guess {}, of the whole head {}", tokens[guess], tokens[best]);
         }
     }
 }

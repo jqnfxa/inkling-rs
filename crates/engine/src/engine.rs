@@ -173,14 +173,19 @@ fn page(t: usize, cycle: bool) -> usize {
 /// fast as cycles of 2 guesses, and prose of 4 guesses 1.07 times as fast as steps of a token.
 pub(crate) const SURE: f32 = 0.9;
 
+/// [`SURE`] of the guesses of tokens that a sampler draws: each guess that a cycle checks takes it some 1.4 ms more,
+/// where a token takes 4 to 6, so a guess pays where the sequence keeps it 1 time in 4 or more. Of code and prose drawn
+/// at a temperature of 1, 0.15, 0.25 and 0.4 decode at 154, 155 and 152 t/s.
+pub(crate) const SURE_DRAWN: f32 = 0.25;
+
 /// How many of the drafter's guesses a cycle checks, of how sure it is of each, `sure`: those up to the first after
-/// which the product of their sureness is below [`SURE`], one at least.
-fn checked(sure: &[f32]) -> usize {
+/// which the product of their sureness is below `least`, one at least.
+fn checked(sure: &[f32], least: f32) -> usize {
     let mut product = 1.0;
     sure.iter()
         .take_while(|&&s| {
             product *= s;
-            product >= SURE
+            product >= least
         })
         .count()
         .max(1)
@@ -455,20 +460,22 @@ impl Engine {
                 false => copies(&nodes, &words, nh)?,
             });
         }
-        let fits = options.head.unwrap_or(room / (2 * n)) / WARP_ROWS * WARP_ROWS;
+        let of_room = room.saturating_sub(granule) / Packed::bytes(WARP_ROWS, n, 1) * WARP_ROWS;
+        let fits = options.head.unwrap_or(of_room) / WARP_ROWS * WARP_ROWS;
         // The nodes' rows are 16 at least each, and 128 where the memory chooses.
         let least = if options.head.is_some() { 16 } else { 128 } * nodes.len();
         let rows =
             if fits >= vocab { vocab } else { fits.min(vocab.saturating_sub(least.next_multiple_of(WARP_ROWS))) };
         let words = loader.words("model.llm.unembed.weight", &[vocab, n])?;
-        weights.unembed = loader.head(words.get(..rows * n / 2).ok_or("rows past the head's")?.to_vec())?;
+        let packed = ik_gpu::packed::pack(words.get(..rows * n / 2).ok_or("rows past the head's")?, n);
+        weights.unembed = loader.head(&packed, rows)?;
         // Where the GPU has all of the head and room for its sketch beside, of 6 bits a value and 8 bytes a row, a
         // step that wants the most likely tokens alone reads only the head's rows that the sketch's bounds leave.
         let sketched = vocab.next_multiple_of(16) * n * 3 / 4 + vocab * 8;
-        let head = (2 * vocab * n).next_multiple_of(granule);
+        let head = Packed::bytes(vocab, n, granule);
         let sketches = n <= SKETCH_COLS && n.is_multiple_of(SKETCH_STEP);
         if rows == vocab && vocab >= MMA_ROWS && sketches && room >= head + sketched {
-            weights.sketch = Some(Sketch::of(&cuda, &kernels.dense, &weights.unembed)?);
+            weights.sketch = Some(Sketch::of_packed(&cuda, &kernels, &weights.unembed)?);
             // A drafter's guesses read the head's rows of its tokens: of those, a sketch of their own, in their order,
             // where each is of the rows the guesses read and the GPU has room for it and, while it is made, the rows.
             let tokens = draft::guessed(hp.n_vocab, hp.n_vocab_padded);
@@ -478,7 +485,7 @@ impl Engine {
             if draft.is_some() && all_below && room >= head + sketched + guessed {
                 let row = |t: u32| &words[t as usize * n / 2..(t as usize + 1) * n / 2];
                 let picked: Vec<u32> = tokens.iter().flat_map(|&t| row(t)).copied().collect();
-                weights.guessed = Some(Sketch::of(&cuda, &kernels.dense, &loader.head(picked)?)?);
+                weights.guessed = Some(Sketch::of(&cuda, &kernels, &loader.matrix(picked, n)?)?);
             }
         }
         let long = most > batch;
@@ -489,26 +496,27 @@ impl Engine {
         let free = cuda.memory()?.0.saturating_sub(reserve);
         let mut stream =
             (most < EXPERTS || all > free).then(|| Stream::new(&cuda, &hp, nodes.len(), round)).transpose()?;
-        // The nodes hold the head's rows past the GPU's; and where the GPU has them all and streams experts, all of
-        // them, from which it copies its own again as a long prompt's steps end, which take their memory for the cache
-        // of experts, as [`LEND`] says.
-        let lends = rows == vocab && long && stream.is_some();
-        let first = if lends { 0 } else { rows };
-        let mut head = vec![];
-        for (p, node) in nodes.iter().enumerate().filter(|_| first < vocab) {
-            let at = node_rows(vocab - first, p, nodes.len());
-            let part = words.get((first + at.start) * n / 2..(first + at.end) * n / 2).ok_or("a node past the head")?;
+        // The nodes hold the head's rows past the GPU's, which their threads multiply; and where the GPU has them all
+        // and streams experts, all of its codes, from which it copies its own again as a long prompt's steps end, which
+        // take their memory for the cache of experts, as [`LEND`] says: it has them again by the logits' time.
+        let (mut head, mut lent) = (vec![], vec![]);
+        for (p, node) in nodes.iter().enumerate().filter(|_| rows < vocab) {
+            let at = node_rows(vocab - rows, p, nodes.len());
+            let part = words.get((rows + at.start) * n / 2..(rows + at.end) * n / 2).ok_or("a node past the head")?;
             let mut near = node.zeros::<u32>(part.len())?;
             near.copy_from_slice(part);
             head.push(Arc::new(Matrix::new(near, n)));
         }
-        drop(words);
-        let lent = match lends {
-            true => head.iter().map(|m| Ok(Rc::new(cuda.freeze(m.clone(), |m| m.words())?))).collect::<Result<_>>()?,
-            false => vec![],
-        };
-        // The threads of the nodes multiply none that the GPU lends: it has them again by the logits' time.
-        let head = if lends { vec![] } else { head };
+        if rows == vocab && long && stream.is_some() {
+            for (p, node) in nodes.iter().enumerate() {
+                let part = packed.codes.get(node_rows(packed.codes.len(), p, nodes.len()));
+                let part = part.ok_or("a node past the head's codes")?;
+                let mut near = node.zeros::<u32>(part.len())?;
+                near.copy_from_slice(part);
+                lent.push(Rc::new(cuda.freeze(near, |near| near)?));
+            }
+        }
+        drop((words, packed));
         // A sequence longer than the GPU's memory holds the caches of full attention of: each is a ring of the window
         // of a token's last positions, with room for a batch's after them, as a sliding window's is, and the nodes
         // hold all the positions.
@@ -844,12 +852,12 @@ impl Engine {
             if let Some(words) = returned {
                 let w = Rc::get_mut(&mut self.graph.env_mut().weights)
                     .ok_or("the graph has calls that hold the weights")?;
-                (w.unembed.w, w.unembed.rows) = (words, vocab);
+                (w.unembed.codes, w.unembed.rows) = (words, vocab);
             }
             let (hp, n, w) = (&self.hp, self.hp.n_embd, &self.graph.env().weights);
             let lent = !long && !self.lent.is_empty() && w.unembed.rows < vocab;
             let sketch = !long && self.sketches && w.sketch.is_none();
-            let need = usize::from(lent) * (2 * vocab * n).next_multiple_of(granule)
+            let need = usize::from(lent) * (4 * self.lent_words()).next_multiple_of(granule)
                 + usize::from(sketch) * (vocab.next_multiple_of(16) * n * 3 / 4 + vocab * 8).next_multiple_of(granule);
             if need > 0 {
                 let (mut cached, uses, _) = caches(&mut self.graph);
@@ -865,12 +873,18 @@ impl Engine {
         Ok(())
     }
 
+    /// The words of the vocabulary head's codes, where the GPU may lend them to a long prompt's steps.
+    fn lent_words(&self) -> usize {
+        self.lent.iter().map(|part| part.len()).sum()
+    }
+
     /// Before the last of a long prompt's steps, where the GPU lent them its vocabulary head, has it copy the head back
     /// from the nodes beside the step, into memory that the cache gives back, as [`Stream::return_head`] does: it works
-    /// out the step's logits after both. Of a prompt of 8192 tokens, the copy of its 883 MB after the steps took 74 ms,
-    /// and the last step 26 ms more with it beside, its bus busy: of 32768, the prompt took 6.03 s where 6.06.
+    /// out the step's logits after both. Of a prompt of 8192 tokens, the copy after the steps took 74 ms, of 883 MB,
+    /// not yet packed, and the last step 26 ms more with it beside, its bus busy: of 32768, the prompt took 6.03 s
+    /// where 6.06.
     fn return_head(&mut self) -> Result<()> {
-        let (vocab, n) = (self.hp.n_vocab_padded, self.hp.n_embd);
+        let vocab = self.hp.n_vocab_padded;
         if self.lent.is_empty() || self.graph.env().weights.unembed.rows == vocab {
             return Ok(());
         }
@@ -878,11 +892,12 @@ impl Engine {
         self.graph.clear_pages();
         self.batched = None;
         let (cuda, keep) = (self.graph.env().cuda.clone(), self.keep(self.memory.batch()));
-        let need = (2 * vocab * n).next_multiple_of(cuda.granule()?) + keep;
+        let words = self.lent_words();
+        let need = (4 * words).next_multiple_of(cuda.granule()?) + keep;
         let (mut cached, uses, stream) = caches(&mut self.graph);
         give(&cuda, &self.hp, &mut cached, uses, (need, true))?;
         if let Some(stream) = stream {
-            stream.borrow_mut().return_head(cuda.alloc(vocab * n / 2)?, self.lent.clone());
+            stream.borrow_mut().return_head(cuda.alloc(words)?, self.lent.clone());
         }
         Ok(())
     }
@@ -898,21 +913,21 @@ impl Engine {
             true => {
                 w.sketch = None;
                 if head && !self.lent.is_empty() {
-                    (w.unembed.w, w.unembed.rows) = (cuda.alloc(1)?, 0);
+                    (w.unembed.codes, w.unembed.rows) = (cuda.alloc(1)?, 0);
                 }
             }
             false => {
                 if w.unembed.rows < vocab && !self.lent.is_empty() {
-                    let mut words = cuda.alloc::<u32>(vocab * self.hp.n_embd / 2)?;
+                    let mut words = cuda.alloc::<u32>(self.lent.iter().map(|part| part.len()).sum())?;
                     let mut at = 0;
                     for part in &self.lent {
                         cuda.copy(&mut words.part_mut(at..at + part.len())?, part)?;
                         at += part.len();
                     }
-                    (w.unembed.w, w.unembed.rows) = (words, vocab);
+                    (w.unembed.codes, w.unembed.rows) = (words, vocab);
                 }
                 if self.sketches && w.sketch.is_none() {
-                    w.sketch = Some(Sketch::of(&cuda, &kernels.dense, &w.unembed)?);
+                    w.sketch = Some(Sketch::of_packed(&cuda, &kernels, &w.unembed)?);
                 }
             }
         }
@@ -1030,18 +1045,18 @@ impl Engine {
     /// where it made them after this token, of `guesses`, those that [`checked`] says of how sure the drafter is of
     /// them: the token after it that the step `want`s, the most likely or one `sampler` draws, which joins the
     /// sequence with each guess that is the token so after the one before, up to the first that is not, and whose
-    /// tokens after the calls of [`decode_sampled`](Decoder::decode_sampled) that take them take, a token each. A
-    /// draw takes a guess with its chance, and of one it does not take, another token with its chance of the others,
-    /// which is speculative sampling of a drafter that guesses one token: each token is drawn with its chance.
-    fn cycle(&mut self, token: u32, guesses: usize, want: Want, sampler: &mut Sampler) -> Result<u32> {
+    /// tokens after the calls of [`decode_sampled`](Decoder::decode_sampled) that take them take, a token each. Each
+    /// token is drawn by its own numbers of the sampler, whatever the guess is: the same as of a step of a token.
+    fn cycle(&mut self, token: u32, guesses: usize, want: Want, sampler: &Sampler) -> Result<u32> {
         let pos = self.tokens.len();
         let mut tokens = vec![token];
         if let Some((after, at, picks, sure)) = &self.picks
             && (*after, *at) == (token, pos)
         {
-            tokens.extend(picks.iter().take(checked(sure)).take(self.ctx.saturating_sub(pos + 1)));
+            let least = if want == Want::Sample { SURE_DRAWN } else { SURE };
+            tokens.extend(picks.iter().take(checked(sure, least)).take(self.ctx.saturating_sub(pos + 1)));
         }
-        self.drawn(&tokens, sampler)?;
+        self.drawn(sampler)?;
         self.step(&tokens, want, true, true)?;
         let (kept, next) = match self.memory.kept.host(&self.graph)? {
             &[kept, _, next] => (kept as usize, next),
@@ -1061,18 +1076,50 @@ impl Engine {
         Ok(best[0])
     }
 
-    /// Writes what the GPU draws the token after each of `tokens` by, of `sampler`'s [`draw`](Sampler::draw), where
-    /// it makes one: the draw's scale and least share, and of each token, the next of them, its guess, and two numbers
-    /// drawn.
-    fn drawn(&mut self, tokens: &[u32], sampler: &mut Sampler) -> Result<()> {
+    /// The token after `token` that a step `want`s, the most likely or the one that `sampler`'s next numbers draw: of a
+    /// drafter, of the tokens its last cycle kept, the next after `token`, where it is the next of them; else a cycle
+    /// of `token`'s.
+    fn next(&mut self, token: u32, want: Want, sampler: &Sampler) -> Result<u32> {
+        if let Some((_, guesses)) = &self.graph.env().draft {
+            let guesses = *guesses;
+            if self.unfed > 0 && self.tokens.get(self.tokens.len() - self.unfed) == Some(&token) {
+                self.unfed -= 1;
+                return self.ahead.pop_front().ok_or_else(|| "no token after the cycle's".into());
+            }
+            self.settle()?;
+            if self.pace.cycles() {
+                let pos = self.tokens.len();
+                let guessed = self.picks.as_ref().is_some_and(|(after, at, ..)| (*after, *at) == (token, pos));
+                let started = Instant::now();
+                let next = self.cycle(token, guesses, want, sampler)?;
+                let took = started.elapsed();
+                if guessed {
+                    self.pace.cycled(self.cycled, (!self.wrote).then_some(took));
+                }
+                return Ok(next);
+            }
+        }
+        let started = Instant::now();
+        self.drawn(sampler)?;
+        self.step(&[token], want, true, false)?;
+        let best = self.memory.best_host.host(&self.graph)?;
+        let took = started.elapsed();
+        self.pace.stepped((!self.wrote).then_some(took));
+        let vocab = self.hp.n_vocab;
+        best.first().copied().filter(|&t| (t as usize) < vocab).ok_or_else(|| "no token of the logits".into())
+    }
+
+    /// Writes what the GPU draws a step's tokens by, of `sampler`'s [`draw`](Sampler::draw), where it makes one: the
+    /// draw's scale and least share, and the numbers of each token from the next on, which the sampler keeps: a call
+    /// that takes a token takes its numbers.
+    fn drawn(&mut self, sampler: &Sampler) -> Result<()> {
         let Some(draw) = sampler.draw() else {
             return Ok(());
         };
         self.memory.want.host_mut(&self.graph)?[1..3].copy_from_slice(&[draw.scale.to_bits(), draw.least.to_bits()]);
         let draws = self.memory.draws.host_mut(&self.graph)?;
-        for (j, d) in draws.as_chunks_mut::<3>().0.iter_mut().take(tokens.len()).enumerate() {
-            let guess = tokens.get(j + 1).copied().unwrap_or(u32::MAX);
-            d.copy_from_slice(&[guess, sampler.uniform().to_bits(), sampler.uniform().to_bits()]);
+        for (d, numbers) in draws.as_chunks_mut::<2>().0.iter_mut().zip(sampler.numbers()) {
+            *d = numbers.map(f32::to_bits);
         }
         Ok(())
     }
@@ -1134,33 +1181,11 @@ impl Decoder for Engine {
                 return Ok(sampler.sample(&logits, self.tokens(), &[]));
             }
         };
-        if let Some((_, guesses)) = &self.graph.env().draft {
-            let guesses = *guesses;
-            if self.unfed > 0 && self.tokens.get(self.tokens.len() - self.unfed) == Some(&token) {
-                self.unfed -= 1;
-                return self.ahead.pop_front().ok_or_else(|| "no token after the cycle's".into());
-            }
-            self.settle()?;
-            if self.pace.cycles() {
-                let pos = self.tokens.len();
-                let guessed = self.picks.as_ref().is_some_and(|(after, at, ..)| (*after, *at) == (token, pos));
-                let started = Instant::now();
-                let next = self.cycle(token, guesses, want, sampler)?;
-                let took = started.elapsed();
-                if guessed {
-                    self.pace.cycled(self.cycled, (!self.wrote).then_some(took));
-                }
-                return Ok(next);
-            }
+        let next = self.next(token, want, sampler)?;
+        if want == Want::Sample {
+            sampler.drew();
         }
-        let started = Instant::now();
-        self.drawn(&[token], sampler)?;
-        self.step(&[token], want, true, false)?;
-        let best = self.memory.best_host.host(&self.graph)?;
-        let took = started.elapsed();
-        self.pace.stepped((!self.wrote).then_some(took));
-        let vocab = self.hp.n_vocab;
-        best.first().copied().filter(|&t| (t as usize) < vocab).ok_or_else(|| "no token of the logits".into())
+        Ok(next)
     }
 
     fn feed(&mut self, prompt: &[u32], progress: &mut dyn FnMut(usize, usize)) -> Result<(Vec<f32>, usize)> {
