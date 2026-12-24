@@ -458,6 +458,29 @@ fn pack_inputs(
     Ok(k.many.pack_tokens(grid, x, to.0, to.1, (values / 8) as u32, rounds, tokens as u32)?)
 }
 
+/// The inputs of `t` tokens of `n` values, normed by their rms and `eps` and packed into `to` as [`pack_inputs`] has
+/// them: of `inputs` of `x`, each `apart` floats on from the one before, by the weights `g`, each input's row `own`
+/// floats on from the one before's.
+fn pack_normed(
+    k: &Kernels,
+    (x, g): (&impl Reads<f32>, &impl Reads<f32>),
+    to: (&mut impl Writes<u32>, &mut impl Writes<f32>),
+    (t, n): (usize, usize),
+    (inputs, apart, own): (usize, usize, usize),
+    eps: f32,
+) -> Done {
+    if inputs == 0 || !apart.is_multiple_of(8) || !own.is_multiple_of(8) {
+        return Err(format!("{inputs} inputs {apart} floats apart, no whole runs of 8").into());
+    }
+    let tokens = inputs * t;
+    let grid = Grid::of([16, 8, tokens.div_ceil(PANEL)], [32, packers(n).div_ceil(32), 2]);
+    let last = inputs - 1;
+    let [runs, zx, xs, zg, gs] =
+        [n, apart, last * apart + t * n, own, last * own + n].map(|floats| (floats / 8) as u32);
+    let rounds = n.div_ceil(ROUND) as u32;
+    Ok(k.products.pack_normed(grid, x, g, to.0, to.1, runs, rounds, tokens as u32, eps, t, inputs, zx, xs, zg, gs)?)
+}
+
 /// `y = d x` of all rows of the matrix packed `d` and a token `x`, each sum that of a prompt's products of its part,
 /// bit for bit, by [`token`](ik_gpu::packed::kernels), a block for each 8 rows: of `P = 1`, of `x` normed by its rms,
 /// `eps` and the weights `g`. Of `[zx, xs, second, third, zg, gs]`, in floats: `x` has `xs` and `g` `gs`, and rows
@@ -1984,9 +2007,7 @@ impl Memory {
                         let (xp, xs) = &mut m.x_panels;
                         gpu.call(g, (x, xp, xs), move |(x, mut xp, mut xs)| -> Done {
                             let norm = w.layers[ip].in_norms.part(norm.clone())?;
-                            let grid = Grid::of([16, 8, t.div_ceil(PANEL)], [32, packers(n).div_ceil(32), 2]);
-                            let (runs, rounds) = ((n / 8) as u32, n.div_ceil(ROUND) as u32);
-                            Ok(k.products.pack_normed(grid, &x, &norm, &mut xp, &mut xs, runs, rounds, t32, eps)?)
+                            pack_normed(k, (&x, &norm), (&mut xp, &mut xs), (t, n), (1, 0, 0), eps)
                         });
                     }
                     let (at, rows) = (&p.at, p.rows);
@@ -2001,9 +2022,27 @@ impl Memory {
                         packed_rows(k, &w.layers[ip].qkv, at, (&xp, &xs), &mut y, (&mut wp, &mut ws), t)
                     });
                 }
+            } else if at_nodes.is_empty() {
+                // Of tokens each alone, their projections at once, as a token's are, of their inputs normed and packed.
+                let (x, apart) = inputs_of(&m.stack, &m.ins_y, tn, inputs)?;
+                let all = l.qkv.rows;
+                let access = (x, (&mut m.x_panels.0, &mut m.x_panels.1), m.qproj_act.part_mut(..t * all));
+                gpu.call(g, access, move |(x, (mut xp, mut xs), mut y)| {
+                    let l = &w.layers[ip];
+                    pack_normed(
+                        k,
+                        (&x, &l.in_norms),
+                        (&mut xp, &mut xs),
+                        (t, n),
+                        (nin, apart, if swa { 0 } else { n }),
+                        eps,
+                    )?;
+                    let inputs = (if nin == 1 { 0 } else { t }, [l.k.at.start, l.v.at.start]);
+                    packed_tokens(k, &l.qkv, &(0..all), (&xp, &xs), &mut y, inputs, t)
+                });
             } else {
                 // Else the inputs normed, in the place of the messages, which the attention's controllers are done
-                // with; and their projections at the nodes, or, of tokens each alone, at once, as a token's are.
+                // with, and their projections at the nodes.
                 let normed = Row::msgs(alone) * tn;
                 for (j, &at) in inputs.iter().enumerate().take(nin) {
                     let (own, to) = m.ins_y.part_mut(..normed + (j + 1) * tn).split_at(normed + j * tn);
@@ -2017,18 +2056,7 @@ impl Memory {
                         Ok(k.products.norm(norms(t), &x, &norm, &mut y, (n / 4) as u32, t32, eps)?)
                     });
                 }
-                if !at_nodes.is_empty() {
-                    m.qkv_at_nodes(g, given, gpu, cpus, ip, nin, (t, alone))?;
-                } else {
-                    let (all, x) = (l.qkv.rows, m.ins_y.part(normed..normed + nin * tn));
-                    let access = (x, (&mut m.x_panels.0, &mut m.x_panels.1), m.qproj_act.part_mut(..t * all));
-                    gpu.call(g, access, move |(x, (mut xp, mut xs), mut y)| {
-                        let l = &w.layers[ip];
-                        pack_inputs(k, &x, (&mut xp, &mut xs), (nin * t, n))?;
-                        let inputs = (if nin == 1 { 0 } else { t }, [l.k.at.start, l.v.at.start]);
-                        packed_tokens(k, &l.qkv, &(0..all), (&xp, &xs), &mut y, inputs, t)
-                    });
-                }
+                m.qkv_at_nodes(g, given, gpu, cpus, ip, nin, (t, alone))?;
             }
             m.attention(g, given, gpu, cpus, v, (t, alone))?;
             m.experts(g, given, gpu, cpus, v, (t, alone))?;
