@@ -99,6 +99,9 @@ pub struct Draw {
     pub least: f32,
 }
 
+/// What the state of a [`Sampler`] grows by with each number.
+const STEP: u64 = 0x9e37_79b9_7f4a_7c15;
+
 pub struct Sampler {
     pub p: SamplingParams,
     state: u64,
@@ -128,8 +131,8 @@ impl Sampler {
 
     /// The draw of the weights alone that [`sample`](Sampler::sample) makes, where it makes one: of a temperature
     /// above 0, a top-k of 0 and a top-p of 1, and no penalties; its least share is `min_p`, or [`LEAST`]. An engine
-    /// that has the logits elsewhere than the host draws there, of numbers it takes of
-    /// [`uniform`](Sampler::uniform).
+    /// that has the logits elsewhere than the host draws there, of the
+    /// [`numbers`](Sampler::numbers) of each token.
     pub fn draw(&self) -> Option<Draw> {
         let p = &self.p;
         let plain = p.repeat_penalty == 1.0 && p.presence_penalty == 0.0 && p.frequency_penalty == 0.0;
@@ -139,13 +142,31 @@ impl Sampler {
 
     /// A number drawn evenly from `[0, 1)`, of 24 bits.
     pub fn uniform(&mut self) -> f32 {
+        let next = self.after(1);
+        self.state = self.state.wrapping_add(STEP);
+        next
+    }
+
+    /// The `i`th number that [`uniform`](Sampler::uniform) gives from now on, from 1.
+    fn after(&self, i: u64) -> f32 {
         // splitmix64
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
+        let mut z = self.state.wrapping_add(STEP.wrapping_mul(i));
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^= z >> 31;
         (z >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// The two numbers of the [`draw`](Sampler::draw) of each token from the next on, which leave the sampler as it is:
+    /// a token taken takes its own of it by [`drew`](Sampler::drew). So an engine that draws tokens ahead, some of
+    /// which it does not keep, draws each by the numbers that a draw of a token at a time does.
+    pub fn numbers(&self) -> impl Iterator<Item = [f32; 2]> {
+        (0..).map(|i| [self.after(2 * i + 1), self.after(2 * i + 2)])
+    }
+
+    /// Takes the numbers of the next token's draw.
+    pub fn drew(&mut self) {
+        self.state = self.state.wrapping_add(STEP.wrapping_mul(2));
     }
 
     /// Of `weighed` tokens, `total` their weights' sum, the one whose weight holds a number drawn of `[0, total)`,
@@ -264,6 +285,20 @@ mod tests {
             *v = if i % 2 == 0 { f32::NEG_INFINITY } else { -0.0 };
         }
         vec![spread, flat, ties, odd, vec![-3.0; n]]
+    }
+
+    /// The numbers of the draws ahead are those that the sampler gives as each token takes its own.
+    #[test]
+    fn the_numbers_ahead_are_those_of_a_token_at_a_time() {
+        let params = SamplingParams { temperature: 1.0, seed: 7, ..SamplingParams::default() };
+        let (mut one, mut other) = (Sampler::new(params.clone()), Sampler::new(params));
+        let ahead: Vec<[f32; 2]> = one.numbers().take(9).collect();
+        for (i, &pair) in ahead.iter().enumerate() {
+            assert_eq!(one.numbers().next(), Some(pair), "token {i}");
+            one.drew();
+            assert_eq!([other.uniform(), other.uniform()], pair, "token {i}");
+        }
+        assert_eq!(one.uniform(), other.uniform());
     }
 
     /// A sampler is greedy of a temperature of 0 and no penalties, and then gives the greatest logit, as `argmax`

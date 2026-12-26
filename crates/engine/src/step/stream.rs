@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use ik_cpu::Format::{Mxfp8, Nvfp4};
-use ik_cpu::{Experts, Format, Matrix};
+use ik_cpu::{Experts, Format};
 use ik_model::config::Hp;
 use kernite_cuda::{Beside, Buffer, Cuda, Frozen, Grid, Part};
 use kernite_graph_engine::Near;
@@ -107,11 +107,12 @@ type Frozen8 = Rc<Frozen<Arc<Experts<Near<u8>>>, u8>>;
 /// The copies of a round's experts, of each matrix of each node, `[m * nodes + p]`, to a stage that they hold.
 type Copies = Vec<Beside<Buffer<u8>, Frozen8>>;
 
-/// A node's part of the vocabulary head, frozen, which the GPU copies its own back from as a long prompt's steps end.
-pub type HeadPart = Rc<Frozen<Arc<Matrix<Near<u32>>>, u32>>;
+/// A node's part of the vocabulary head's codes, packed as the GPU has them, frozen, which the GPU copies its own back
+/// from as a long prompt's steps end.
+pub type HeadPart = Rc<Frozen<Near<u32>, u32>>;
 
-/// The words of the vocabulary head that the GPU copies back at a visit's start, beside the step: of 883 MB, 37
-/// pieces, fewer than a step's 48 visits.
+/// The words of the vocabulary head's codes that the GPU copies back at a visit's start, beside the step: of 695 MB,
+/// 28 pieces, fewer than a step's 48 visits.
 const PIECE: usize = 6 << 20;
 
 /// The vocabulary head that the GPU copies back from the nodes' `parts`, in order, a piece at a time: the words it

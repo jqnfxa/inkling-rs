@@ -125,6 +125,9 @@ pub mod kernels {
     /// token, which it puts in shared memory; the first warp sums the squares, in the order of `norm`'s lanes; and each
     /// thread norms its run, scales it by the power of two of the greatest, and writes it. On this PC, 4096 rows of
     /// 2304 took 59 us, where the two took 146: the rows normed went to the GPU's memory and back.
+    ///
+    /// The tokens are of `inputs` inputs of `each` tokens, one input's after another's: input a's rows are from run `a
+    /// zx` on in `x`, of `xs` runs, and its weights from run `a zg` on in `g`, of `gs`.
     pub extern "ptx-kernel" fn pack_normed(
         x: *const f32,
         g: *const f32,
@@ -134,6 +137,12 @@ pub mod kernels {
         rounds: u32,
         tokens: u32,
         eps: f32,
+        each: u32,
+        inputs: u32,
+        zx: u32,
+        xs: u32,
+        zg: u32,
+        gs: u32,
     ) {
         let row: shared<[f32; 3072], 16>;
         let (norm, greatest): (shared<[f32; 1]>, shared<[u32; 1]>);
@@ -198,11 +207,36 @@ pub mod kernels {
         if past {
             bra(loaded);
         }
-        mad.lo.u32(e, token, runs, q);
+        let (input, own): (u32, u32);
+        setp.lt.u32(past, each, 1);
+        if past {
+            bra(loaded);
+        }
+        div.u32(input, token, each);
+        rem.u32(own, token, each);
+        setp.ge.u32(past, input, inputs);
+        if past {
+            bra(loaded);
+        }
+        setp.ge.u32(past, own, each);
+        if past {
+            bra(loaded);
+        }
+        mad.lo.u32(e, own, runs, q);
+        mad.lo.u32(e, input, zx, e);
+        setp.ge.u32(past, e, xs);
+        if past {
+            bra(loaded);
+        }
         mad.wide.u32(at, e, 32, x);
         ld.global.nc.v4.f32((v[0], v[1], v[2], v[3]), [at]);
         ld.global.nc.v4.f32((v[4], v[5], v[6], v[7]), [at + 16]);
-        mad.wide.u32(at, q, 32, g);
+        mad.lo.u32(e, input, zg, q);
+        setp.ge.u32(past, e, gs);
+        if past {
+            bra(loaded);
+        }
+        mad.wide.u32(at, e, 32, g);
         ld.global.nc.v4.f32((w[0], w[1], w[2], w[3]), [at]);
         ld.global.nc.v4.f32((w[4], w[5], w[6], w[7]), [at + 16]);
         label(loaded);
@@ -317,8 +351,7 @@ pub mod kernels {
     /// [`norm`] norms it, each rounded to the nearest BF16. Of three inputs of one matrix's rows, a block's rows from
     /// `second` on, and again from `third`, take the second input and weights and the third, `zx` runs of 4 floats on
     /// in `x` and `zg` in `g`, of the `xs` and `gs` runs they have; token `i`'s inputs are `i tx` runs on, and its
-    /// products `i ty` runs on in `y`, of `ys` runs. Of `K = 1`, a tile of 16 rows that `keep`, of `tiles`, marks 0 is
-    /// neither summed nor written.
+    /// products `i ty` runs on in `y`, of `ys` runs.
     ///
     /// The token is `ctaid.x`, of `tokens`, and the rows `8 ctaid.y` on, so that the blocks of one tile's tokens run
     /// together, of its rows in L2. The token is the rows of the `mma`s' first operand, of which rows `g + 8` are 0, so
@@ -333,8 +366,8 @@ pub mod kernels {
     /// s it multiplies step s, 8 `mma`s in a chain, and between them copies step `s + S - 1` into the stage of the step
     /// before, and loads the fragments of step s + 1, which no branch keeps apart from the chain. The first row of
     /// lanes writes the sums.
-    #[instances((0, 4, 0), (1, 4, 0), (0, 8, 0), (1, 8, 0), (1, 4, 1), (1, 8, 1))]
-    pub extern "ptx-kernel" fn token<const P: usize, const S: usize, const K: usize>(
+    #[instances((0, 4), (1, 4), (0, 8), (1, 8))]
+    pub extern "ptx-kernel" fn token<const P: usize, const S: usize>(
         w: *const u32,
         x: *const f32,
         g: *const f32,
@@ -352,8 +385,6 @@ pub mod kernels {
         ty: u32,
         ys: u32,
         tokens: u32,
-        keep: *const u32,
-        tiles: u32,
     ) {
         let xb: shared<[u32; 1152 * P + 4], 16>;
         let sl0: shared<[u32; (512 + 128 * (1 - P)) * ((S + 15) / 16) + 4], 16>;
@@ -372,7 +403,6 @@ pub mod kernels {
         let sl13: shared<[u32; (512 + 128 * (1 - P)) * ((S + 2) / 16) + 4], 16>;
         let sl14: shared<[u32; (512 + 128 * (1 - P)) * ((S + 1) / 16) + 4], 16>;
         let sl15: shared<[u32; (512 + 128 * (1 - P)) * ((S + 0) / 16) + 4], 16>;
-        let marked: shared<[u32; 4], 16>;
         // The weights, which a launch reads once, leave L2 first, so that what the kernels after read again stays.
         let stream: b64;
         createpolicy.fractional.L2__evict_first.b64(stream, 1.0);
@@ -432,41 +462,6 @@ pub mod kernels {
         setp.gt.u32(past, j2, 1);
         if past {
             ret();
-        }
-        // Of `K = 1`, a tile of 16 rows that `keep` marks 0 has nothing to do: the first lane loads the mark, which the
-        // others read of shared memory.
-        if K == 1 {
-            let (mark, t16, at_mark): (u32, u32, u32);
-            let skip: pred;
-            let at_k: u64;
-            div.u32(t16, first, 16);
-            setp.ge.u32(skip, t16, tiles);
-            if skip {
-                ret();
-            }
-            mov.u32(at_mark, marked);
-            setp.ge.u32(skip, c, 1);
-            if skip {
-                bra(marked_it);
-            }
-            setp.ge.u32(skip, h, 1);
-            if skip {
-                bra(marked_it);
-            }
-            setp.ge.u32(skip, i, 1);
-            if skip {
-                bra(marked_it);
-            }
-            mad.wide.u32(at_k, t16, 4, keep);
-            ld.global.nc.u32(mark, [at_k]);
-            st.shared.u32([at_mark], mark);
-            label(marked_it);
-            bar.sync(0);
-            ld.shared.u32(mark, [at_mark]);
-            setp.eq.u32(skip, mark, 0);
-            if skip {
-                ret();
-            }
         }
         add.u32(j, j, j2);
         mul.lo.u32(input, j, zx);
@@ -1012,8 +1007,8 @@ pub mod kernels {
     /// it multiplies step s, 8 `mma`s in a chain of its floats rounded to BF16, and between them copies step `s + S -
     /// 1` into the stage of the step before, and loads the floats and the fragments of step s + 1. A lane past the
     /// tokens loads another's floats, or none past `x`, and writes none.
-    #[instances((4, 0), (8, 0), (4, 1))]
-    pub extern "ptx-kernel" fn tokens<const S: usize, const K: usize>(
+    #[instances(4, 8)]
+    pub extern "ptx-kernel" fn tokens<const S: usize>(
         w: *const u32,
         x: *const f32,
         y: *mut f32,
@@ -1027,8 +1022,6 @@ pub mod kernels {
         ty: u32,
         ys: u32,
         tokens: u32,
-        keep: *const u32,
-        tiles: u32,
     ) {
         let sl0: shared<[u32; 512 * ((S + 15) / 16) + 4], 16>;
         let sl1: shared<[u32; 512 * ((S + 14) / 16) + 4], 16>;
@@ -1046,7 +1039,6 @@ pub mod kernels {
         let sl13: shared<[u32; 512 * ((S + 2) / 16) + 4], 16>;
         let sl14: shared<[u32; 512 * ((S + 1) / 16) + 4], 16>;
         let sl15: shared<[u32; 512 * ((S + 0) / 16) + 4], 16>;
-        let marked: shared<[u32; 4], 16>;
         // The weights, which a launch reads once, leave L2 first, so that what the kernels after read again stays.
         let stream: b64;
         createpolicy.fractional.L2__evict_first.b64(stream, 1.0);
@@ -1108,41 +1100,6 @@ pub mod kernels {
         setp.gt.u32(past, j2, 1);
         if past {
             ret();
-        }
-        // Of `K = 1`, a tile of 16 rows that `keep` marks 0 has nothing to do: the first lane loads the mark, which the
-        // others read of shared memory.
-        if K == 1 {
-            let (mark, t16, at_mark): (u32, u32, u32);
-            let skip: pred;
-            let at_k: u64;
-            div.u32(t16, first, 16);
-            setp.ge.u32(skip, t16, tiles);
-            if skip {
-                ret();
-            }
-            mov.u32(at_mark, marked);
-            setp.ge.u32(skip, c, 1);
-            if skip {
-                bra(marked_it);
-            }
-            setp.ge.u32(skip, h, 1);
-            if skip {
-                bra(marked_it);
-            }
-            setp.ge.u32(skip, i, 1);
-            if skip {
-                bra(marked_it);
-            }
-            mad.wide.u32(at_k, t16, 4, keep);
-            ld.global.nc.u32(mark, [at_k]);
-            st.shared.u32([at_mark], mark);
-            label(marked_it);
-            bar.sync(0);
-            ld.shared.u32(mark, [at_mark]);
-            setp.eq.u32(skip, mark, 0);
-            if skip {
-                ret();
-            }
         }
         add.u32(j, j, j2);
         mul.lo.u32(input, j, zx);
@@ -1588,24 +1545,19 @@ mod tests {
     }
 
     /// The instances of one input of `k` values a token, with their grids: of P = 0, or of P = 1 normed by `g`; T 0 of
-    /// `token`, 2 of `tokens`, and 3 and 4 of them of a `keep`.
+    /// `token`, and 2 of `tokens`.
     fn product(
         k: &Kernels,
         (p, t, s): (usize, usize, usize),
         (w, x, g): (&kernite_cuda::Buffer<u32>, &kernite_cuda::Buffer<f32>, &kernite_cuda::Buffer<f32>),
-        keep: Option<&kernite_cuda::Buffer<u32>>,
         y: &mut kernite_cuda::Buffer<f32>,
         (rows, values, tokens): (usize, usize, usize),
         (second, third, inputs): (u32, u32, usize),
     ) {
         let grid = match (t, s) {
-            (0 | 3, _) => Grid::of([tokens, rows / 8, 1], [4, 2, 4]),
-            (2 | 4, _) => Grid::of([rows / 8, tokens.div_ceil(8), 1], [4, 2, 4]),
+            (0, _) => Grid::of([tokens, rows / 8, 1], [4, 2, 4]),
+            (2, _) => Grid::of([rows / 8, tokens.div_ceil(8), 1], [4, 2, 4]),
             _ => unreachable!(),
-        };
-        let (keep, kt) = match keep {
-            Some(keep) => (keep, (rows / 16) as u32),
-            None => (w, 0),
         };
         let (steps, eps) = ((values / 64) as u32, 1e-6_f32);
         let (zx, xs, zg, gs) = (
@@ -1618,119 +1570,20 @@ mod tests {
             ((inputs * values / 4) as u32, (rows / 4) as u32, (tokens * rows / 4) as u32, tokens as u32);
         let r = rows as u32;
         match (p, t, s) {
-            (0, 0, 8) => k.token::<0, 8, 0>(
-                grid,
-                w,
-                x,
-                g,
-                y,
-                r,
-                steps / 2,
-                eps,
-                second,
-                third,
-                zx,
-                xs,
-                zg,
-                gs,
-                tx,
-                ty,
-                ys,
-                n,
-                keep,
-                kt,
-            ),
-            (1, 0, 8) => k.token::<1, 8, 0>(
-                grid,
-                w,
-                x,
-                g,
-                y,
-                r,
-                steps / 2,
-                eps,
-                second,
-                third,
-                zx,
-                xs,
-                zg,
-                gs,
-                tx,
-                ty,
-                ys,
-                n,
-                keep,
-                kt,
-            ),
-            (0, 0, 4) => k.token::<0, 4, 0>(
-                grid,
-                w,
-                x,
-                g,
-                y,
-                r,
-                steps / 2,
-                eps,
-                second,
-                third,
-                zx,
-                xs,
-                zg,
-                gs,
-                tx,
-                ty,
-                ys,
-                n,
-                keep,
-                kt,
-            ),
-            (1, 0, 4) => k.token::<1, 4, 0>(
-                grid,
-                w,
-                x,
-                g,
-                y,
-                r,
-                steps / 2,
-                eps,
-                second,
-                third,
-                zx,
-                xs,
-                zg,
-                gs,
-                tx,
-                ty,
-                ys,
-                n,
-                keep,
-                kt,
-            ),
-            (1, 3, 4) => k.token::<1, 4, 1>(
-                grid,
-                w,
-                x,
-                g,
-                y,
-                r,
-                steps / 2,
-                eps,
-                second,
-                third,
-                zx,
-                xs,
-                zg,
-                gs,
-                tx,
-                ty,
-                ys,
-                n,
-                keep,
-                kt,
-            ),
-            (0, 2, 4) => k.tokens::<4, 0>(grid, w, x, y, r, steps / 2, second, third, zx, xs, tx, ty, ys, n, keep, kt),
-            (0, 2, 8) => k.tokens::<8, 0>(grid, w, x, y, r, steps / 2, second, third, zx, xs, tx, ty, ys, n, keep, kt),
-            (0, 4, 4) => k.tokens::<4, 1>(grid, w, x, y, r, steps / 2, second, third, zx, xs, tx, ty, ys, n, keep, kt),
+            (0, 0, 8) => {
+                k.token::<0, 8>(grid, w, x, g, y, r, steps / 2, eps, second, third, zx, xs, zg, gs, tx, ty, ys, n)
+            }
+            (1, 0, 8) => {
+                k.token::<1, 8>(grid, w, x, g, y, r, steps / 2, eps, second, third, zx, xs, zg, gs, tx, ty, ys, n)
+            }
+            (0, 0, 4) => {
+                k.token::<0, 4>(grid, w, x, g, y, r, steps / 2, eps, second, third, zx, xs, zg, gs, tx, ty, ys, n)
+            }
+            (1, 0, 4) => {
+                k.token::<1, 4>(grid, w, x, g, y, r, steps / 2, eps, second, third, zx, xs, zg, gs, tx, ty, ys, n)
+            }
+            (0, 2, 4) => k.tokens::<4>(grid, w, x, y, r, steps / 2, second, third, zx, xs, tx, ty, ys, n),
+            (0, 2, 8) => k.tokens::<8>(grid, w, x, y, r, steps / 2, second, third, zx, xs, tx, ty, ys, n),
             _ => unreachable!(),
         }
         .unwrap();
@@ -1741,8 +1594,8 @@ mod tests {
 
     /// The products of 11 tokens of 128 to 3072 values, of P = 1 2304 at most, of 3 inputs of 128 rows, each instance:
     /// each sum the same, bit for bit, as kernite-dense's `gemm_shared` of the input's rows, of the input; and of P =
-    /// 1, of it as `norm` norms it by its weights. Of a `keep`, the tiles it marks 0 are not written. And `norm` of
-    /// each token alone is the same as of the 11. It runs where a GPU is.
+    /// 1, of it as `norm` norms it by its weights. And `norm` of each token alone is the same as of the 11. It runs
+    /// where a GPU is.
     #[test]
     fn products_sum_as_gemm_shared_does() {
         let Ok(cuda) = Cuda::new() else {
@@ -1814,7 +1667,6 @@ mod tests {
                     k,
                     (p, t, s),
                     (&wb, &xb, &gb),
-                    None,
                     &mut y,
                     (rows, values, tokens),
                     (part as u32, 2 * part as u32, 3),
@@ -1829,19 +1681,6 @@ mod tests {
                         i % rows
                     );
                 }
-            }
-        }
-        // Of a mark of each tile of 16 rows, those marked 0 are not written, and the others as they are of all.
-        let marks: Vec<u32> = (0..rows / 16).map(|i| u32::from(i % 3 != 1)).collect();
-        let kb = cuda.upload(&marks).unwrap();
-        for (p, t) in [(1, 3), (0, 4)].into_iter().filter(|&(p, _)| p == 0 || values <= 2304) {
-            let mut y = cuda.upload(&vec![f32::NAN; tokens * rows]).unwrap();
-            let (wb, xb, gb, kb) = (&wb, &xb, &gb, Some(&kb));
-            product(k, (p, t, 4), (wb, xb, gb), kb, &mut y, (rows, values, tokens), (part as u32, 2 * part as u32, 3));
-            let y = y.read().unwrap();
-            for (i, (a, b)) in y.iter().zip(&want[p]).enumerate() {
-                let kept = marks[i % rows / 16] == 1;
-                assert!(if kept { a.to_bits() == b.to_bits() } else { a.is_nan() }, "P {p}, T {t}: {i}: {a} {b}");
             }
         }
     }
@@ -1877,7 +1716,6 @@ mod tests {
                         &k,
                         (p, t, s),
                         (&ws[launch % copies], &xb, &gb),
-                        None,
                         &mut y,
                         (rows, values, tokens),
                         (u32::MAX, u32::MAX, 1),
@@ -1946,7 +1784,8 @@ mod tests {
 
     /// `pack_normed` writes what `pack_tokens` packs of what `norm` writes, bit for bit, the zeros past a row and past
     /// the last token too: of rows shorter than a round and of many, of tokens of one panel and of three, among them a
-    /// row of zeros, a row as small as `eps` and smaller, and a row with a NaN. It runs where a GPU is.
+    /// row of zeros, a row as small as `eps` and smaller, and a row with a NaN; and of three inputs normed by weights
+    /// of their own, whose rows lie apart, side by side, or are the same. It runs where a GPU is.
     #[test]
     fn pack_normed_packs_what_norm_writes_bit_for_bit() {
         let Ok(cuda) = Cuda::new() else {
@@ -1954,15 +1793,21 @@ mod tests {
             return;
         };
         let (k, many) = (Kernels::load(&cuda).unwrap(), kernite_dense::packed::kernels::Kernels::load(&cuda).unwrap());
-        for (n, tokens) in [(128, 1), (2304, 7), (2304, 300), (3072, 129)] {
-            let mut x: Vec<f32> = (0..tokens * n).map(|i| value(i, 3.0)).collect();
+        let cases = [(128, 1, 1, 0), (2304, 7, 1, 0), (2304, 300, 1, 0), (3072, 129, 1, 0)];
+        // Of three inputs, how many rows on the next one's are. Of a row with a NaN and no whole rounds, which no
+        // matrix of the engine's has, the values past it are NaN here and 0 there: its products are NaN of both.
+        for (n, each, inputs, apart) in cases.into_iter().chain([(2304, 5, 3, 0), (2304, 8, 3, 8), (768, 50, 3, 53)]) {
+            let (tokens, rows) = (inputs * each, (inputs - 1) * apart + each);
+            let mut x: Vec<f32> = (0..rows * n).map(|i| value(i, 3.0)).collect();
             for (t, by) in [(1, 0.0), (2, 1e-12), (3, 1e-30), (4, 1e18)] {
                 x.iter_mut().skip(t * n).take(n).for_each(|x| *x *= by);
             }
             if let Some(x) = x.get_mut(5 * n + 77) {
                 *x = f32::NAN;
             }
-            let g: Vec<f32> = (0..n).map(|i| 1.0 + value(i, 0.2)).collect();
+            // Of 8 tokens an input, one row of weights for all.
+            let own_g = if each == 8 { 0 } else { n };
+            let g: Vec<f32> = (0..(inputs - 1) * own_g + n).map(|i| 1.0 + value(i, 0.2)).collect();
             let (x, g) = (cuda.upload(&x).unwrap(), cuda.upload(&g).unwrap());
             let (rounds, panels, eps) = (n.div_ceil(192), tokens.div_ceil(128), 1e-6);
             let blocks = [16, 8, panels];
@@ -1974,11 +1819,28 @@ mod tests {
             };
             let ((mut want, mut scales), (mut got, mut mine)) = (room(), room());
             let mut y = cuda.alloc::<f32>(tokens * n).unwrap();
-            let [runs, rounds, tokens] = [n / 8, rounds, tokens].map(|n| n as u32);
-            k.norm(Grid::of([tokens as usize, 1, 1], [32, 1, 1]), &x, &g, &mut y, runs * 2, tokens, eps).unwrap();
-            many.pack_tokens(grid, &y, &mut want, &mut scales, runs, rounds, tokens).unwrap();
-            k.pack_normed(own, &x, &g, &mut got, &mut mine, runs, rounds, tokens, eps).unwrap();
-            assert_eq!(got.read().unwrap(), want.read().unwrap(), "{tokens} rows of {n}");
+            let one = Grid::of([each, 1, 1], [32, 1, 1]);
+            for a in 0..inputs {
+                let (x, g) =
+                    (x.part(a * apart * n..(a * apart + each) * n).unwrap(), g.part(a * own_g..a * own_g + n).unwrap());
+                let y = &mut y.part_mut(a * each * n..(a + 1) * each * n).unwrap();
+                k.norm(one, &x, &g, y, (n / 4) as u32, each as u32, eps).unwrap();
+            }
+            let [runs, rounds, all] = [n / 8, rounds, tokens].map(|n| n as u32);
+            many.pack_tokens(grid, &y, &mut want, &mut scales, runs, rounds, all).unwrap();
+            let (zx, xs) = (apart as u32 * runs, rows as u32 * runs);
+            let (zg, gs) = ((own_g / 8) as u32, (g.len() / 8) as u32);
+            k.pack_normed(own, &x, &g, &mut got, &mut mine, runs, rounds, all, eps, each, inputs, zx, xs, zg, gs)
+                .unwrap();
+            let (got, want) = (got.read().unwrap(), want.read().unwrap());
+            let apart = got.iter().zip(&want).enumerate().filter(|(_, (a, b))| a != b).map(|(i, (a, b))| (i, *a, *b));
+            let apart: Vec<_> = apart.collect();
+            assert!(
+                apart.is_empty(),
+                "{tokens} rows of {n}: {} words apart, {:x?}",
+                apart.len(),
+                &apart[..apart.len().min(4)]
+            );
             let bits = |x: Vec<f32>| x.into_iter().map(f32::to_bits).collect::<Vec<_>>();
             assert_eq!(bits(mine.read().unwrap()), bits(scales.read().unwrap()), "the scales of {tokens} rows of {n}");
         }
@@ -2012,6 +1874,12 @@ mod tests {
                         12,
                         4096,
                         1e-6,
+                        4096,
+                        1,
+                        0,
+                        4096 * 288,
+                        0,
+                        288,
                     )
                     .unwrap();
                 } else {

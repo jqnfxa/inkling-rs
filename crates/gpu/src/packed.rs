@@ -32,28 +32,66 @@ pub struct Packed {
     pub base: u32,
 }
 
+/// The words of a part of a matrix that a thread packs at least.
+const PART: usize = 1 << 22;
+
 /// Packs the BF16 matrix `w` of rows of `k` values, two a word, the first in the low half: of a multiple of 8 rows, of
-/// a multiple of 128 values, 3072 at most.
+/// a multiple of 128 values, 3072 at most. Of a large one, threads pack a part each.
 pub fn pack(w: &[u32], k: usize) -> Packed {
     let (steps, rows) = (k / STEP, w.len() / (k / 2).max(1));
     assert!(k.is_multiple_of(STEP) && (1..=STEPS).contains(&steps), "rows of {k} values");
     assert!(rows.is_multiple_of(TILE) && w.len() == rows * k / 2, "{} words of rows of {k}", w.len());
+    let tiles = rows / TILE;
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(w.len() / PART).max(1);
+    let each = tiles.div_ceil(threads).max(1);
+    let parts = || w.chunks(each * TILE * k / 2);
+    let mut count = [0usize; 256];
+    std::thread::scope(|s| {
+        let counts: Vec<_> = parts().map(|w| s.spawn(|| exponents(w))).collect();
+        for of in counts {
+            let of = of.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            count.iter_mut().zip(of).for_each(|(all, of)| *all += of);
+        }
+    });
+    // The base that leaves the fewest values out, the largest of as many.
+    let inside = |&base: &usize| count[base..base + 8].iter().sum::<usize>();
+    let base = (0..=120).max_by_key(inside).unwrap_or(0) as u8;
+    let (mut codes, mut marks, mut sides) = (vec![0; tiles * steps * 384], vec![0; tiles * 64], vec![]);
+    std::thread::scope(|s| {
+        let to = codes.chunks_mut(each * steps * 384).zip(marks.chunks_mut(each * 64));
+        let packed: Vec<_> =
+            parts().zip(to).map(|(w, (c, m))| (s.spawn(move || pack_part(w, k, base, c)), m)).collect();
+        for (of, marks) in packed {
+            let (of, own) = of.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            // A part's first side is after those of the parts before.
+            let before = (sides.len() / 8) as u32;
+            for (to, [mask, side]) in marks.as_chunks_mut::<2>().0.iter_mut().zip(of) {
+                *to = [mask, before + side];
+            }
+            sides.extend(own);
+        }
+    });
+    Packed { codes, marks, sides, base: base.into() }
+}
+
+/// How many values of `w` have each upper 7 bits of the exponent.
+fn exponents(w: &[u32]) -> [usize; 256] {
     let mut count = [0usize; 256];
     for pair in w {
         let [_, a, _, b] = pair.to_le_bytes();
         count[usize::from(a & 0x7f)] += 1;
         count[usize::from(b & 0x7f)] += 1;
     }
-    // The base that leaves the fewest values out, the largest of as many.
-    let inside = |&base: &usize| count[base..base + 8].iter().sum::<usize>();
-    let base = (0..=120).max_by_key(inside).unwrap_or(0) as u8;
-    let tiles = rows / TILE;
-    let mut p =
-        Packed { codes: vec![0; tiles * steps * 384], marks: vec![0; tiles * 64], sides: vec![], base: base.into() };
-    let codes = p.codes.chunks_exact_mut(steps * 384);
-    for ((tile, marks), codes) in w.chunks_exact(TILE * k / 2).zip(p.marks.as_chunks_mut::<64>().0).zip(codes) {
-        for (lane, marks) in marks.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            marks[1] = (p.sides.len() / 8) as u32;
+    count
+}
+
+/// Packs `w`, tiles of a matrix of rows of `k` values, into `codes`, of `base`: gives the tiles' marks, whose sides are
+/// counted from the first of `w`, and the sides.
+fn pack_part(w: &[u32], k: usize, base: u8, codes: &mut [u32]) -> (Vec<[u32; 2]>, Vec<u32>) {
+    let (mut marks, mut sides) = (vec![], vec![]);
+    for (tile, codes) in w.chunks_exact(TILE * k / 2).zip(codes.chunks_exact_mut(k / STEP * 384)) {
+        for lane in 0..32 {
+            let mut mark = [0, (sides.len() / 8) as u32];
             let row = &tile[lane / 4 * k / 2..][..k / 2];
             for (s, (row, codes)) in row.as_chunks::<64>().0.iter().zip(codes.as_chunks_mut::<384>().0).enumerate() {
                 let mut side = [0u32; 8];
@@ -75,13 +113,14 @@ pub fn pack(w: &[u32], k: usize) -> Packed {
                         if m % 2 == 0 { four } else { four << 4 & 0x7070_7070 | four >> 4 & 0x0808_0808 };
                 }
                 if side != [0; 8] {
-                    marks[0] |= 1 << s;
-                    p.sides.extend(side);
+                    mark[0] |= 1 << s;
+                    sides.extend(side);
                 }
             }
+            marks.push(mark);
         }
     }
-    p
+    (marks, sides)
 }
 
 /// Of each row of the BF16 matrix `w` of rows of `k` values, two words that [`token`](kernels) multiplies it by, as
@@ -785,6 +824,483 @@ pub mod kernels {
         st.global.v2.f32([at], (acc[0], acc[1]));
     }
 
+    /// `y[t][r]`, row `r` of a matrix packed, as [`token`] has its `codes`, `marks`, `sides`, `tiles`, `steps`, `base`
+    /// and `count`, times token `t`'s input `x`, rounded to the nearest BF16: of the matrix's BF16 values as they are,
+    /// in sums of f32, a chain of a row's `mma`s from +0, the bits of [`dense`](crate::dense)'s `tokens`. Token `t`'s
+    /// input is `t tx` runs of 4 floats on in `x`, of `xs` runs, and its products `t ty` on in `y`, of `ys`. Of `K =
+    /// 1`, only the tiles of 16 rows that `keep` `[marks_of][kept]` marks, not 0, for one of `marks_of` tokens, 32 at
+    /// most.
+    ///
+    /// A block is a warp, `[4][2][4]`, a tile of rows, `ctaid.x`, and 8 tokens, `8 ctaid.y` on, which are the rows `g`
+    /// of the `mma`s' first operand, as [`tokens`]' are: so 1 token takes as long as 8. A lane loads its codes 2 steps
+    /// ahead and its token's pairs one. Of the vocabulary head of Inkling-2, 926 MB of BF16, on this PC, 1 token and 8
+    /// take 0.84 ms, where `dense`'s of the matrix as it is took 1.09 and 1.21; and of a token's tiles kept, 28 us,
+    /// where 34.
+    #[instances(0, 1)]
+    #[allow(clippy::too_many_arguments)]
+    pub extern "ptx-kernel" fn head<const K: usize>(
+        codes: *const u32,
+        marks: *const u32,
+        sides: *const u32,
+        x: *const f32,
+        y: *mut f32,
+        tiles: u32,
+        steps: u32,
+        base: u32,
+        count: u32,
+        xs: u32,
+        tx: u32,
+        ty: u32,
+        ys: u32,
+        tokens: u32,
+        keep: *const u32,
+        kept: u32,
+        marks_of: u32,
+    ) {
+        let stream: b64;
+        createpolicy.fractional.L2__evict_first.b64(stream, 1.0);
+        let (c, h, i, lane, tok, tile, e, k, most, s, far, high, two): (
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+        );
+        let (past, more, has): (pred, pred, pred);
+        let at: u64;
+        mov.u32(c, tid.x);
+        mov.u32(h, tid.y);
+        mov.u32(i, tid.z);
+        mad.lo.u32(lane, h, 4, c);
+        mad.lo.u32(lane, i, 8, lane);
+        mov.u32(tile, ctaid.x);
+        mad.lo.u32(tok, i, 2, h);
+        mov.u32(k, ctaid.y);
+        mad.lo.u32(tok, k, 8, tok);
+        setp.ge.u32(past, tile, tiles);
+        if past {
+            ret();
+        }
+        // Of `K = 1`, a tile of 16 rows that no token's marks have has nothing to do: of a token each, the lanes load
+        // the marks, and end alike by their vote.
+        if K == 1 {
+            let (mark, half): (u32, u32);
+            shr.u32(half, tile, 1);
+            setp.ge.u32(past, half, kept);
+            if past {
+                ret();
+            }
+            mov.u32(mark, 0);
+            setp.lt.u32(has, lane, marks_of);
+            mad.lo.u32(k, lane, kept, half);
+            mad.wide.u32(at, k, 4, keep);
+            if has {
+                ld.global.nc.u32(mark, [at]);
+            }
+            setp.ne.u32(has, mark, 0);
+            vote.sync.ballot.b32(mark, has, 0xffffffff);
+            setp.eq.u32(past, mark, 0);
+            if past {
+                ret();
+            }
+        }
+        mul.lo.u32(most, tiles, steps);
+        mul.lo.u32(most, most, 96);
+        setp.lt.u32(past, most, 65);
+        if past {
+            ret();
+        }
+        sub.u32(most, most, 64);
+        mul.lo.u32(e, tile, steps);
+        mad.lo.u32(e, e, 96, lane);
+        let (mask, own): (u32, u32);
+        mad.lo.u32(k, tile, 32, lane);
+        mad.wide.u32(at, k, 8, marks);
+        ld.global.nc.v2.u32((mask, own), [at]);
+        // A matrix has fewer than 2^24 sides.
+        and.b32(own, own, 0xff_ffff);
+        let (q, d): ([u32; 24], [u32; 16]);
+        for r in 0..24 {
+            mov.u32(q[r], 0);
+        }
+        let (coded, table): (u64, u64);
+        mov.u64(coded, codes);
+        mov.u64(table, sides);
+        mul.lo.u32(high, base, 0x0101_0101);
+        for st in 0..2 {
+            mov.u32(s, st as u32);
+            setp.lt.u32(more, s, steps);
+            mad.lo.u32(k, s, 96, e);
+            fetch::<2, { st }>(q, d, coded, table, k, most, more, mask, s, own, count, stream);
+        }
+        // The lane's pairs of its token, `bx` on, of the `2 xs` of `x`: of step s, `64 s + 4 u + c`, u to 16, two sets
+        // of registers, a round's and the next's.
+        let (bx, xs2, xe): (u32, u32, u32);
+        let xf: [f32; 64];
+        shl.b32(xs2, xs, 1);
+        for u in 0..64 {
+            mov.f32(xf[u], 0.0);
+        }
+        mul.lo.u32(bx, tok, tx);
+        shl.b32(bx, bx, 1);
+        add.u32(bx, bx, c);
+        add.u32(xe, bx, 60);
+        setp.lt.u32(has, xe, xs2);
+        mad.wide.u32(at, bx, 8, x);
+        for u in 0..16 {
+            if has {
+                ld.global.nc.v2.f32((xf[2 * u], xf[2 * u + 1]), [at + (32 * u) as i32]);
+            }
+        }
+        let acc: [f32; 4];
+        let (a, b): ([bf16x2; 16], [bf16x2; 16]);
+        let zero: bf16x2;
+        mov.b32(zero, 0);
+        for r in 0..4 {
+            mov.f32(acc[r], 0.0);
+        }
+        mov.u32(s, 0);
+        label(round);
+        for st in 0..2 {
+            let (cur, next) = (32 * (st % 2), 32 - 32 * (st % 2));
+            setp.ge.u32(past, s, steps);
+            if past {
+                bra(summed);
+            }
+            decode::<2, { st }>(a, q, d, high);
+            for u in 0..16 {
+                cvt.rn.bf16x2.f32(b[u], xf[cur + 2 * u + 1], xf[cur + 2 * u]);
+            }
+            add.u32(far, s, 1);
+            mad.lo.u32(k, far, 64, bx);
+            add.u32(xe, k, 60);
+            setp.lt.u32(has, xe, xs2);
+            mad.wide.u32(at, k, 8, x);
+            for u in 0..16 {
+                if has {
+                    ld.global.nc.v2.f32((xf[next + 2 * u], xf[next + 2 * u + 1]), [at + (32 * u) as i32]);
+                }
+            }
+            add.u32(far, s, 2);
+            setp.lt.u32(more, far, steps);
+            mad.lo.u32(k, far, 96, e);
+            fetch::<2, { st }>(q, d, coded, table, k, most, more, mask, far, own, count, stream);
+            for m in 0..8 {
+                mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32(
+                    (acc[0], acc[1], acc[2], acc[3]),
+                    (b[2 * m], zero, b[2 * m + 1], zero),
+                    (a[2 * m], a[2 * m + 1]),
+                    (acc[0], acc[1], acc[2], acc[3]),
+                );
+            }
+            add.u32(s, s, 1);
+        }
+        bra(round);
+        label(summed);
+        setp.ge.u32(past, c, 4);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, h, 2);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, i, 4);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, tok, tokens);
+        if past {
+            ret();
+        }
+        let pairs: u32;
+        shl.b32(two, ty, 1);
+        mad.lo.u32(pairs, tile, 4, c);
+        setp.ge.u32(past, pairs, two);
+        if past {
+            ret();
+        }
+        mad.lo.u32(k, tok, two, pairs);
+        shl.b32(two, ys, 1);
+        setp.ge.u32(past, k, two);
+        if past {
+            ret();
+        }
+        mad.wide.u32(at, k, 8, y);
+        st.global.v2.f32([at], (acc[0], acc[1]));
+    }
+
+    /// The BF16 values of the tiles from `first` on of a matrix packed, of `tiles` of `steps` steps, `base` and `count`
+    /// sides, into `w` `[8 many][64 steps]`, two a word: the matrix that [`pack`](super::pack) packed. A block is a
+    /// warp, `[4][8]`, a step, `ctaid.x`, of the 8 rows of tile `first + ctaid.y`, of `many`.
+    pub extern "ptx-kernel" fn unpack(
+        codes: *const u32,
+        marks: *const u32,
+        sides: *const u32,
+        w: *mut u32,
+        tiles: u32,
+        steps: u32,
+        base: u32,
+        count: u32,
+        first: u32,
+        many: u32,
+    ) {
+        let stream: b64;
+        createpolicy.fractional.L2__evict_first.b64(stream, 1.0);
+        let (c, g, s, own, tile, e, k, most, high, mask, side): (
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+        );
+        let (past, more): (pred, pred);
+        let at: u64;
+        mov.u32(c, tid.x);
+        mov.u32(g, tid.y);
+        mov.u32(s, ctaid.x);
+        mov.u32(own, ctaid.y);
+        setp.ge.u32(past, s, steps);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, own, many);
+        if past {
+            ret();
+        }
+        add.u32(tile, first, own);
+        setp.ge.u32(past, tile, tiles);
+        if past {
+            ret();
+        }
+        mul.lo.u32(most, tiles, steps);
+        mul.lo.u32(most, most, 96);
+        setp.lt.u32(past, most, 65);
+        if past {
+            ret();
+        }
+        sub.u32(most, most, 64);
+        let k_lane: u32;
+        mad.lo.u32(k_lane, g, 4, c);
+        mov.u32(k, k_lane);
+        mad.lo.u32(e, tile, steps, s);
+        mad.lo.u32(e, e, 96, k);
+        mad.lo.u32(k, tile, 32, k);
+        mad.wide.u32(at, k, 8, marks);
+        ld.global.nc.v2.u32((mask, side), [at]);
+        // A matrix has fewer than 2^24 sides.
+        and.b32(side, side, 0xff_ffff);
+        let (q, d): ([u32; 12], [u32; 8]);
+        for r in 0..12 {
+            mov.u32(q[r], 0);
+        }
+        let (words, table): (u64, u64);
+        let a: [bf16x2; 16];
+        mov.u64(words, codes);
+        mov.u64(table, sides);
+        mul.lo.u32(high, base, 0x0101_0101);
+        setp.lt.u32(more, s, steps);
+        fetch::<1, 0>(q, d, words, table, e, most, more, mask, s, side, count, stream);
+        decode::<1, 0>(a, q, d, high);
+        // Lane c has pairs `4 u + c` of its row's 64, of `u` below 16, and writes pairs `16 c..16 c + 16`, which the
+        // row's 4 lanes give it.
+        let (first_lane, src): (u32, u32);
+        let run: [bf16x2; 16];
+        sub.u32(first_lane, k_lane, c);
+        for i in 0..16 {
+            mov.b32(run[i], a[i]);
+        }
+        for part in 0..4 {
+            let mine: pred;
+            setp.eq.u32(mine, c, part as u32);
+            for from in 0..4 {
+                add.u32(src, first_lane, from as u32);
+                for i in 0..4 {
+                    let got: b32;
+                    shfl.sync.idx.b32(got, a[4 * part + i], src, 31, 0xffffffff);
+                    if mine {
+                        mov.b32(run[4 * i + from], got);
+                    }
+                }
+            }
+        }
+        setp.ge.u32(past, c, 4);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, g, 8);
+        if past {
+            ret();
+        }
+        mad.lo.u32(k, own, 8, g);
+        mad.lo.u32(k, k, steps, s);
+        mad.lo.u32(k, k, 4, c);
+        mad.wide.u32(at, k, 64, w);
+        for i in 0..4 {
+            st.global.v4.b32([at + (16 * i) as i32], (run[4 * i], run[4 * i + 1], run[4 * i + 2], run[4 * i + 3]));
+        }
+    }
+
+    /// The products of `x`, a row of floats as it is, and of rows `picked[r]` of a matrix packed, as [`token`] has it,
+    /// for `r < many`, into `y[r]`, in f32; of a row past the matrix's, minus infinity: a drafter's logits of its
+    /// tokens. Where `sure[0]`, how sure the drafter is of its guesses so far, is below `least`, it writes none.
+    ///
+    /// A warp a product, `ctaid.x ntid.y + tid.y`, of blocks of `[32, .]`: lane l has the units `l + 32 j` of the
+    /// row's, `4 steps`, 96 at most, unit `4 s + c` the 32 values of step s that lane c of the row's 4 has. A lane
+    /// loads its units' codes at once, and sums each unit's products by an FMA each; the lanes add theirs up by
+    /// shuffles.
+    #[allow(clippy::too_many_arguments)]
+    pub extern "ptx-kernel" fn guesses(
+        codes: *const u32,
+        marks: *const u32,
+        sides: *const u32,
+        picked: *const u32,
+        x: *const f32,
+        y: *mut f32,
+        sure: *const f32,
+        least: f32,
+        many: u32,
+        tiles: u32,
+        steps: u32,
+        base: u32,
+        count: u32,
+    ) {
+        let stream: b64;
+        createpolicy.fractional.L2__evict_first.b64(stream, 1.0);
+        let (lane, r, row, tile, g, e, k, s, c, u, most, high, mask, side): (
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+        );
+        let (past, none, more, stop): (pred, pred, pred, pred);
+        let (sum, got, so_far): (f32, f32, f32);
+        let at: u64;
+        mov.u32(lane, tid.x);
+        mov.u32(r, ctaid.x);
+        mov.u32(e, ntid.y);
+        mov.u32(k, tid.y);
+        mad.lo.u32(r, r, e, k);
+        mov.u32(e, 0);
+        mad.wide.u32(at, e, 4, sure);
+        ld.global.nc.f32(so_far, [at]);
+        setp.lt.f32(stop, so_far, least);
+        // The lanes of a warp end alike.
+        vote.sync.ballot.b32(e, stop, 0xffffffff);
+        setp.ne.u32(stop, e, 0);
+        if stop {
+            ret();
+        }
+        mov.f32(sum, f32::NEG_INFINITY);
+        setp.ge.u32(past, r, many);
+        if past {
+            bra(summed);
+        }
+        mad.wide.u32(at, r, 4, picked);
+        ld.global.nc.u32(row, [at]);
+        shr.u32(tile, row, 3);
+        and.b32(g, row, 7);
+        setp.ge.u32(none, tile, tiles);
+        if none {
+            bra(summed);
+        }
+        mov.f32(sum, 0.0);
+        mul.lo.u32(most, tiles, steps);
+        mul.lo.u32(most, most, 96);
+        setp.lt.u32(past, most, 65);
+        if past {
+            bra(summed);
+        }
+        sub.u32(most, most, 64);
+        let (q, d): ([u32; 36], [u32; 24]);
+        for i in 0..36 {
+            mov.u32(q[i], 0);
+        }
+        let (words, table): (u64, u64);
+        mov.u64(words, codes);
+        mov.u64(table, sides);
+        mul.lo.u32(high, base, 0x0101_0101);
+        for j in 0..3 {
+            add.u32(u, lane, (32 * j) as u32);
+            shr.u32(s, u, 2);
+            and.b32(c, u, 3);
+            mad.lo.u32(k, g, 4, c);
+            mad.lo.u32(e, tile, steps, s);
+            mad.lo.u32(e, e, 96, k);
+            mad.lo.u32(k, tile, 32, k);
+            mad.wide.u32(at, k, 8, marks);
+            ld.global.nc.v2.u32((mask, side), [at]);
+            and.b32(side, side, 0xff_ffff);
+            setp.lt.u32(more, s, steps);
+            fetch::<3, { j }>(q, d, words, table, e, most, more, mask, s, side, count, stream);
+        }
+        for j in 0..3 {
+            let a: [bf16x2; 16];
+            let xv: [f32; 32];
+            add.u32(u, lane, (32 * j) as u32);
+            shr.u32(s, u, 2);
+            and.b32(c, u, 3);
+            setp.ge.u32(past, s, steps);
+            if past {
+                bra(summed);
+            }
+            decode::<3, { j }>(a, q, d, high);
+            mad.lo.u32(k, s, 64, c);
+            for i in 0..16 {
+                mad.wide.u32(at, k, 8, x);
+                ld.global.nc.v2.f32((xv[2 * i], xv[2 * i + 1]), [at + (32 * i) as i32]);
+            }
+            for i in 0..16 {
+                let (low, up): (bf16, bf16);
+                let (l, h): (f32, f32);
+                mov.b32((low, up), a[i]);
+                cvt.f32.bf16(l, low);
+                cvt.f32.bf16(h, up);
+                fma.rn.f32(sum, l, xv[2 * i], sum);
+                fma.rn.f32(sum, h, xv[2 * i + 1], sum);
+            }
+        }
+        label(summed);
+        for half in [16u32, 8, 4, 2, 1] {
+            shfl.sync.bfly.b32(got, sum, half, 31, 0xffffffff);
+            add.rn.f32(sum, sum, got);
+        }
+        setp.ge.u32(past, lane, 1);
+        if past {
+            ret();
+        }
+        setp.ge.u32(past, r, many);
+        if past {
+            ret();
+        }
+        mad.wide.u32(at, r, 4, y);
+        st.global.f32([at], sum);
+    }
+
     /// A matrix packed, of `tiles` tiles of `steps` steps, `base` and `count` sides, and its `rows`' words, as
     /// `pack_rows` of `kernite_dense::packed` packs the matrix that it was, the same bits, into `packed` and `scales`:
     /// panels of `rounds` rounds of 192 values of 128 rows, by a grid of `[(1.5 rounds).ceil(), 16, panels]` blocks of
@@ -1230,6 +1746,117 @@ mod tests {
         }
     }
 
+    /// The vocabulary head's kernels, of a matrix packed: `head`'s products of 1 to 11 tokens are those of
+    /// [`dense`](crate::dense)'s `tokens` of the matrix as it was, bit for bit, of all its rows and of the tiles of 16
+    /// that any of two tokens' marks have, where it writes no others; `unpack` gives the matrix as it was, of some of
+    /// its tiles; and `guesses` gives the products of the rows picked, each within the rounding of a sum in any order,
+    /// minus infinity of a row past the matrix's, and none where the drafter is not sure enough. It runs where a GPU
+    /// is.
+    #[test]
+    fn a_heads_products_are_those_of_the_matrix_as_it_was() {
+        let Ok(cuda) = Cuda::new() else {
+            eprintln!("no GPU: the kernels are not run");
+            return;
+        };
+        let (k, d) = (kernels::Kernels::load(&cuda).unwrap(), dense::Kernels::load(&cuda).unwrap());
+        for (rows, values) in [(16usize, 128usize), (208, 640), (1040, 2304), (256, 3072)] {
+            let w = weights(rows, values, 7);
+            let p = laid(&cuda, &w, values, &[rows]);
+            let (c, m, s, tiles, steps) = (&p.codes, &p.marks, &p.sides, (rows / 8) as u32, (values / 128) as u32);
+            let (wb, kept) = (cuda.upload(&w).unwrap(), rows / 16);
+            // Two tokens' marks, each of some tiles of 16 rows, and some of neither.
+            let marks: Vec<u32> = (0..2 * kept).map(|i| u32::from(hash(i + 3).is_multiple_of(3))).collect();
+            let either: Vec<u32> = (0..kept).map(|i| marks[i] | marks[kept + i]).collect();
+            let marks = cuda.upload(&marks).unwrap();
+            for tokens in [1usize, 2, 8, 11] {
+                let x: Vec<f32> = (0..tokens * values).map(|i| 3.0 * value(i + 5)).collect();
+                let x = cuda.upload(&x).unwrap();
+                let grid = Grid::of([rows / 8, tokens.div_ceil(8), 1], [4, 2, 4]);
+                let runs = |f: usize| (f / 4) as u32;
+                let (xs, tx, ty, ys) = (runs(tokens * values), runs(values), runs(rows), runs(tokens * rows));
+                let (n, r, one) = (tokens as u32, rows as u32, u32::MAX);
+                let room = || cuda.upload(&vec![-7.0f32; tokens * rows]).unwrap();
+                let mut want = room();
+                d.tokens::<4>(grid, &wb, &x, &mut want, r, steps, one, one, 0, xs, tx, ty, ys, n).unwrap();
+                let want = want.read().unwrap();
+                for some in [false, true] {
+                    let mut got = room();
+                    match some {
+                        false => k.head::<0>(
+                            grid, c, m, s, &x, &mut got, tiles, steps, p.base, p.count, xs, tx, ty, ys, n, &marks, 0, 0,
+                        ),
+                        true => k.head::<1>(
+                            grid,
+                            c,
+                            m,
+                            s,
+                            &x,
+                            &mut got,
+                            tiles,
+                            steps,
+                            p.base,
+                            p.count,
+                            xs,
+                            tx,
+                            ty,
+                            ys,
+                            n,
+                            &marks,
+                            kept as u32,
+                            2,
+                        ),
+                    }
+                    .unwrap();
+                    let got = got.read().unwrap();
+                    for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                        let (t, r) = (i / rows, i % rows);
+                        let b = if some && either[r / 16] == 0 { &-7.0 } else { b };
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "{rows} rows of {values}, {tokens} tokens, kept {some}: token {t}, row {r}: {a} {b}"
+                        );
+                    }
+                }
+            }
+            // The matrix as it was, of the tiles from the second on.
+            let (first, many) = (1u32, tiles - 1);
+            let mut plain = cuda.upload(&vec![7u32; many as usize * 4 * values]).unwrap();
+            let grid = Grid::of([values / 128, many as usize, 1], [4, 8, 1]);
+            k.unpack(grid, c, m, s, &mut plain, tiles, steps, p.base, p.count, first, many).unwrap();
+            assert!(plain.read().unwrap() == w[4 * values..], "{rows} rows of {values}, unpacked");
+            // A drafter's logits of its tokens, one of them past the rows.
+            let mut picked: Vec<u32> = (0..rows as u32).filter(|r| r % 3 != 1).collect();
+            picked[4] = rows as u32 + 3;
+            let x: Vec<f32> = (0..values).map(|i| 3.0 * value(i + 77)).collect();
+            let (px, xb) = (cuda.upload(&picked).unwrap(), cuda.upload(&x).unwrap());
+            let grid = Grid::of([picked.len().div_ceil(8), 1, 1], [32, 8, 1]);
+            for (so_far, least) in [(0.7f32, 0.5f32), (0.3, 0.5)] {
+                let mut y = cuda.upload(&vec![-7.0f32; picked.len()]).unwrap();
+                let (sure, many) = (cuda.upload(&[so_far]).unwrap(), picked.len() as u32);
+                k.guesses(grid, c, m, s, &px, &xb, &mut y, &sure, least, many, tiles, steps, p.base, p.count).unwrap();
+                for (i, (&r, &y)) in picked.iter().zip(&y.read().unwrap()).enumerate() {
+                    if so_far < least {
+                        assert_eq!(y, -7.0, "logit {i} of a drafter not sure enough");
+                        continue;
+                    }
+                    if r as usize >= rows {
+                        assert_eq!(y, f32::NEG_INFINITY, "logit {i}, of a row past the matrix's");
+                        continue;
+                    }
+                    let row = &w[r as usize * values / 2..][..values / 2];
+                    let row = row.iter().flat_map(|p| [p << 16, p & 0xffff_0000]).map(f32::from_bits);
+                    let (sum, all) = row.zip(&x).fold((0.0f64, 0.0f64), |(sum, all), (w, x)| {
+                        let p = f64::from(w) * f64::from(*x);
+                        (sum + p, all + p.abs())
+                    });
+                    let apart = (f64::from(y) - sum).abs();
+                    assert!(apart <= 1e-6 * all, "{rows} rows of {values}, logit {i} of row {r}: {y}, of {sum}");
+                }
+            }
+        }
+    }
+
     /// How long a token's products of a layer take, of the matrix as it is and packed: run alone, by `--ignored`.
     #[test]
     #[ignore = "a bench"]
@@ -1261,11 +1888,11 @@ mod tests {
                         let (w, p) = (&ws[i % copies], &ps[i % copies]);
                         let (c, m, s) = (&p.codes, &p.marks, &p.sides);
                         match (packed, normed) {
-                            (false, true) => d.token::<1, 4, 0>(
-                                grid, w, &xb, &xb, &mut y, r, steps, 1e-6, one, one, 0, xs, 0, xs, 0, ys, ys, 1, w, 0,
+                            (false, true) => d.token::<1, 4>(
+                                grid, w, &xb, &xb, &mut y, r, steps, 1e-6, one, one, 0, xs, 0, xs, 0, ys, ys, 1,
                             ),
-                            (false, false) => d.token::<0, 4, 0>(
-                                grid, w, &xb, &xb, &mut y, r, steps, 1e-6, one, one, 0, xs, 0, xs, 0, ys, ys, 1, w, 0,
+                            (false, false) => d.token::<0, 4>(
+                                grid, w, &xb, &xb, &mut y, r, steps, 1e-6, one, one, 0, xs, 0, xs, 0, ys, ys, 1,
                             ),
                             (true, true) => k.token::<1, 2>(
                                 grid, c, m, s, &p.rows, &xb, &xb, &mut y, tiles, steps, p.base, p.count, 1e-6, one,

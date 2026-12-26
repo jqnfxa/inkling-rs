@@ -35,8 +35,8 @@ use kernite_graph::{Common, CpuPlace, Gpu, Graph, Mem, QueuePlace, Read, Writing
 use kernite_graph_engine::Near;
 
 use crate::Result;
-use crate::draft::Drafter;
-use crate::engine::SURE;
+use crate::draft::{Drafter, Noise};
+use crate::engine::{SURE, SURE_DRAWN};
 use crate::experts::{self, Bank, NONE};
 use crate::shape::{ALONE, CHUNK, EXPERTS, GATES, GROUP, HEAD, HEADS, KV, KV_HEADS, QUERIES, REL, STATES, T_MAX, USED};
 use crate::weights::{Dense, Layer, Packed, Rows, SKETCH_COLS, SKETCH_STEP, Sketch, Weights};
@@ -58,6 +58,7 @@ pub struct Kernels {
     pub experts: ik_gpu::experts::kernels::Kernels,
     pub prefill: ik_gpu::prefill::kernels::Kernels,
     pub draft: ik_gpu::draft::kernels::Kernels,
+    pub coarse: ik_gpu::coarse::kernels::Kernels,
     pub vision: ik_gpu::vision::kernels::Kernels,
     pub sample: ik_gpu::sample::kernels::Kernels,
 }
@@ -74,6 +75,7 @@ impl Kernels {
             experts: ik_gpu::experts::kernels::Kernels::load(cuda)?,
             prefill: ik_gpu::prefill::kernels::Kernels::load(cuda)?,
             draft: ik_gpu::draft::kernels::Kernels::load(cuda)?,
+            coarse: ik_gpu::coarse::kernels::Kernels::load(cuda)?,
             vision: ik_gpu::vision::kernels::Kernels::load(cuda)?,
             sample: ik_gpu::sample::kernels::Kernels::load(cuda)?,
         })
@@ -236,7 +238,7 @@ fn gemv_of<const P: usize>(
     tokens: Tokens,
 ) -> Done {
     let xs = tokens.count.saturating_sub(1) * tokens.x + d.k;
-    tokens_product::<P>(k, d, (x, g), y, e, [0, xs, ONE, ONE, 0, d.k], tokens, ALL)
+    tokens_product::<P>(k, d, (x, g), y, e, [0, xs, ONE, ONE, 0, d.k], tokens)
 }
 
 /// The `second` and `third` of `token` that leave all rows to one input.
@@ -257,8 +259,8 @@ pub(crate) fn mma_warps(k: usize) -> usize {
 /// The values of a token's input of `token` at most, of `P = 0`, and of `P = 1`, which it norms.
 const TOKEN_VALUES: [usize; 2] = [3072, 2304];
 
-/// No tiles kept back: each tile's rows are summed.
-const ALL: Option<&Buffer<u32>> = None;
+/// All the rows of the vocabulary head.
+const WHOLE: Option<(&Buffer<u32>, usize)> = None;
 
 /// `y = d x` of the tokens, each alone, as [`products_of`] has it, of `x` as it is of `P = 0`, and of `P = 1`, of one
 /// token, normed by its rms, `eps` and the weights `g`, as [`norm`](ik_gpu::dense::kernels) norms it; of `[zx, xs,
@@ -273,9 +275,8 @@ fn tokens_product<const P: usize>(
     e: f32,
     places: [usize; 6],
     tokens: Tokens,
-    keep: Option<&impl Reads<u32>>,
 ) -> Done {
-    products_of::<P>(k, &d.w, (d.rows, d.k), (x, g), y, e, places, tokens, keep)
+    products_of::<P>(k, &d.w, (d.rows, d.k), (x, g), y, e, places, tokens)
 }
 
 /// `y = w x` of `rows` rows of `values`, a multiple of 128, of the tokens each alone, each sum `gemm_shared`'s of the
@@ -296,15 +297,14 @@ fn products_of<const P: usize>(
     e: f32,
     [zx, xs, s2, s3, zg, gs]: [usize; 6],
     tokens: Tokens,
-    keep: Option<&impl Reads<u32>>,
 ) -> Done {
     if [s2, s3].iter().any(|&end| end != ONE && end % 8 != 0) {
         return Err(format!("inputs from rows {s2} and {s3} on, which are not multiples of 8").into());
     }
     let fits = rows.is_multiple_of(8) && values.is_multiple_of(128) && values <= TOKEN_VALUES[P];
     let apart = [zx, xs, zg, gs, tokens.x, tokens.y].iter().all(|f| f.is_multiple_of(4));
-    let (count, kept) = (tokens.count, keep.is_some());
-    if !fits || !apart || count == 0 || (P == 1 && count > 1) || (P == 0 && count == 1 && kept) {
+    let count = tokens.count;
+    if !fits || !apart || count == 0 || (P == 1 && count > 1) {
         return Err(format!("a product of {count} tokens of {rows} rows of {values}, P {P}").into());
     }
     let runs = |f: usize| (f / 4) as u32;
@@ -312,57 +312,55 @@ fn products_of<const P: usize>(
     let [s2, s3] = [s2, s3].map(|end| end as u32);
     let (tx, ty, ys) = (runs(tokens.x), runs(tokens.y), runs((count - 1) * tokens.y + rows));
     let [zx, xs, zg, gs] = [zx, xs, zg, gs].map(runs);
-    let (tiles, few) = ((rows / 16) as u32, rows < 1024);
-    if count > 1 && !(few && keep.is_none()) {
+    let few = rows < 1024;
+    if count > 1 && !few {
         let b = Grid::of([rows / 8, count.div_ceil(8), 1], [4, 2, 4]);
-        match keep {
-            Some(keep) => kp.tokens::<4, 1>(b, w, x, y, rs, steps, s2, s3, zx, xs, tx, ty, ys, n, keep, tiles),
-            None => kp.tokens::<4, 0>(b, w, x, y, rs, steps, s2, s3, zx, xs, tx, ty, ys, n, w, 0),
-        }?;
-        return Ok(());
+        return Ok(kp.tokens::<4>(b, w, x, y, rs, steps, s2, s3, zx, xs, tx, ty, ys, n)?);
     }
     let b = Grid::of([count, rows / 8, 1], [4, 2, 4]);
-    match (P, few, keep) {
-        (0, false, _) => kp.token::<0, 4, 0>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n, w, 0),
-        (0, true, _) => kp.token::<0, 8, 0>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n, w, 0),
-        (_, false, None) => {
-            kp.token::<1, 4, 0>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n, w, 0)
-        }
-        (_, true, None) => {
-            kp.token::<1, 8, 0>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n, w, 0)
-        }
-        (_, false, Some(c)) => {
-            kp.token::<1, 4, 1>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n, c, tiles)
-        }
-        (_, true, Some(c)) => {
-            kp.token::<1, 8, 1>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n, c, tiles)
-        }
+    match (P, few) {
+        (0, false) => kp.token::<0, 4>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n),
+        (0, true) => kp.token::<0, 8>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n),
+        (_, false) => kp.token::<1, 4>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n),
+        (_, true) => kp.token::<1, 8>(b, w, x, g, y, rs, steps, e, s2, s3, zx, xs, zg, gs, tx, ty, ys, n),
     }?;
     Ok(())
 }
 
-/// `y = d x` of the tokens each alone, of `x` normed by its rms, `eps` and the weights `g`, as [`tokens_product`] has
-/// it of one token: of more, by `norm` into `xn` and `tokens` of that.
+/// The logits before the soft cap that the rows of the vocabulary head that the GPU has, `d`, give the tokens each
+/// alone, `y = d x`, of their outputs `x` normed by its rms, `eps` and the weights `g`, into `xn` first: each sum
+/// `gemm_shared`'s of the token, bit for bit, of any count. Of `keep`, the marks of so
+/// many tokens, only the tiles of 16 rows that one of them has.
 #[allow(clippy::too_many_arguments)]
-fn normed_product<X: Reads<f32> + Writes<f32>>(
+fn head_product<X: Reads<f32> + Writes<f32>>(
     k: &Kernels,
-    d: &Dense,
+    d: &Packed,
     (x, g): (&impl Reads<f32>, &impl Reads<f32>),
     xn: &mut X,
     y: &mut impl Writes<f32>,
     eps: f32,
     tokens: Tokens,
-    keep: Option<&impl Reads<u32>>,
+    keep: Option<(&impl Reads<u32>, usize)>,
 ) -> Done {
-    let (count, xs) = (tokens.count, tokens.count.saturating_sub(1) * tokens.x + d.k);
-    if count == 1 {
-        return tokens_product::<1>(k, d, (x, g), y, eps, [0, xs, ONE, ONE, 0, d.k], tokens, keep);
+    let count = tokens.count;
+    if tokens.x != d.k || count == 0 || !tokens.y.is_multiple_of(4) || !d.rows.is_multiple_of(16) {
+        return Err(format!("{count} tokens' logits of {} rows, inputs {} floats apart", d.rows, tokens.x).into());
     }
-    if tokens.x != d.k {
-        return Err(format!("a norm of {count} tokens {} floats apart, of {}", tokens.x, d.k).into());
+    let runs = |f: usize| (f / 4) as u32;
+    k.products.norm(norms(count), x, g, xn, runs(d.k), count as u32, eps)?;
+    let (c, m, s, xn) = (&d.codes, &d.marks, &d.sides, &*xn);
+    let (tiles, steps, b, sides, n) = ((d.rows / TILE) as u32, (d.k / STEP) as u32, d.base, d.count, count as u32);
+    let (xs, tx, ty, ys) = (runs(count * d.k), runs(d.k), runs(tokens.y), runs((count - 1) * tokens.y + d.rows));
+    let grid = Grid::of([d.rows / TILE, count.div_ceil(8), 1], [4, 2, 4]);
+    let kp = &k.packed;
+    match keep {
+        Some((keep, of)) => {
+            let kept = (d.rows / 16) as u32;
+            kp.head::<1>(grid, c, m, s, xn, y, tiles, steps, b, sides, xs, tx, ty, ys, n, keep, kept, of as u32)?
+        }
+        None => kp.head::<0>(grid, c, m, s, xn, y, tiles, steps, b, sides, xs, tx, ty, ys, n, m, 0, 0)?,
     }
-    k.products.norm(norms(count), x, g, xn, (d.k / 4) as u32, count as u32, eps)?;
-    tokens_product::<0>(k, d, (&*xn, &*xn), y, 0.0, [0, xs, ONE, ONE, 0, 0], tokens, keep)
+    Ok(())
 }
 
 /// The logits of a token whose output is `x`, as a step gives them where the GPU has all of the vocabulary head: of a
@@ -372,7 +370,7 @@ pub fn head_of(given: &Given, x: &[f32]) -> Result<Vec<f32>> {
     let (n, vocab) = (given.hp.n_embd, given.hp.n_vocab_padded);
     let (mut xn, mut y) = (c.alloc::<f32>(n)?, c.alloc::<f32>(vocab)?);
     let tokens = Tokens::of(1, n, vocab);
-    normed_product(k, &w.unembed, (&c.upload(x)?, &w.out_norm), &mut xn, &mut y, given.hp.eps, tokens, ALL)?;
+    head_product(k, &w.unembed, (&c.upload(x)?, &w.out_norm), &mut xn, &mut y, given.hp.eps, tokens, WHOLE)?;
     k.dense.softcap(each(vocab, 1), &mut y, vocab, given.hp.softcap)?;
     Ok(y.read()?)
 }
@@ -382,17 +380,18 @@ pub fn head_of(given: &Given, x: &[f32]) -> Result<Vec<f32>> {
 type Screen<'a, U, F> = (&'a mut U, &'a mut F, &'a mut F, &'a mut F, &'a mut U);
 
 /// The logits of the rows of the vocabulary head `d`, all of it, that may hold the most likely token of any of
-/// `tokens`, of their outputs `x` normed by its rms, `eps` and the weights `g`, as [`gemv_normed`] has them, bit for
+/// `tokens`, of their outputs `x` normed by its rms, `eps` and the weights `g`, as [`head_product`] has them, bit for
 /// bit, before the soft cap `cap`, of a vocabulary of the first `vocab` rows: [`sketch_input`](kernite_dense::kernels)
 /// parts each token's input normed into two of 8 bits, `screen` bounds each tile of 16 rows' logits by the head's
-/// `sketch`, `limit` keeps the tiles of the rows whose logits capped may be the greatest of a token's, and `gemv_mma`
-/// sums only those tiles' rows. Of a `draw` of one token, its draws, the bound of its greatest key, its scale and
-/// least share, `screen` writes each row's sketch product to `y` too, and `limit_drawn` keeps the tiles that may hold
-/// the token `drawn` draws, of those and the bounds.
+/// `sketch`, `limit` keeps the tiles of the rows whose logits capped may be the greatest of a token's, and `head` sums
+/// only those tiles' rows. Of a `draw` of each token, the numbers of the draws, the bounds of their greatest keys,
+/// their scale and least share, [`bounds`](ik_gpu::sample::kernels) bounds the logits and gives each row's sketch
+/// product in `y`, of room for [`ALONE`] tokens', and `limit_drawn` keeps the tiles that may hold the token `drawn`
+/// draws, of those and the bounds, each token's its own.
 #[allow(clippy::too_many_arguments)]
 fn screened_head(
     k: &Kernels,
-    d: &Dense,
+    d: &Packed,
     sketch: &Sketch,
     (x, g): (&impl Reads<f32>, &impl Reads<f32>),
     xn: &mut impl Writes<f32>,
@@ -412,29 +411,25 @@ fn screened_head(
     kd.sketch_input(Grid::of([count, 1, 1], [quads.next_multiple_of(32), 1, 1]), x, g, xq, xs, quads, eps, 1)?;
     let (block, supers) = (Grid::of([tiles, 1, 1], [4, 8, 9]), d.k / 128);
     let (sk, rounds) = ((&sketch.codes, &sketch.s, &sketch.e), supers / 9);
-    let one = Grid::of([1, 1, 1], [1024, 1, 1]);
-    match draw {
-        Some((draws, bound, scale, least)) if count == 1 => {
-            // Each row's sketch product into `y`, which no drafter's sureness holds back.
-            let (sure, all) = (&*xs, f32::NEG_INFINITY);
-            kd.screen::<1>(
-                block, sk.0, sk.1, sk.2, &*xq, &*xs, lo, hi, rs, vocab, supers, rounds, tiles, 1, y, sure, all,
-            )?;
-            let bounds = (&*lo, &*hi, &*y, &*xs);
-            k.sample.limit_drawn(
-                one, bounds.0, bounds.1, bounds.2, bounds.3, draws, keep, bound, tiles, vocab, scale, least, cap,
-            )?
+    let marks = match draw {
+        Some((draws, most, scale, least)) => {
+            let ks = &k.sample;
+            ks.bounds(block, sk.0, sk.1, sk.2, &*xq, &*xs, lo, hi, rs, vocab, supers, rounds, tiles, count, y)?;
+            let (grid, of) = (Grid::of([count, 1, 1], [1024, 1, 1]), (&*lo, &*hi, &*y, &*xs));
+            ks.limit_drawn(grid, of.0, of.1, of.2, of.3, draws, keep, most, tiles, vocab, scale, least, cap, count)?;
+            count
         }
-        Some(_) => return Err(format!("a draw of the screen of {count} tokens").into()),
         None => {
             // Of the head's tokens, no `mids`, nor how sure the drafter is.
             kd.screen::<0>(
                 block, sk.0, sk.1, sk.2, &*xq, &*xs, lo, hi, rs, vocab, supers, rounds, tiles, count, y, &*xs, 0.0,
             )?;
-            k.dense.limit(one, &*lo, &*hi, &*xs, keep, tiles, count, cap)?
+            let one = Grid::of([1, 1, 1], [1024, 1, 1]);
+            kd.limit(one, &*lo, &*hi, &*xs, keep, tiles, count, cap)?;
+            1
         }
-    }
-    normed_product(k, d, (x, g), xn, y, eps, tokens, Some(&*keep))
+    };
+    head_product(k, d, (x, g), xn, y, eps, tokens, Some((&*keep, marks)))
 }
 
 /// The columns of a round of `kernite_dense::packed`'s panels, and the rows of a panel.
@@ -463,6 +458,29 @@ fn pack_inputs(
     let grid = Grid::of([16, 8, tokens.div_ceil(PANEL)], [packers(values), 2, 1]);
     let rounds = values.div_ceil(ROUND) as u32;
     Ok(k.many.pack_tokens(grid, x, to.0, to.1, (values / 8) as u32, rounds, tokens as u32)?)
+}
+
+/// The inputs of `t` tokens of `n` values, normed by their rms and `eps` and packed into `to` as [`pack_inputs`] has
+/// them: of `inputs` of `x`, each `apart` floats on from the one before, by the weights `g`, each input's row `own`
+/// floats on from the one before's.
+fn pack_normed(
+    k: &Kernels,
+    (x, g): (&impl Reads<f32>, &impl Reads<f32>),
+    to: (&mut impl Writes<u32>, &mut impl Writes<f32>),
+    (t, n): (usize, usize),
+    (inputs, apart, own): (usize, usize, usize),
+    eps: f32,
+) -> Done {
+    if inputs == 0 || !apart.is_multiple_of(8) || !own.is_multiple_of(8) {
+        return Err(format!("{inputs} inputs {apart} floats apart, no whole runs of 8").into());
+    }
+    let tokens = inputs * t;
+    let grid = Grid::of([16, 8, tokens.div_ceil(PANEL)], [32, packers(n).div_ceil(32), 2]);
+    let last = inputs - 1;
+    let [runs, zx, xs, zg, gs] =
+        [n, apart, last * apart + t * n, own, last * own + n].map(|floats| (floats / 8) as u32);
+    let rounds = n.div_ceil(ROUND) as u32;
+    Ok(k.products.pack_normed(grid, x, g, to.0, to.1, runs, rounds, tokens as u32, eps, t, inputs, zx, xs, zg, gs)?)
 }
 
 /// `y = d x` of all rows of the matrix packed `d` and a token `x`, each sum that of a prompt's products of its part,
@@ -821,8 +839,9 @@ pub struct Memory {
     logits: Mem<Buffer<f32>>,
     /// Of a step that screens the vocabulary head by its sketch, as [`screened_head`] does: each token's input in two
     /// parts of 8 bits, `[ALONE][n / 8][4]`, and their scales and norm, `[ALONE][4]`; each token's bounds of the logits
-    /// of each tile of 16 rows, `[ALONE][tiles]` each; which tiles any token's most likely may be in; and of a step
-    /// that draws one token, the bound of its greatest key that `limit_drawn` gives `drawn`.
+    /// of each tile of 16 rows, `[ALONE][tiles]` each; which tiles any token's most likely may be in, or of a step that
+    /// draws, which each token's draw may, `[ALONE][tiles]`; and of such a step, the bounds of the tokens' greatest
+    /// keys that `limit_drawn` gives `drawn`, `[ALONE]`.
     screen_x: Mem<Buffer<u32>>,
     screen_s: Mem<Buffer<f32>>,
     screen_lo: Mem<Buffer<f32>>,
@@ -857,8 +876,9 @@ pub struct Memory {
     pub picks: Mem<Common<u32>>,
     pub sure: Mem<Common<f32>>,
     /// The tokens, the first one's position, and what the host wants of the last one, as [`Want`] numbers it, with the
-    /// bits of a draw's scale and least share, which the host writes before a run; and of a draw, of each token, the
-    /// guess after it and the bits of two numbers drawn, as [`sample`](ik_gpu::sample::kernels) takes them.
+    /// bits of a draw's scale and least share, which the host writes before a run; and of a draw, the bits of the two
+    /// numbers that each token from the next on is drawn by, `[DRAWS][2]`, as [`drawn`](ik_gpu::sample::kernels) takes
+    /// them.
     pub token: Mem<[u32]>,
     pub pos: Mem<[u32]>,
     pub want: Mem<[u32]>,
@@ -1121,8 +1141,8 @@ impl Memory {
             screen_s: f(g, ALONE * 4)?,
             screen_lo: f(g, ALONE * hp.n_vocab_padded / 16)?,
             screen_hi: f(g, ALONE * hp.n_vocab_padded / 16)?,
-            screen_k: f(g, 1)?,
-            keep: buffer(g, cuda, hp.n_vocab_padded / 16)?,
+            screen_k: f(g, ALONE)?,
+            keep: buffer(g, cuda, ALONE * hp.n_vocab_padded / 16)?,
             kv: Rc::new(kv),
             rings_k: f(g, slots * KV * 4)?,
             rings_v: f(g, slots * KV * 4)?,
@@ -1137,7 +1157,7 @@ impl Memory {
             token: g.memory(vec![0u32; b])?,
             pos: g.memory(vec![0u32])?,
             want: g.memory(vec![1u32, 0, 0])?,
-            draws: common(g, cuda, 3 * ALONE)?,
+            draws: common(g, cuda, 2 * DRAWS)?,
             saved_kv: [common(g, cuda, slots * 2 * KV * 4)?, common(g, cuda, slots * 2 * KV * 4)?],
             saved_n: [common(g, cuda, slots * 2 * n * 4)?, common(g, cuda, slots * 2 * n * 4)?],
             windows: common(g, cuda, swa.len() * 2 * hp.n_swa * KV)?,
@@ -1405,6 +1425,10 @@ impl Memory {
     }
 }
 
+/// The tokens whose draws' numbers a step has: of a drafter's cycle, those of its [`ALONE`] tokens at most, and after
+/// the last of them that the sequence keeps, those of its next guesses.
+pub const DRAWS: usize = 2 * ALONE;
+
 /// What the host wants of the last token of a step, which it writes in [`Memory::want`] as this numbers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Want {
@@ -1573,7 +1597,7 @@ pub(crate) fn gemm(
     let fits = rows.is_multiple_of(8) && values.is_multiple_of(128) && values <= TOKEN_VALUES[0];
     if tokens <= FEW && fits {
         let places = [0, tokens * values, ONE, ONE, 0, 0];
-        return products_of::<0>(k, w, (rows, values), (x, x), y, 0.0, places, Tokens::of(tokens, values, rows), ALL);
+        return products_of::<0>(k, w, (rows, values), (x, x), y, 0.0, places, Tokens::of(tokens, values, rows));
     }
     let grid = Grid::of([rows.div_ceil(128), tokens.div_ceil(128), 1], [4, 8, 8]).with_shared(49728);
     Ok(k.dense.gemm_shared(grid, w, x, y, rows / 4, values / 8, tokens)?)
@@ -1985,9 +2009,7 @@ impl Memory {
                         let (xp, xs) = &mut m.x_panels;
                         gpu.call(g, (x, xp, xs), move |(x, mut xp, mut xs)| -> Done {
                             let norm = w.layers[ip].in_norms.part(norm.clone())?;
-                            let grid = Grid::of([16, 8, t.div_ceil(PANEL)], [32, packers(n).div_ceil(32), 2]);
-                            let (runs, rounds) = ((n / 8) as u32, n.div_ceil(ROUND) as u32);
-                            Ok(k.products.pack_normed(grid, &x, &norm, &mut xp, &mut xs, runs, rounds, t32, eps)?)
+                            pack_normed(k, (&x, &norm), (&mut xp, &mut xs), (t, n), (1, 0, 0), eps)
                         });
                     }
                     let (at, rows) = (&p.at, p.rows);
@@ -2002,9 +2024,27 @@ impl Memory {
                         packed_rows(k, &w.layers[ip].qkv, at, (&xp, &xs), &mut y, (&mut wp, &mut ws), t)
                     });
                 }
+            } else if at_nodes.is_empty() {
+                // Of tokens each alone, their projections at once, as a token's are, of their inputs normed and packed.
+                let (x, apart) = inputs_of(&m.stack, &m.ins_y, tn, inputs)?;
+                let all = l.qkv.rows;
+                let access = (x, (&mut m.x_panels.0, &mut m.x_panels.1), m.qproj_act.part_mut(..t * all));
+                gpu.call(g, access, move |(x, (mut xp, mut xs), mut y)| {
+                    let l = &w.layers[ip];
+                    pack_normed(
+                        k,
+                        (&x, &l.in_norms),
+                        (&mut xp, &mut xs),
+                        (t, n),
+                        (nin, apart, if swa { 0 } else { n }),
+                        eps,
+                    )?;
+                    let inputs = (if nin == 1 { 0 } else { t }, [l.k.at.start, l.v.at.start]);
+                    packed_tokens(k, &l.qkv, &(0..all), (&xp, &xs), &mut y, inputs, t)
+                });
             } else {
                 // Else the inputs normed, in the place of the messages, which the attention's controllers are done
-                // with; and their projections at the nodes, or, of tokens each alone, at once, as a token's are.
+                // with, and their projections at the nodes.
                 let normed = Row::msgs(alone) * tn;
                 for (j, &at) in inputs.iter().enumerate().take(nin) {
                     let (own, to) = m.ins_y.part_mut(..normed + (j + 1) * tn).split_at(normed + j * tn);
@@ -2018,18 +2058,7 @@ impl Memory {
                         Ok(k.products.norm(norms(t), &x, &norm, &mut y, (n / 4) as u32, t32, eps)?)
                     });
                 }
-                if !at_nodes.is_empty() {
-                    m.qkv_at_nodes(g, given, gpu, cpus, ip, nin, (t, alone))?;
-                } else {
-                    let (all, x) = (l.qkv.rows, m.ins_y.part(normed..normed + nin * tn));
-                    let access = (x, (&mut m.x_panels.0, &mut m.x_panels.1), m.qproj_act.part_mut(..t * all));
-                    gpu.call(g, access, move |(x, (mut xp, mut xs), mut y)| {
-                        let l = &w.layers[ip];
-                        pack_inputs(k, &x, (&mut xp, &mut xs), (nin * t, n))?;
-                        let inputs = (if nin == 1 { 0 } else { t }, [l.k.at.start, l.v.at.start]);
-                        packed_tokens(k, &l.qkv, &(0..all), (&xp, &xs), &mut y, inputs, t)
-                    });
-                }
+                m.qkv_at_nodes(g, given, gpu, cpus, ip, nin, (t, alone))?;
             }
             m.attention(g, given, gpu, cpus, v, (t, alone))?;
             m.experts(g, given, gpu, cpus, v, (t, alone))?;
@@ -2053,15 +2082,15 @@ impl Memory {
         let (rows, nodes, heads) = (given.weights.unembed.rows, given.head.len(), if alone { t } else { 1 });
         let nothing = |want: &[u32]| want.first() == Some(&(Want::Nothing as u32));
         let best = |want: &[u32]| want.first() == Some(&(Want::Best as u32));
-        // Of a step that wants a token drawn after one token, the draw's scale and least share.
-        let drawn = move |want: &[u32]| match want {
-            &[w, scale, least] if w == Want::Sample as u32 && heads == 1 => {
-                Some((f32::from_bits(scale), f32::from_bits(least)))
-            }
+        // Of a step that wants a token drawn after each token, the draws' scale and least share.
+        let drawn = |want: &[u32]| match want {
+            &[w, scale, least] if w == Want::Sample as u32 => Some((f32::from_bits(scale), f32::from_bits(least))),
             _ => None,
         };
         let (screens, words) = (rows == vocab && given.weights.sketch.is_some(), hp.n_vocab);
-        let (x, y) = (m.a.part(tn - heads * n..tn), m.logits.part_mut(..heads * rows.max(1)));
+        // The bounds of a draw give the sketch's products of as many tokens as a step may have, whatever it has.
+        let room = if screens { ALONE } else { heads };
+        let (x, y) = (m.a.part(tn - heads * n..tn), m.logits.part_mut(..room * rows.max(1)));
         let screen = (&mut m.screen_x, &mut m.screen_s, &mut m.screen_lo);
         let xn = m.ins_y.part_mut(..heads * n);
         let access = ((&m.want, &m.draws, &mut m.screen_k), (x, xn), y, screen, &mut m.screen_hi, &mut m.keep);
@@ -2080,8 +2109,9 @@ impl Memory {
                     let input = (&x, &w.out_norm);
                     return screened_head(k, &w.unembed, sketch, input, &mut xn, screen, &mut y, numbers, tokens, draw);
                 }
-                normed_product(k, &w.unembed, (&x, &w.out_norm), &mut xn, &mut y, eps, tokens, ALL)?;
-                if rows < vocab {
+                head_product(k, &w.unembed, (&x, &w.out_norm), &mut xn, &mut y, eps, tokens, WHOLE)?;
+                // A draw caps the logits itself.
+                if rows < vocab || drawn(want).is_some() {
                     return Ok(());
                 }
                 Ok(k.dense.softcap(each(heads * vocab, 1), &mut y, heads * vocab, cap)?)
@@ -2121,7 +2151,7 @@ impl Memory {
                 Ok(c.copy(&mut y, &from)?)
             });
             gpu.call(g, (&m.want, &mut m.logits), move |(want, mut y)| -> Done {
-                if nothing(want) {
+                if nothing(want) || drawn(want).is_some() {
                     return Ok(());
                 }
                 Ok(k.dense.softcap(each(vocab, 1), &mut y, vocab, cap)?)
@@ -2134,18 +2164,17 @@ impl Memory {
         let access = (&m.want, m.logits.part(..heads * padded), screened, m.best_host.part_mut(..heads));
         gpu.call(g, access, move |(want, logits, (keep, draws, bound), mut most)| -> Done {
             let (block, quads) = (Grid::of([heads, 1, 1], [1024, 1, 1]), padded / 4);
-            if let Some((scale, least)) = drawn(want).filter(|_| screens) {
-                let tiles = (padded / 16) as u32;
-                let kept = (&logits, &keep, &draws, &bound);
-                return Ok(k
-                    .sample
-                    .drawn(block, kept.0, kept.1, kept.2, kept.3, &mut most, tiles, vocab, scale, least, cap)?);
-            }
-            if let &[w, scale, least] = want
-                && w == Want::Sample as u32
-            {
-                let (scale, least) = (f32::from_bits(scale), f32::from_bits(least));
-                return Ok(k.sample.sample(block, &logits, &draws, &mut most, quads, vocab, scale, least)?);
+            if let Some((scale, least)) = drawn(want) {
+                let (ks, tiles, y) = (&k.sample, (padded / 16) as u32, &logits);
+                match screens {
+                    true => ks.drawn::<1>(
+                        block, y, &keep, &draws, &bound, &mut most, tiles, vocab, scale, least, cap, heads,
+                    )?,
+                    false => ks.drawn::<0>(
+                        block, y, &keep, &draws, &bound, &mut most, tiles, vocab, scale, least, cap, heads,
+                    )?,
+                }
+                return Ok(());
             }
             if !best(want) {
                 return Ok(());
@@ -2226,16 +2255,25 @@ impl Memory {
             dc.commit(k, &taps, first(pos), (first(kept), t))
         });
         let dc = d.clone();
-        let (eps, rows, cap) =
-            (given.hp.eps, given.weights.unembed.rows.min(given.hp.n_vocab) / 32 * 32, given.hp.softcap);
+        let (eps, rows) = (given.hp.eps, given.weights.unembed.rows.min(given.hp.n_vocab) / 32 * 32);
         let outs = (m.picks.part_mut(..guesses), m.sure.part_mut(..guesses));
-        let access = ((&m.kept, &m.pos), &m.anchor, outs);
-        gpu.call(g, access, move |((kept, pos), x, (mut picks, mut sure))| {
+        let (cap, access) = (given.hp.softcap, ((&m.kept, &m.pos), (&m.want, &m.draws), &m.anchor, outs));
+        gpu.call(g, access, move |((kept, pos), (want, draws), x, (mut picks, mut sure))| {
             let next = *kept.get(2).ok_or("no token after those kept")?;
-            let screen = w.guessed.as_ref().map(|sketch| (sketch, cap));
-            let (head, at) = ((&w.unembed.w, rows, screen), first(pos) + first(kept));
-            let outs = (&mut picks, &mut sure, SURE);
-            dc.guess(k, c, (&w.tok_norm, eps), &x, head, next, outs, at, guesses)
+            let (head, at) = ((&w.unembed, rows, w.guessed.as_ref()), first(pos) + first(kept));
+            // Of a draw, the guesses are of the noise that the model's draws of the tokens after take.
+            let draw = match want {
+                &[w, scale, least] if w == Want::Sample as u32 => Some(Noise {
+                    draws: &draws,
+                    first: first(kept),
+                    scale: f32::from_bits(scale),
+                    least: f32::from_bits(least),
+                    cap,
+                }),
+                _ => None,
+            };
+            let outs = (&mut picks, &mut sure, if draw.is_some() { SURE_DRAWN } else { SURE });
+            dc.guess(k, c, (&w.tok_norm, eps), &x, head, (next, draw), outs, at, guesses)
         });
         Ok(())
     }
@@ -3256,6 +3294,7 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::weights::tests::packed_of;
 
     /// The token of each of `room` rows and the row of each pair of `ids`, as [`ik_gpu::experts`]' `seat` gives them by
     /// `seats` where an expert's pairs take its rows in order.
@@ -3344,8 +3383,8 @@ mod tests {
         let (twin, again) = (2900, 3100);
         values.copy_within(twin * n..(twin + 1) * n, again * n);
         let words: Vec<u32> = values.chunks(2).map(|p| u32::from(p[0]) | u32::from(p[1]) << 16).collect();
-        let head = Dense { w: cuda.upload(&words).unwrap(), rows, k: n };
-        let sketch = Sketch::of(&cuda, &k.dense, &head).unwrap();
+        let head = packed_of(&cuda, &words, rows, n);
+        let sketch = Sketch::of_packed(&cuda, &k, &head).unwrap();
         let near: Vec<f32> = (0..n).map(|_| 1.0 + 0.5 * u()).collect();
         let value = |r: usize, j: usize| f32::from_bits(u32::from(values[r * n + j]) << 16);
         enum Input {
@@ -3379,7 +3418,7 @@ mod tests {
             let tokens = Tokens::of(count, n, rows);
             let (mut y, mut most) = (cuda.alloc::<f32>(count * rows).unwrap(), cuda.alloc::<u32>(count).unwrap());
             let mut xn = cuda.alloc::<f32>(count * n).unwrap();
-            normed_product(&k, &head, (&x, &g), &mut xn, &mut y, eps, tokens, ALL).unwrap();
+            head_product(&k, &head, (&x, &g), &mut xn, &mut y, eps, tokens, WHOLE).unwrap();
             let logits = y.read().unwrap();
             k.dense.softcap(each(count * rows, 1), &mut y, count * rows, cap).unwrap();
             let block = Grid::of([count, 1, 1], [1024, 1, 1]);
